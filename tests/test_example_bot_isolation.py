@@ -16,6 +16,7 @@ FORBIDDEN_BOT_PREFIXES = (
     "dait.proxy",
     "dait.simulator",
     "dait.dashboard",
+    "dait.replay",
     "dait.cli",
 )
 

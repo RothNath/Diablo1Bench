@@ -260,12 +260,12 @@ class TacticalCombatController:
             allow_closed_doors=True,
         )
         if path is not None and len(path) >= 2:
-            nxt = path[1]
-            door = mem.doors.get(nxt)
+            first = path[1]
+            door = mem.doors.get(first)
             if door is not None and door[1] == 0:
                 return cmd_operate_object(door[0])
-            if nxt in monster_positions:
-                m_block = next((m for m in active_monsters if (m.x, m.y) == nxt), None)
+            if first in monster_positions:
+                m_block = next((m for m in active_monsters if (m.x, m.y) == first), None)
                 if m_block is not None:
                     self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
                     self._last_target_index = m_block.index
@@ -274,7 +274,13 @@ class TacticalCombatController:
                             return cmd_set_spell(SpellID.FIREBOLT, SpellType.SPELL)
                         return cmd_cast_monster(m_block.index)
                     return cmd_attack_monster(m_block.index)
-            if nxt not in mem.forbidden_adjacent:
+            nxt = mapper.pick_move_target(
+                mem,
+                path,
+                max_stride=config.move_step_stride,
+                monster_positions=monster_positions,
+            )
+            if nxt is not None:
                 return cmd_move(nxt[0], nxt[1])
 
         self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)

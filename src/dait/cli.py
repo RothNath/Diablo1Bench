@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import click
@@ -10,8 +11,9 @@ import click
 from dait.dashboard.report import render_autopsy_html, render_leaderboard_html
 from dait.ledger.store import LedgerStore
 from dait.proxy.evaluator import IronmanEvaluatorProxy
+from dait.replay import format_replay_ascii, render_replay_html, verify_replay
 from dait.rules.models import EnforcementMode
-from dait.constants import HeroClass
+from dait.constants import EXPECTED_ENGINE_NAME, HeroClass
 from dait.simulator.dapi_sim import (
     SCENARIO_NAMES,
     SyntheticDAPIServer,
@@ -36,12 +38,18 @@ def main() -> None:
 @click.option("--out", "artifacts_root", default="runs", show_default=True, help="Output directory for run telemetry & autopsies.")
 @click.option("--agent-id", default="agent-0", show_default=True, help="Agent identifier recorded in committed ledger.")
 @click.option("--agent-version", default="0.1.0", show_default=True, help="Agent version.")
+@click.option("--engine-name", default=EXPECTED_ENGINE_NAME, show_default=True, help="Engine identifier reported by upstream DAPI host.")
 @click.option(
     "--mode",
-    type=click.Choice(["official", "local_dev"]),
+    type=click.Choice(["official", "simulator", "local_dev"]),
     default="official",
     show_default=True,
     help="Rule enforcement strictness.",
+)
+@click.option(
+    "--simulator",
+    is_flag=True,
+    help="Flag run as DAIT-Simulator (unofficial; excluded from Official leaderboard).",
 )
 @click.option("--strict-dq-commands", is_flag=True, help="Disqualify immediately on disallowed commands instead of blocking.")
 @click.option("--single-run", is_flag=True, help="Evaluate a single run and exit.")
@@ -55,7 +63,9 @@ def proxy(
     artifacts_root: str,
     agent_id: str,
     agent_version: str,
+    engine_name: str,
     mode: str,
+    simulator: bool,
     strict_dq_commands: bool,
     single_run: bool,
 ) -> None:
@@ -71,20 +81,26 @@ def proxy(
         artifacts_root=artifacts_root,
         agent_id=agent_id,
         agent_version=agent_version,
+        engine_name=engine_name,
         mode=EnforcementMode(mode),
         strict_dq_on_command_violation=strict_dq_commands,
+        is_simulator=simulator,
     )
 
+    sim_tag = " [SIMULATOR — UNOFFICIAL]" if ev_proxy.is_simulator else ""
     if single_run:
-        click.echo(f"DAIT Ironman Evaluator listening on {listen_host}:{listen_port} (single-run mode)...")
+        click.echo(f"DAIT Ironman Evaluator{sim_tag} listening on {listen_host}:{listen_port} (single-run mode)...")
         res = asyncio.run(ev_proxy.serve_one_run())
         click.echo(
-            f"Run {res.run_id} finished: status={res.status} depth={res.max_depth}/48 "
-            f"xp={res.final_xp} CAH={res.autopsy_report.credit_assignment_horizon} "
+            f"Run {res.run_id} finished{sim_tag}: engine={res.engine_name} status={res.status} "
+            f"depth={res.max_depth}/48 clvl={res.final_level} xp={res.final_xp:,} "
+            f"CAH={res.autopsy_report.credit_assignment_horizon} "
             f"cause={res.autopsy_report.proximate_cause} artifacts={res.artifacts_dir}"
         )
+        if res.replay_path is not None:
+            click.echo(f"Replay saved -> {res.replay_path} (sha256={res.replay_sha256[:12]})")
     else:
-        click.echo(f"DAIT Ironman Evaluator listening on {listen_host}:{listen_port} -> engine {engine_host}:{engine_port}")
+        click.echo(f"DAIT Ironman Evaluator{sim_tag} listening on {listen_host}:{listen_port} -> engine {engine_host}:{engine_port}")
         asyncio.run(ev_proxy.serve_forever())
 
 
@@ -119,7 +135,7 @@ def simulate(scenario: str, out_dir: str, agent_prefix: str) -> None:
                     artifacts_root=out_path / "runs",
                     agent_id=agent_id,
                     agent_version="sim-0.1",
-                    mode=EnforcementMode.OFFICIAL,
+                    is_simulator=True,
                 )
                 proxy_task = asyncio.create_task(ev_proxy.serve_one_run(timeout=15.0))
                 while ev_proxy.bound_port == 0:
@@ -134,19 +150,30 @@ def simulate(scenario: str, out_dir: str, agent_prefix: str) -> None:
     results = asyncio.run(_run_all())
     for sc, res in results:
         click.echo(
-            f"[{sc}] run_id={res.run_id} status={res.status} depth={res.max_depth}/48 "
-            f"xp={res.final_xp} clear={res.ironman_clear} CAH={res.autopsy_report.credit_assignment_horizon} "
+            f"[{sc}] [SIMULATOR — UNOFFICIAL] run_id={res.run_id} status={res.status} depth={res.max_depth}/48 "
+            f"clvl={res.final_level} xp={res.final_xp:,} clear={res.ironman_clear} "
+            f"CAH={res.autopsy_report.credit_assignment_horizon} "
             f"cause={res.autopsy_report.proximate_cause} leaks_stripped={res.sanitization_totals['total_leaks_stripped']} "
             f"blocked_cmds={res.blocked_commands_count} artifacts={res.artifacts_dir}"
         )
 
     store = LedgerStore(ledger_path)
     chain_ok, errs = store.verify_chain()
-    lb = store.get_leaderboard(mode="official")
-    recent = store.list_runs(mode="official")
-    lb_html = render_leaderboard_html(lb, chain_valid=chain_ok, recent_runs=recent)
+    official_lb = store.get_leaderboard(mode="official")
+    sim_lb = store.get_leaderboard(mode="simulator")
+    recent = store.list_runs(mode="simulator")
+    lb_html = render_leaderboard_html(
+        sim_lb,
+        chain_valid=chain_ok,
+        recent_runs=recent,
+        mode_label="Simulator Practice (Unofficial — excluded from Official DevilutionX standings)",
+    )
     (out_path / "leaderboard.html").write_text(lb_html, encoding="utf-8")
-    click.echo(f"Ledger chain valid: {chain_ok} ({len(errs)} errors) | Leaderboard -> {out_path / 'leaderboard.html'}")
+    click.echo(
+        f"Ledger chain valid: {chain_ok} ({len(errs)} errors) | "
+        f"Official entries={len(official_lb)} (simulator runs excluded) | "
+        f"Simulator Leaderboard -> {out_path / 'leaderboard.html'}"
+    )
 
 
 @main.command()
@@ -182,7 +209,12 @@ def autopsy(
 
 @main.command()
 @click.option("--db", "db_path", default="dait_ledger.sqlite", show_default=True, help="SQLite ledger path.")
-@click.option("--mode", default="official", show_default=True, help="Evaluation mode filter (`all` for all).")
+@click.option(
+    "--mode",
+    default="official",
+    show_default=True,
+    help="Evaluation mode filter (`official` = DevilutionX only, `simulator`, or `all`).",
+)
 @click.option(
     "--hero-class",
     default="all",
@@ -201,7 +233,12 @@ def leaderboard(db_path: str, mode: str, hero_class: str, verify: bool, html_out
     entries = store.get_leaderboard(mode=mode_filter, hero_class=class_filter)
     chain_ok, errs = store.verify_chain()
 
-    click.echo("DAIT Class Leaderboard (Best Depth Reached | Crowns per Difficulty Beaten | XP Tiebreaker)")
+    mode_banner = {
+        "official": "Official (Real DevilutionX Only)",
+        "simulator": "Simulator Practice (Unofficial)",
+        "all": "All Runs (Official + Unofficial Simulator)",
+    }.get(mode, mode)
+    click.echo(f"DAIT Class Leaderboard [{mode_banner}] (Best Depth Reached | Crowns | XP Tiebreaker)")
     click.echo("-" * 92)
     click.echo(f"{'Rank':<5} {'Agent':<28} {'Class':<10} {'Depth':>7} {'Crowns':<8} {'Best XP':>10} {'Runs':>5}")
     for e in entries:
@@ -223,7 +260,10 @@ def leaderboard(db_path: str, mode: str, hero_class: str, verify: bool, html_out
     if html_out is not None:
         recent = store.list_runs(mode=mode_filter)
         html_out.parent.mkdir(parents=True, exist_ok=True)
-        html_out.write_text(render_leaderboard_html(entries, chain_valid=chain_ok, recent_runs=recent), encoding="utf-8")
+        html_out.write_text(
+            render_leaderboard_html(entries, chain_valid=chain_ok, recent_runs=recent, mode_label=mode_banner),
+            encoding="utf-8",
+        )
         click.echo(f"Exported leaderboard HTML -> {html_out}")
 
 
@@ -265,7 +305,10 @@ def sim_server(
             inject_leaks=inject_leaks,
         )
         bound = await srv.start()
-        click.echo(f"InteractiveDAPIServer listening on {host}:{bound} (seed={seed}, class={hero_class})")
+        click.echo(
+            f"InteractiveDAPIServer [SIMULATOR — UNOFFICIAL] listening on {host}:{bound} "
+            f"(seed={seed}, class={hero_class})"
+        )
         assert srv._server is not None
         try:
             async with srv._server:
@@ -274,6 +317,91 @@ def sim_server(
             await srv.stop()
 
     asyncio.run(_serve())
+
+
+@main.group()
+def replay() -> None:
+    """Verify, inspect, and render interactive HTML players for `.dait.gz` match replays."""
+
+
+@replay.command("verify")
+@click.argument("replay_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--db", "ledger_path", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Optional SQLite ledger to cross-verify.")
+@click.option("--json-out", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Write JSON verification report.")
+def replay_verify(replay_path: Path, ledger_path: Path | None, json_out: Path | None) -> None:
+    """Re-verify every frame/command in a replay against IronmanEnforcer & LedgerStore."""
+    report = verify_replay(replay_path, ledger_path=ledger_path)
+    if json_out is not None:
+        json_out.parent.mkdir(parents=True, exist_ok=True)
+        json_out.write_text(json.dumps(report.model_dump(), indent=2), encoding="utf-8")
+
+    sim_tag = " [SIMULATOR — UNOFFICIAL]" if report.is_simulator else " [Official DevilutionX]"
+    click.echo(
+        f"Replay {report.run_id}{sim_tag}: verified={report.verified} "
+        f"engine={report.engine_name} status={report.replayed_status} "
+        f"depth={report.replayed_depth}/48 crowns={report.difficulties_beaten} "
+        f"clvl={report.replayed_level} xp={report.replayed_xp:,} ticks={report.total_ticks} "
+        f"sha256={report.replay_sha256[:12]}"
+    )
+    if report.ledger_checked:
+        click.echo(f"Ledger Match: {report.ledger_match}")
+    for anom in report.anomalies:
+        click.echo(f"  [ANOMALY] {anom}")
+    for err in report.errors:
+        click.echo(f"  [ERROR]   {err}")
+    if not report.verified:
+        raise SystemExit(1)
+
+
+@replay.command("render")
+@click.argument("replay_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--db", "ledger_path", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Optional SQLite ledger.")
+@click.option("--out", "out_html", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Output HTML path.")
+@click.option("--stride", default=1, type=int, show_default=True, help="Keep 1 of N ordinary frames (keyframes preserved).")
+@click.option("--max-frames", default=3000, type=int, show_default=True, help="Max rendered frames.")
+def replay_render(
+    replay_path: Path,
+    ledger_path: Path | None,
+    out_html: Path | None,
+    stride: int,
+    max_frames: int,
+) -> None:
+    """Render a standalone interactive HTML5 Match Replay Player."""
+    target = out_html if out_html is not None else (replay_path.parent / "replay.html")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    html_text = render_replay_html(
+        replay_path,
+        ledger_path=ledger_path,
+        stride=stride,
+        max_frames=max_frames,
+    )
+    target.write_text(html_text, encoding="utf-8")
+    click.echo(f"Rendered HTML replay -> {target} ({len(html_text):,} bytes)")
+
+
+@replay.command("inspect")
+@click.argument("replay_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--floor", type=int, default=None, help="Inspect key snapshots on canonical DAIT floor depth (0..48).")
+@click.option("--tick", type=int, default=None, help="Inspect one specific tick.")
+@click.option("--from-tick", type=int, default=None, help="Start tick for slice.")
+@click.option("--to-tick", type=int, default=None, help="End tick for slice.")
+def replay_inspect(
+    replay_path: Path,
+    floor: int | None,
+    tick: int | None,
+    from_tick: int | None,
+    to_tick: int | None,
+) -> None:
+    """Print key moments and ASCII tactical map frames for quick terminal validation."""
+    click.echo(
+        format_replay_ascii(
+            replay_path,
+            tick=tick,
+            from_tick=from_tick,
+            to_tick=to_tick,
+            floor=floor,
+        )
+    )
 
 
 if __name__ == "__main__":

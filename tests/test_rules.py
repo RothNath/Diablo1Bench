@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dait.constants import (
+    DIFFICULTY_MIN_XP,
     DUR_INDESTRUCTIBLE,
+    MAX_EXPERIENCE,
+    SIMULATOR_ENGINE_NAME,
     Difficulty,
     EquipSlot,
     HeroClass,
@@ -16,6 +19,7 @@ from dait.constants import (
     StoreOption,
     TriggerType,
     display_to_raw_hp,
+    level_for_experience,
 )
 from dait.proto import command_pb2, data_pb2, game_pb2
 from dait.rules import EnforcementMode, IronmanEnforcer, IronmanPhase, sanitize_frame
@@ -187,31 +191,41 @@ def test_rule4_no_backtracking_town_shortcuts_and_setlevel() -> None:
 
 def test_rule6_and_3_difficulty_full_48_floor_progression() -> None:
     enf = IronmanEnforcer()
-    assert enf.validate_frame(_make_valid_frame(diff=0, currlevel=0), 0).valid
+    assert enf.validate_frame(_make_valid_frame(diff=0, currlevel=0, level=1, xp=0), 0).valid
+    xp = 0
     for lvl in range(1, 17):
-        f = _make_valid_frame(diff=0, currlevel=lvl, xp=lvl * 100)
+        xp += 70_000
+        f = _make_valid_frame(diff=0, currlevel=lvl, level=level_for_experience(xp), xp=xp)
         if lvl == 16:
             f.monsterData.add(index=1, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
         res = enf.validate_frame(f, lvl)
         assert res.valid and not res.terminal
 
-    # Enter Nightmare Town (diff=1, currlevel=0) legally after killing Normal Diablo
-    res_nm_town = enf.validate_frame(_make_valid_frame(diff=1, currlevel=0, xp=1600), 17)
+    # Enter Nightmare Town (diff=1, currlevel=0) legally after killing Normal Diablo at >= clvl 20 / 1,025,154 XP
+    res_nm_town = enf.validate_frame(
+        _make_valid_frame(diff=1, currlevel=0, level=level_for_experience(xp), xp=xp),
+        17,
+    )
     assert res_nm_town.valid and res_nm_town.phase == IronmanPhase.POST_NORMAL_TOWN
 
     for lvl in range(1, 17):
-        f = _make_valid_frame(diff=1, currlevel=lvl, xp=1600 + lvl * 200)
+        xp += 950_000
+        f = _make_valid_frame(diff=1, currlevel=lvl, level=level_for_experience(xp), xp=xp)
         if lvl == 16:
             f.monsterData.add(index=2, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
         res = enf.validate_frame(f, 17 + lvl)
         assert res.valid and not res.terminal and res.depth == 16 + lvl
 
-    # Enter Hell Town (diff=2, currlevel=0) legally after killing Nightmare Diablo
-    res_hell_town = enf.validate_frame(_make_valid_frame(diff=2, currlevel=0, xp=4800), 34)
+    # Enter Hell Town (diff=2, currlevel=0) legally after killing Nightmare Diablo at >= clvl 30 / 15,571,031 XP
+    res_hell_town = enf.validate_frame(
+        _make_valid_frame(diff=2, currlevel=0, level=level_for_experience(xp), xp=xp),
+        34,
+    )
     assert res_hell_town.valid and res_hell_town.phase == IronmanPhase.POST_NIGHTMARE_TOWN
 
     for lvl in range(1, 17):
-        f = _make_valid_frame(diff=2, currlevel=lvl, xp=4800 + lvl * 300)
+        xp += 1_200_000
+        f = _make_valid_frame(diff=2, currlevel=lvl, level=level_for_experience(xp), xp=xp)
         if lvl == 16:
             f.monsterData.add(index=3, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
         res = enf.validate_frame(f, 34 + lvl)
@@ -219,6 +233,7 @@ def test_rule6_and_3_difficulty_full_48_floor_progression() -> None:
         if lvl == 16:
             assert res.terminal and res.ironman_clear and res.depth == 48
             assert res.phase == IronmanPhase.VICTORY
+            assert enf.difficulty_gate_flags == []
 
 
 def test_rule7_zero_exploit_duping_and_stash() -> None:
@@ -337,3 +352,102 @@ def test_rule10_and_rule11_multiplayer_pause_and_engine() -> None:
     enf_eng = IronmanEnforcer(engine_name="CustomHackEngine")
     res_eng = enf_eng.validate_frame(f0, 0)
     assert res_eng.phase == IronmanPhase.DISQUALIFIED and res_eng.violations[0].rule_id == 11
+
+
+def test_rule6_difficulty_gate_warning_on_underleveled_diablo_kill_and_dq_on_entry() -> None:
+    # A. Normal Diablo slain at clvl 12 (120,000 XP) -> warns without DQing legal Normal clear, then DQs Nightmare entry
+    enf = IronmanEnforcer()
+    assert enf.validate_frame(_make_valid_frame(diff=0, currlevel=0), 0).valid
+    for lvl in range(1, 17):
+        xp = lvl * 7_500
+        f = _make_valid_frame(diff=0, currlevel=lvl, level=level_for_experience(xp), xp=xp)
+        if lvl == 16:
+            f.monsterData.add(index=1, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
+        res = enf.validate_frame(f, lvl)
+        assert res.valid and not res.terminal
+
+    assert enf.difficulties_beaten == 1
+    assert len(enf.difficulty_gate_flags) == 1
+    assert "DIFFICULTY_GATE_ISSUE" in enf.difficulty_gate_flags[0]
+    assert any(v.severity == "WARNING" and v.rule_id == 6 for v in enf.violations)
+
+    res_nm_dq = enf.validate_frame(
+        _make_valid_frame(diff=1, currlevel=0, level=level_for_experience(120_000), xp=120_000),
+        17,
+    )
+    assert not res_nm_dq.valid and res_nm_dq.terminal
+    assert res_nm_dq.phase == IronmanPhase.DISQUALIFIED
+    assert res_nm_dq.violations[0].rule_id == 6
+
+    # B. Nightmare Diablo slain at clvl 23 (2,500,000 XP < Hell clvl 30 / 15,571,031 XP) -> warns, then DQs Hell entry
+    enf2 = IronmanEnforcer()
+    assert enf2.validate_frame(_make_valid_frame(diff=0, currlevel=0), 0).valid
+    xp = DIFFICULTY_MIN_XP[Difficulty.NIGHTMARE]
+    for lvl in range(1, 17):
+        f = _make_valid_frame(diff=0, currlevel=lvl, level=level_for_experience(xp), xp=xp)
+        if lvl == 16:
+            f.monsterData.add(index=1, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
+        assert enf2.validate_frame(f, lvl).valid
+    assert enf2.difficulty_gate_flags == []
+
+    assert enf2.validate_frame(_make_valid_frame(diff=1, currlevel=0, level=20, xp=xp), 17).valid
+    nm_xp = 2_500_000
+    for lvl in range(1, 17):
+        f = _make_valid_frame(diff=1, currlevel=lvl, level=level_for_experience(nm_xp), xp=nm_xp)
+        if lvl == 16:
+            f.monsterData.add(index=2, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
+        res_nm = enf2.validate_frame(f, 17 + lvl)
+        assert res_nm.valid and not res_nm.terminal
+
+    assert enf2.difficulties_beaten == 2
+    assert len(enf2.difficulty_gate_flags) == 1 and "Hell" in enf2.difficulty_gate_flags[0]
+
+    res_hell_dq = enf2.validate_frame(
+        _make_valid_frame(diff=2, currlevel=0, level=level_for_experience(nm_xp), xp=nm_xp),
+        34,
+    )
+    assert not res_hell_dq.valid and res_hell_dq.terminal and res_hell_dq.violations[0].rule_id == 6
+
+
+def test_rule7_level_cap_xp_consistency_and_stat_caps() -> None:
+    # 1. Level > 50 -> Rule #7 DQ
+    enf_lvl = IronmanEnforcer()
+    assert enf_lvl.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    res_lvl = enf_lvl.validate_frame(_make_valid_frame(currlevel=1, level=51, xp=MAX_EXPERIENCE), 1)
+    assert res_lvl.phase == IronmanPhase.DISQUALIFIED and res_lvl.violations[0].rule_id == 7
+
+    # 2. XP > MAX_EXPERIENCE -> Rule #7 DQ
+    enf_xp = IronmanEnforcer()
+    assert enf_xp.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    res_xp = enf_xp.validate_frame(_make_valid_frame(currlevel=1, level=50, xp=MAX_EXPERIENCE + 1), 1)
+    assert res_xp.phase == IronmanPhase.DISQUALIFIED and res_xp.violations[0].rule_id == 7
+
+    # 3. _pLevel inconsistent with ExpLvlsTbl -> Rule #7 DQ
+    enf_cons = IronmanEnforcer()
+    assert enf_cons.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    res_cons = enf_cons.validate_frame(_make_valid_frame(currlevel=1, level=20, xp=1000), 1)
+    assert res_cons.phase == IronmanPhase.DISQUALIFIED and res_cons.violations[0].rule_id == 7
+
+    # 4. Warrior _pBaseVit > 100 (exceeds Warrior cap 100) -> Rule #7 DQ
+    enf_stat = IronmanEnforcer()
+    assert enf_stat.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    f_stat = _make_valid_frame(currlevel=1, hero_class=HeroClass.WARRIOR)
+    f_stat.playerData[0]._pBaseVit = 101
+    res_stat = enf_stat.validate_frame(f_stat, 1)
+    assert res_stat.phase == IronmanPhase.DISQUALIFIED and res_stat.violations[0].rule_id == 7
+
+
+def test_rule11_rejects_simulator_in_official_mode_allows_in_simulator_mode() -> None:
+    f0 = _make_valid_frame()
+    enf_bad = IronmanEnforcer(mode=EnforcementMode.OFFICIAL, engine_name=SIMULATOR_ENGINE_NAME)
+    res_bad = enf_bad.validate_frame(f0, 0)
+    assert res_bad.phase == IronmanPhase.DISQUALIFIED and res_bad.violations[0].rule_id == 11
+
+    enf_sim = IronmanEnforcer(mode=EnforcementMode.SIMULATOR, engine_name=SIMULATOR_ENGINE_NAME)
+    res_ok = enf_sim.validate_frame(f0, 0)
+    assert res_ok.valid and not res_ok.terminal
+
+    fps_cmd = command_pb2.Command()
+    fps_cmd.setFPS.FPS = 100
+    assert not enf_sim.gate_command(fps_cmd, f0, 0).allowed
+

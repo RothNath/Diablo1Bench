@@ -25,7 +25,19 @@ MAX_DAIT_DEPTH = 48
 
 # Authoritative DAIT Engine specification
 EXPECTED_ENGINE_NAME = "DevilutionX"
+SIMULATOR_ENGINE_NAME = "DAIT-Simulator"
 EXPECTED_PROTOCOL_SPEC = "DAPI-Protobuf-v1"
+
+
+def is_official_devilutionx_engine(engine_name: str | None) -> bool:
+    """Return True only when engine_name identifies a real DevilutionX build (never a simulator)."""
+    if not engine_name:
+        return False
+    lower = engine_name.strip().lower()
+    if "simulator" in lower or lower == SIMULATOR_ENGINE_NAME.lower():
+        return False
+    return "devilutionx" in lower
+
 
 # Default DAPI network ports (Source/dapi/Backend/DAPIBackendCore/DAPIProtoClient.cpp)
 DEFAULT_DAPI_DISCOVERY_PORT = 1024
@@ -112,6 +124,103 @@ DIFFICULTY_NAMES: dict[int, str] = {
     Difficulty.HELL: "Hell",
 }
 
+# Authentic Diablo 1 / DevilutionX level & experience progression (ExpLvlsTbl)
+MAX_PLAYER_LEVEL = 50
+EXP_LEVEL_THRESHOLDS: tuple[int, ...] = (
+    0,
+    2_000,
+    4_620,
+    8_040,
+    12_489,
+    18_258,
+    25_712,
+    35_309,
+    47_622,
+    63_364,
+    83_419,
+    108_879,
+    141_086,
+    181_683,
+    231_075,
+    313_656,
+    424_067,
+    571_190,
+    766_569,
+    1_025_154,
+    1_366_227,
+    1_814_568,
+    2_401_895,
+    3_168_651,
+    4_166_200,
+    5_459_523,
+    7_130_496,
+    9_281_874,
+    12_042_092,
+    15_571_031,
+    20_066_900,
+    25_774_405,
+    32_994_399,
+    42_095_202,
+    53_525_811,
+    67_831_218,
+    85_670_061,
+    107_834_823,
+    135_274_799,
+    169_122_009,
+    210_720_231,
+    261_657_253,
+    323_800_420,
+    399_335_440,
+    490_808_349,
+    601_170_414,
+    733_825_617,
+    892_680_222,
+    1_082_908_612,
+    1_310_707_109,
+    1_583_495_809,
+)
+MAX_EXPERIENCE = EXP_LEVEL_THRESHOLDS[MAX_PLAYER_LEVEL]
+
+# Multiplayer difficulty entry gates (DevilutionX / Diablo 1: clvl 20 Nightmare, clvl 30 Hell)
+DIFFICULTY_MIN_LEVEL: dict[int, int] = {
+    Difficulty.NORMAL: 1,
+    Difficulty.NIGHTMARE: 20,
+    Difficulty.HELL: 30,
+}
+
+DIFFICULTY_MIN_XP: dict[int, int] = {
+    Difficulty.NORMAL: EXP_LEVEL_THRESHOLDS[0],
+    Difficulty.NIGHTMARE: EXP_LEVEL_THRESHOLDS[19],  # 1,025,154 XP (clvl 20)
+    Difficulty.HELL: EXP_LEVEL_THRESHOLDS[29],       # 15,571,031 XP (clvl 30)
+}
+
+# Authentic Diablo 1 / DevilutionX base attribute caps (MaxStats)
+CLASS_MAX_BASE_STATS: dict[int, dict[str, int]] = {
+    HeroClass.WARRIOR: {"str": 250, "mag": 50, "dex": 60, "vit": 100},
+    HeroClass.ROGUE: {"str": 55, "mag": 70, "dex": 250, "vit": 80},
+    HeroClass.SORCERER: {"str": 45, "mag": 250, "dex": 85, "vit": 80},
+    HeroClass.MONK: {"str": 150, "mag": 80, "dex": 150, "vit": 80},
+    HeroClass.BARD: {"str": 120, "mag": 120, "dex": 120, "vit": 100},
+    HeroClass.BARBARIAN: {"str": 255, "mag": 0, "dex": 55, "vit": 150},
+}
+
+
+def min_xp_for_level(level: int) -> int:
+    """Return the minimum Diablo 1 cumulative XP required for `level` (1..50)."""
+    if level < 1 or level > MAX_PLAYER_LEVEL:
+        raise ValueError(f"Diablo 1 character level must be 1..{MAX_PLAYER_LEVEL}, got {level}")
+    return EXP_LEVEL_THRESHOLDS[level - 1]
+
+
+def level_for_experience(xp: int) -> int:
+    """Return the authentic Diablo 1 character level (1..50) corresponding to `xp`."""
+    if xp <= 0:
+        return 1
+    for lvl in range(MAX_PLAYER_LEVEL, 0, -1):
+        if xp >= EXP_LEVEL_THRESHOLDS[lvl - 1]:
+            return lvl
+    return 1
+
 
 class PlayerMode(IntEnum):
     PM_STAND = 0
@@ -126,6 +235,24 @@ class PlayerMode(IntEnum):
     PM_SPELL = 9
     PM_NEWLVL = 10
     PM_QUIT = 11
+
+
+class CursorId(IntEnum):
+    """Verified cursor_id values from DevilutionX Source/cursor.h."""
+
+    CURSOR_NONE = 0
+    CURSOR_HAND = 1
+    CURSOR_IDENTIFY = 2
+    CURSOR_REPAIR = 3
+    CURSOR_RECHARGE = 4
+    CURSOR_DISARM = 5
+    CURSOR_OIL = 6
+    CURSOR_TELEKINESIS = 7
+    CURSOR_RESURRECT = 8
+    CURSOR_TELEPORT = 9
+    CURSOR_HEALOTHER = 10
+    CURSOR_HOURGLASS = 11
+    CURSOR_FIRSTITEM = 12
 
 
 class MonsterMode(IntEnum):

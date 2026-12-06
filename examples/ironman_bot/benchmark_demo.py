@@ -104,8 +104,7 @@ def _run_match(
                 "example-bot",
                 "--agent-version",
                 "0.2",
-                "--mode",
-                "official",
+                "--simulator",
                 "--single-run",
             ],
             stdout=subprocess.PIPE,
@@ -130,12 +129,14 @@ def _run_match(
 
         # Parse run_id and artifacts directory from proxy output
         rm = re.search(
-            r"Run (run-[a-f0-9]+) finished: status=(\w+) depth=(\d+)/48 xp=(\d+) CAH=(\d+) cause=(\S+) artifacts=(.+)",
+            r"Run (run-[a-f0-9]+) finished(?: \[SIMULATOR [^\]]+\])?: "
+            r"engine=(\S+) status=(\w+) depth=(\d+)/48 clvl=(\d+) xp=([\d,]+) "
+            r"CAH=(\d+) cause=(\S+) artifacts=(.+)",
             stdout_p,
         )
         if not rm:
             raise RuntimeError(f"Unexpected proxy output: {stdout_p!r}")
-        run_id, status, depth, xp, cah, cause, art_dir = rm.groups()
+        run_id, engine_name, status, depth, clvl, xp_str, cah, cause, art_dir = rm.groups()
         autopsy_data = json.loads((Path(art_dir.strip()) / "autopsy.json").read_text(encoding="utf-8"))
         ticks = int(bot_summary.get("ticks", 0))
         tps = ticks / elapsed_s
@@ -143,9 +144,12 @@ def _run_match(
             "hero_class": hero_class,
             "seed": seed,
             "run_id": run_id,
+            "engine_name": engine_name,
+            "is_simulator": bool(autopsy_data.get("is_simulator", True)),
             "status": status,
             "depth": int(depth),
-            "xp": int(xp),
+            "clvl": int(clvl),
+            "xp": int(xp_str.replace(",", "")),
             "cah": int(cah),
             "cause": cause,
             "ticks": ticks,
@@ -156,6 +160,7 @@ def _run_match(
             "durability_eff": autopsy_data["durability_efficiency_index"],
             "poison_score": autopsy_data["irreversible_poisoning_score"],
             "drift": autopsy_data["strategic_drift_score"],
+            "gate_flags": autopsy_data.get("difficulty_gate_flags", []),
         }
     finally:
         if proxy_proc is not None and proxy_proc.poll() is None:
@@ -167,9 +172,11 @@ def _run_match(
 
 
 def _format_run_line(res: dict) -> str:
+    sim_tag = "[SIMULATOR — UNOFFICIAL] " if res.get("is_simulator", True) else ""
     return (
-        f"[{res['hero_class']:<8} seed={res['seed']}] "
-        f"status={res['status']:<7} depth={res['depth']:>2}/48 xp={res['xp']:>6} "
+        f"{sim_tag}[{res['hero_class']:<8} seed={res['seed']}] "
+        f"engine={res.get('engine_name', 'DAIT-Simulator')} status={res['status']:<12} "
+        f"depth={res['depth']:>2}/48 clvl={res.get('clvl', 1):>2} xp={res['xp']:>10,} "
         f"ticks={res['ticks']:>5} time={res['elapsed_s']:.2f}s "
         f"({res['tps']:.1f} TPS / {res['realtime_x']:.1f}x) "
         f"pot_eff={res['potion_eff']:.2%} dur_eff={res['durability_eff']:.2%} "
@@ -184,7 +191,7 @@ def _format_run_line(res: dict) -> str:
 @click.option("--max-ticks", default=12000, type=int, show_default=True)
 @click.option("--out", "out_dir", default="/tmp/dait_bot_bench", show_default=True)
 def main(classes: str, seeds: str, workers: int, max_ticks: int, out_dir: str) -> None:
-    """Evaluate the standalone `example-bot` across hero classes & procedural seeds."""
+    """Evaluate the standalone `example-bot` across hero classes & procedural seeds (Simulator Practice)."""
     class_list = [c.strip().lower() for c in classes.split(",") if c.strip()]
     for c in class_list:
         if c not in VALID_CLASSES:
@@ -236,13 +243,29 @@ def main(classes: str, seeds: str, workers: int, max_ticks: int, out_dir: str) -
     agg_tps = total_ticks / wall_elapsed
     mean_run_tps = total_ticks / max(1e-6, sum_run_time)
     click.echo(
-        f"\nCompleted {len(results)} runs ({total_ticks} ticks, workers={worker_count}) in {wall_elapsed:.2f}s wall "
+        f"\n[SIMULATOR — UNOFFICIAL] Completed {len(results)} runs ({total_ticks} ticks, workers={worker_count}) in {wall_elapsed:.2f}s wall "
         f"-> aggregate {agg_tps:.1f} TPS ({agg_tps / 20.0:.1f}x realtime) | "
         f"per-run avg {mean_run_tps:.1f} TPS ({mean_run_tps / 20.0:.1f}x realtime)"
     )
 
     lb_html = out_path / "leaderboard.html"
-    lb_out = subprocess.check_output(
+    sim_lb_out = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "dait.cli",
+            "leaderboard",
+            "--db",
+            str(ledger_path),
+            "--mode",
+            "simulator",
+            "--verify",
+            "--html",
+            str(lb_html),
+        ],
+        text=True,
+    )
+    official_lb_out = subprocess.check_output(
         [
             sys.executable,
             "-m",
@@ -253,12 +276,12 @@ def main(classes: str, seeds: str, workers: int, max_ticks: int, out_dir: str) -
             "--mode",
             "official",
             "--verify",
-            "--html",
-            str(lb_html),
         ],
         text=True,
     )
-    click.echo("\n" + lb_out.strip())
+    click.echo("\n" + sim_lb_out.strip())
+    click.echo("\nOfficial DevilutionX Standings Verification (must exclude simulator runs):")
+    click.echo(official_lb_out.strip())
 
 
 if __name__ == "__main__":

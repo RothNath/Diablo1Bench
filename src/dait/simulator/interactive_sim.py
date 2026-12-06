@@ -19,8 +19,14 @@ import socket
 from dataclasses import dataclass, field
 
 from dait.constants import (
+    CLASS_MAX_BASE_STATS,
+    DIFFICULTY_MIN_LEVEL,
+    DIFFICULTY_MIN_XP,
     DUR_INDESTRUCTIBLE,
+    EXP_LEVEL_THRESHOLDS,
     LEVELS_PER_DIFFICULTY,
+    MAX_EXPERIENCE,
+    MAX_PLAYER_LEVEL,
     Difficulty,
     EquipSlot,
     HeroClass,
@@ -129,6 +135,7 @@ class _SimMonster:
     min_dam: int
     max_dam: int
     xp: int
+    mlvl: int = 1
     mtype: int = 1
     unique: bool = False
     is_black_death: bool = False
@@ -274,6 +281,7 @@ class InteractiveDAPIServer:
         self.store_stock: list[int] = []
         self._swing_counter = 0
         self._diablo_death_pending_advance = False
+        self._gate_blocked_stop = False
 
         self._init_hero_inventory()
         self._ensure_floor(0, 0)
@@ -425,6 +433,11 @@ class InteractiveDAPIServer:
             )
 
         depth = diff * LEVELS_PER_DIFFICULTY + lvl
+        hp_mult = 1 if diff == 0 else (3 if diff == 1 else 4)
+        floor_mlvl = min(
+            50,
+            lvl + (15 if diff == Difficulty.NIGHTMARE else (30 if diff == Difficulty.HELL else 0)),
+        )
         monsters: list[_SimMonster] = []
         midx = 1
 
@@ -433,50 +446,74 @@ class InteractiveDAPIServer:
         offsets = [(23, 9), (25, 10), (24, 12), (26, 9)]
         for k in range(pack_size):
             mx, my = offsets[k]
-            if depth >= 3 and k == 1:
+            if 3 <= lvl <= 5 and k == 1:
+                base_xp = 120 + lvl * 140
+                scaled_xp = (
+                    base_xp
+                    if diff == Difficulty.NORMAL
+                    else (2 * base_xp + 2000 if diff == Difficulty.NIGHTMARE else 4 * base_xp + 4000)
+                )
+                m_hp = (14 + lvl * 3) * hp_mult
                 monsters.append(
                     _SimMonster(
                         index=midx,
                         name="Black Death",
                         x=mx,
                         y=my,
-                        hp=22 + depth * 4,
-                        max_hp=22 + depth * 4,
-                        min_dam=3 + depth,
-                        max_dam=5 + depth,
-                        xp=180 + depth * 55,
+                        hp=m_hp,
+                        max_hp=m_hp,
+                        min_dam=2 + int(lvl * 0.5) + diff * 6,
+                        max_dam=4 + int(lvl * 0.7) + diff * 8,
+                        xp=scaled_xp,
+                        mlvl=floor_mlvl,
                         is_black_death=True,
                     )
                 )
             else:
+                base_xp = 80 + lvl * 120
+                scaled_xp = (
+                    base_xp
+                    if diff == Difficulty.NORMAL
+                    else (2 * base_xp + 2000 if diff == Difficulty.NIGHTMARE else 4 * base_xp + 4000)
+                )
+                m_hp = (10 + lvl * 3) * hp_mult
                 monsters.append(
                     _SimMonster(
                         index=midx,
                         name="Skeleton" if depth < 5 else "Horror",
                         x=mx,
                         y=my,
-                        hp=16 + depth * 4,
-                        max_hp=16 + depth * 4,
-                        min_dam=3 + depth,
-                        max_dam=6 + depth,
-                        xp=130 + depth * 45,
+                        hp=m_hp,
+                        max_hp=m_hp,
+                        min_dam=2 + int(lvl * 0.5) + diff * 6,
+                        max_dam=4 + int(lvl * 0.7) + diff * 8,
+                        xp=scaled_xp,
+                        mlvl=floor_mlvl,
                     )
                 )
             midx += 1
 
         # Room 2 pack (or Diablo on floor 16)
         if lvl == 16:
+            diablo_base_xp = 3500
+            diablo_xp = (
+                diablo_base_xp
+                if diff == Difficulty.NORMAL
+                else (2 * diablo_base_xp + 2000 if diff == Difficulty.NIGHTMARE else 4 * diablo_base_xp + 4000)
+            )
+            diablo_hp = (85 + diff * 95) * hp_mult
             monsters.append(
                 _SimMonster(
                     index=midx,
                     name="Diablo",
                     x=24,
                     y=25,
-                    hp=95 + diff * 90,
-                    max_hp=95 + diff * 90,
-                    min_dam=10 + diff * 8,
-                    max_dam=16 + diff * 10,
-                    xp=2000 + diff * 3000,
+                    hp=diablo_hp,
+                    max_hp=diablo_hp,
+                    min_dam=8 + diff * 8,
+                    max_dam=13 + diff * 10,
+                    xp=diablo_xp,
+                    mlvl=min(50, 30 + diff * 10),
                     unique=True,
                 )
             )
@@ -485,17 +522,25 @@ class InteractiveDAPIServer:
             r2_spots = [(23, 24), (25, 25), (24, 27)]
             for k, (mx, my) in enumerate(r2_spots[: (2 if depth < 4 else 3)]):
                 name = "Blood Knight" if depth >= 6 and k == 0 else ("Fallen One" if depth < 4 else "Doom Guard")
+                base_xp = 110 + lvl * 150
+                scaled_xp = (
+                    base_xp
+                    if diff == Difficulty.NORMAL
+                    else (2 * base_xp + 2000 if diff == Difficulty.NIGHTMARE else 4 * base_xp + 4000)
+                )
+                m_hp = (12 + lvl * 4) * hp_mult
                 monsters.append(
                     _SimMonster(
                         index=midx,
                         name=name,
                         x=mx,
                         y=my,
-                        hp=20 + depth * 5,
-                        max_hp=20 + depth * 5,
-                        min_dam=4 + int(depth * 1.2),
-                        max_dam=7 + int(depth * 1.3),
-                        xp=160 + depth * 50,
+                        hp=m_hp,
+                        max_hp=m_hp,
+                        min_dam=3 + int(lvl * 0.6) + diff * 7,
+                        max_dam=5 + int(lvl * 0.8) + diff * 9,
+                        xp=scaled_xp,
+                        mlvl=floor_mlvl,
                     )
                 )
                 midx += 1
@@ -645,20 +690,32 @@ class InteractiveDAPIServer:
             return
 
         if cname == "increaseStat" and self.stat_pts > 0:
+            caps = CLASS_MAX_BASE_STATS.get(
+                self.hero_class,
+                {"str": 250, "mag": 250, "dex": 250, "vit": 250},
+            )
             st = cmd.increaseStat.stat
-            if st == StatCommand.ADDSTR:
+            spent = False
+            if st == StatCommand.ADDSTR and self.base_str < caps["str"]:
                 self.base_str += 1
-            elif st == StatCommand.ADDMAG:
+                spent = True
+            elif st == StatCommand.ADDMAG and self.base_mag < caps["mag"]:
                 self.base_mag += 1
-                self.max_mana += 2
-                self.mana = min(self.max_mana, self.mana + 2)
-            elif st == StatCommand.ADDDEX:
+                mana_gain = 2 if self.hero_class == HeroClass.SORCERER else 1
+                self.max_mana += mana_gain
+                self.mana = min(self.max_mana, self.mana + mana_gain)
+                spent = True
+            elif st == StatCommand.ADDDEX and self.base_dex < caps["dex"]:
                 self.base_dex += 1
-            elif st == StatCommand.ADDVIT:
+                spent = True
+            elif st == StatCommand.ADDVIT and self.base_vit < caps["vit"]:
                 self.base_vit += 1
-                self.max_hp += 2
-                self.hp = min(self.max_hp, self.hp + 2)
-            self.stat_pts -= 1
+                hp_gain = 2 if self.hero_class == HeroClass.WARRIOR else 1
+                self.max_hp += hp_gain
+                self.hp = min(self.max_hp, self.hp + hp_gain)
+                spent = True
+            if spent:
+                self.stat_pts -= 1
             return
 
         if cname == "useBeltItem":
@@ -860,7 +917,7 @@ class InteractiveDAPIServer:
                 if target.hp <= 0:
                     target.hp = 0
                     target.mode = MonsterMode.DEATH
-                    self._grant_xp(target.xp)
+                    self._grant_xp(target.xp, mlvl=target.mlvl)
                     if target.name.lower() == "diablo":
                         self._on_diablo_slain()
                 else:
@@ -938,15 +995,23 @@ class InteractiveDAPIServer:
         if it.durability > 0:
             it.durability -= 1
 
-    def _grant_xp(self, amount: int) -> None:
-        self.xp += amount
-        next_thresh = self.plevel * 500
-        while self.xp >= next_thresh:
+    def _grant_xp(self, base_xp: int, mlvl: int = 1) -> None:
+        if self.plevel >= MAX_PLAYER_LEVEL:
+            return
+        scaled = int(base_xp * (1.0 + (mlvl - self.plevel) / 10.0))
+        scaled = max(0, scaled)
+        mp_cap = self.plevel * 200
+        gained = min(scaled, mp_cap)
+        self.xp = min(MAX_EXPERIENCE, self.xp + gained)
+        while self.plevel < MAX_PLAYER_LEVEL and self.xp >= EXP_LEVEL_THRESHOLDS[self.plevel]:
             self.plevel += 1
             self.stat_pts += 5
-            self.max_hp += 8
-            self.hp = min(self.max_hp, self.hp + 8)
-            next_thresh = self.plevel * 500
+            hp_gain = 2 if self.hero_class in {HeroClass.WARRIOR, HeroClass.ROGUE} else 1
+            mana_gain = 1 if self.hero_class == HeroClass.WARRIOR else 2
+            self.max_hp += hp_gain
+            self.hp = self.max_hp
+            self.max_mana += mana_gain
+            self.mana = self.max_mana
 
     def _descend_to(self, next_lvl: int) -> None:
         depth = self.difficulty * LEVELS_PER_DIFFICULTY + next_lvl
@@ -960,7 +1025,13 @@ class InteractiveDAPIServer:
 
     def _on_diablo_slain(self) -> None:
         if self.difficulty < Difficulty.HELL:
-            self._diablo_death_pending_advance = True
+            next_diff = self.difficulty + 1
+            min_lvl = DIFFICULTY_MIN_LEVEL[next_diff]
+            min_xp = DIFFICULTY_MIN_XP[next_diff]
+            if self.plevel >= min_lvl and self.xp >= min_xp:
+                self._diablo_death_pending_advance = True
+            else:
+                self._gate_blocked_stop = True
 
     def _step_monsters(self) -> None:
         if self.currlevel == 0 or self.hp <= 0:
@@ -981,12 +1052,28 @@ class InteractiveDAPIServer:
         strikers = adjacent_attackers[:max_strikers]
 
         _, _, ac = self._player_stats()
+        shield_iid = self.inv_body[EquipSlot.RIGHTHAND]
+        shield_it = self.items.get(shield_iid) if shield_iid >= 0 else None
+        has_shield = (
+            shield_it is not None
+            and shield_it.itype == ItemType.SHIELD
+            and (shield_it.max_dur == DUR_INDESTRUCTIBLE or shield_it.durability > 0)
+        )
         hits_taken = 0
         for m in strikers:
-            raw_dmg = self.rng.randint(m.min_dam, m.max_dam)
-            mitigated = max(2, raw_dmg - (ac // 4))
-            self.hp -= mitigated
             m.mode = MonsterMode.MELEE_ATTACK
+            hit_chance = max(0.30, min(0.85, 0.70 + (m.mlvl * 2 - ac) * 0.012))
+            if self.rng.random() > hit_chance:
+                continue
+            if has_shield:
+                block_chance = 0.35 if self.hero_class == HeroClass.WARRIOR else 0.20
+                if self.rng.random() < block_chance:
+                    if self.rng.random() < 0.35:
+                        self._wear_slot(EquipSlot.RIGHTHAND)
+                    continue
+            raw_dmg = self.rng.randint(m.min_dam, m.max_dam)
+            mitigated = max(1, raw_dmg - (ac // 4))
+            self.hp -= mitigated
             hits_taken += 1
             if self.rng.random() < 0.35:
                 self._wear_slot(EquipSlot.RIGHTHAND if self.inv_body[EquipSlot.RIGHTHAND] >= 0 else EquipSlot.BODY)
@@ -1235,6 +1322,9 @@ class InteractiveDAPIServer:
 
                 batch = await read_message_batch(reader)
                 if batch is None:
+                    break
+
+                if self._gate_blocked_stop:
                     break
 
                 if self._diablo_death_pending_advance:

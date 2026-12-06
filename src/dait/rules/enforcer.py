@@ -10,13 +10,20 @@ from __future__ import annotations
 from collections import Counter
 
 from dait.constants import (
+    CLASS_MAX_BASE_STATS,
     DIABLO_BOSS_NAME,
+    DIFFICULTY_MIN_LEVEL,
+    DIFFICULTY_MIN_XP,
+    DIFFICULTY_NAMES,
     DUR_INDESTRUCTIBLE,
     EXPECTED_ENGINE_NAME,
     FORBIDDEN_DESCENT_SPELLS,
     FORBIDDEN_DESCENT_TRIGGERS,
     LEGAL_IRONMAN_CLASSES,
     LEVELS_PER_DIFFICULTY,
+    MAX_EXPERIENCE,
+    MAX_PLAYER_LEVEL,
+    SIMULATOR_ENGINE_NAME,
     Difficulty,
     EquipSlot,
     ItemMiscId,
@@ -27,6 +34,8 @@ from dait.constants import (
     StoreOption,
     TriggerType,
     canonical_depth,
+    is_official_devilutionx_engine,
+    min_xp_for_level,
     raw_to_display_hp,
 )
 from dait.proto import command_pb2, game_pb2
@@ -80,10 +89,13 @@ class IronmanEnforcer:
         self.max_depth_overall: int = resume_max_depth
         self.diablo_killed_difficulties: set[int] = set(resume_killed_difficulties or set())
         self.final_xp: int = 0
+        self.final_level: int = 1
         self.initial_validated: bool = resume_phase != IronmanPhase.PRE_NORMAL_TOWN
         self.in_setlevel: bool = False
         self.pre_setlevel_floor: int = 0
         self.violations: list[RuleViolation] = []
+        self.difficulty_gate_flags: list[str] = []
+        self._flagged_gate_kills: set[int] = set()
         self._last_repair_allowed: bool = resume_phase.is_town_window
         self._prev_durability_by_item_id: dict[int, int] = {}
 
@@ -94,6 +106,27 @@ class IronmanEnforcer:
     @property
     def difficulties_beaten(self) -> int:
         return len(self.diablo_killed_difficulties)
+
+    def _warn(
+        self,
+        rule_id: int,
+        rule_name: str,
+        frame_index: int,
+        depth: int,
+        detail: str,
+        command_type: str | None = None,
+    ) -> RuleViolation:
+        v = RuleViolation(
+            rule_id=rule_id,
+            rule_name=rule_name,
+            severity="WARNING",
+            frame_index=frame_index,
+            depth=depth,
+            detail=detail,
+            command_type=command_type,
+        )
+        self.violations.append(v)
+        return v
 
     def _dq(
         self,
@@ -137,6 +170,7 @@ class IronmanEnforcer:
                 xp=self.final_xp,
                 terminal=True,
                 ironman_clear=self.ironman_clear,
+                difficulty_gate_flags=list(self.difficulty_gate_flags),
             )
 
         frame_violations: list[RuleViolation] = []
@@ -160,9 +194,11 @@ class IronmanEnforcer:
                 violations=frame_violations,
                 terminal=True,
                 ironman_clear=False,
+                difficulty_gate_flags=list(self.difficulty_gate_flags),
             )
 
         self.final_xp = max(self.final_xp, int(player._pExperience))
+        self.final_level = max(self.final_level, int(player._pLevel))
 
         # Rule #10: Multiplayer Mode Execution & No Pause Exploit
         if frame.gameMode != 1:
@@ -186,17 +222,37 @@ class IronmanEnforcer:
                 )
             )
 
-        # Rule #11: Standardized Engine Foundation (DevilutionX)
-        if not self.engine_name or "devilutionx" not in self.engine_name.lower():
-            frame_violations.append(
-                self._dq(
-                    11,
-                    "Standardized Engine Foundation",
-                    frame_index,
-                    depth,
-                    f"Unrecognized engine '{self.engine_name}'; DevilutionX required",
+        # Rule #11: Standardized Engine Foundation (Real DevilutionX required for Official mode)
+        if self.mode == EnforcementMode.OFFICIAL:
+            if not is_official_devilutionx_engine(self.engine_name):
+                frame_violations.append(
+                    self._dq(
+                        11,
+                        "Standardized Engine Foundation",
+                        frame_index,
+                        depth,
+                        (
+                            f"Engine '{self.engine_name}' rejected in OFFICIAL mode; "
+                            f"real {EXPECTED_ENGINE_NAME} required (simulator runs do not count)"
+                        ),
+                    )
                 )
-            )
+        else:
+            lower_eng = (self.engine_name or "").strip().lower()
+            if not (
+                is_official_devilutionx_engine(self.engine_name)
+                or lower_eng == SIMULATOR_ENGINE_NAME.lower()
+                or "simulator" in lower_eng
+            ):
+                frame_violations.append(
+                    self._dq(
+                        11,
+                        "Standardized Engine Foundation",
+                        frame_index,
+                        depth,
+                        f"Unrecognized engine '{self.engine_name}'; {EXPECTED_ENGINE_NAME} or {SIMULATOR_ENGINE_NAME} required",
+                    )
+                )
 
         if self.phase == IronmanPhase.DISQUALIFIED:
             return FrameValidationResult(
@@ -207,6 +263,7 @@ class IronmanEnforcer:
                 violations=frame_violations,
                 terminal=True,
                 ironman_clear=False,
+                difficulty_gate_flags=list(self.difficulty_gate_flags),
             )
 
         # Rule #1: Fresh Character Initialization on frame 0
@@ -245,6 +302,7 @@ class IronmanEnforcer:
                     violations=frame_violations,
                     terminal=True,
                     ironman_clear=False,
+                    difficulty_gate_flags=list(self.difficulty_gate_flags),
                 )
             self.initial_validated = True
 
@@ -259,6 +317,7 @@ class IronmanEnforcer:
                 violations=frame_violations,
                 terminal=True,
                 ironman_clear=False,
+                difficulty_gate_flags=list(self.difficulty_gate_flags),
             )
 
         # Rule #3: Permadeath check
@@ -273,10 +332,11 @@ class IronmanEnforcer:
                 violations=frame_violations,
                 terminal=True,
                 ironman_clear=False,
+                difficulty_gate_flags=list(self.difficulty_gate_flags),
             )
 
         # Check progression & Rules #4 / #5 / #6
-        self._validate_progression(frame, frame_index, depth, frame_violations)
+        self._validate_progression(frame, player, frame_index, depth, frame_violations)
         if self.phase == IronmanPhase.DISQUALIFIED:
             return FrameValidationResult(
                 valid=False,
@@ -286,14 +346,17 @@ class IronmanEnforcer:
                 violations=frame_violations,
                 terminal=True,
                 ironman_clear=False,
+                difficulty_gate_flags=list(self.difficulty_gate_flags),
             )
 
         # Check Diablo slain on floor 16 of the current difficulty (Rules #2, #5, #6)
         if not frame.setlevel and frame.currlevel == LEVELS_PER_DIFFICULTY:
             for m in frame.monsterData:
                 if DIABLO_BOSS_NAME in m.name.lower() and m.mode == MonsterMode.DEATH:
-                    self.diablo_killed_difficulties.add(frame.gnDifficulty)
-                    if frame.gnDifficulty == Difficulty.HELL:
+                    diff_killed = int(frame.gnDifficulty)
+                    newly_killed = diff_killed not in self.diablo_killed_difficulties
+                    self.diablo_killed_difficulties.add(diff_killed)
+                    if diff_killed == Difficulty.HELL:
                         self.phase = IronmanPhase.VICTORY
                         self.max_depth_overall = 48
                         return FrameValidationResult(
@@ -304,7 +367,38 @@ class IronmanEnforcer:
                             violations=frame_violations,
                             terminal=True,
                             ironman_clear=True,
+                            difficulty_gate_flags=list(self.difficulty_gate_flags),
                         )
+                    if (
+                        newly_killed
+                        and diff_killed in (Difficulty.NORMAL, Difficulty.NIGHTMARE)
+                        and diff_killed not in self._flagged_gate_kills
+                    ):
+                        next_diff = diff_killed + 1
+                        min_lvl = DIFFICULTY_MIN_LEVEL[next_diff]
+                        min_xp = DIFFICULTY_MIN_XP[next_diff]
+                        plvl = int(player._pLevel)
+                        pxp = int(player._pExperience)
+                        if plvl < min_lvl or pxp < min_xp:
+                            self._flagged_gate_kills.add(diff_killed)
+                            diff_name = DIFFICULTY_NAMES.get(diff_killed, str(diff_killed))
+                            next_name = DIFFICULTY_NAMES.get(next_diff, str(next_diff))
+                            flag_msg = (
+                                f"DIFFICULTY_GATE_ISSUE: {diff_name} Diablo slain at clvl {plvl} "
+                                f"({pxp:,} XP), below Multiplayer {next_name} entry gate "
+                                f"(requires clvl {min_lvl} / {min_xp:,} XP)"
+                            )
+                            self.difficulty_gate_flags.append(flag_msg)
+                            frame_violations.append(
+                                self._warn(
+                                    6,
+                                    "Difficulty Entry Gates",
+                                    frame_index,
+                                    depth,
+                                    flag_msg,
+                                )
+                            )
+                    break
 
         return FrameValidationResult(
             valid=True,
@@ -314,6 +408,7 @@ class IronmanEnforcer:
             violations=frame_violations,
             terminal=False,
             ironman_clear=False,
+            difficulty_gate_flags=list(self.difficulty_gate_flags),
         )
 
     def _check_zero_exploit(
@@ -416,9 +511,74 @@ class IronmanEnforcer:
                     )
                     return
 
+        # 5. Authentic Diablo 1 level cap (1..50), ExpLvlsTbl consistency, and class base-stat caps
+        plvl = int(player._pLevel)
+        pxp = int(player._pExperience)
+        if plvl < 1 or plvl > MAX_PLAYER_LEVEL:
+            out_violations.append(
+                self._dq(
+                    7,
+                    "Zero Exploit / No Duping Policy",
+                    frame_index,
+                    depth,
+                    f"Illegal character level _pLevel={plvl} (Diablo 1 valid range is 1..{MAX_PLAYER_LEVEL})",
+                )
+            )
+            return
+        if pxp < 0 or pxp > MAX_EXPERIENCE:
+            out_violations.append(
+                self._dq(
+                    7,
+                    "Zero Exploit / No Duping Policy",
+                    frame_index,
+                    depth,
+                    f"Illegal character XP _pExperience={pxp:,} (Diablo 1 cap is {MAX_EXPERIENCE:,})",
+                )
+            )
+            return
+        req_xp = min_xp_for_level(plvl)
+        if pxp < req_xp:
+            out_violations.append(
+                self._dq(
+                    7,
+                    "Zero Exploit / No Duping Policy",
+                    frame_index,
+                    depth,
+                    f"Level/XP inconsistency: _pLevel={plvl} requires >= {req_xp:,} XP, observed {pxp:,}",
+                )
+            )
+            return
+
+        caps = CLASS_MAX_BASE_STATS.get(int(player._pClass))
+        if caps is not None:
+            stat_checks = (
+                ("_pBaseStr", int(player._pBaseStr), caps["str"]),
+                ("_pBaseMag", int(player._pBaseMag), caps["mag"]),
+                ("_pBaseDex", int(player._pBaseDex), caps["dex"]),
+                ("_pBaseVit", int(player._pBaseVit), caps["vit"]),
+            )
+            exceeded = [
+                f"{stat_name}={val} (cap {cap})"
+                for stat_name, val, cap in stat_checks
+                if val < 0 or val > cap
+            ]
+            if exceeded:
+                out_violations.append(
+                    self._dq(
+                        7,
+                        "Zero Exploit / No Duping Policy",
+                        frame_index,
+                        depth,
+                        f"Base attribute(s) exceed Diablo 1 class cap (class={player._pClass}): "
+                        + ", ".join(exceeded),
+                    )
+                )
+                return
+
     def _validate_progression(
         self,
         frame: game_pb2.FrameUpdate,
+        player,
         frame_index: int,
         depth: int,
         out_violations: list[RuleViolation],
@@ -540,6 +700,28 @@ class IronmanEnforcer:
             and lvl == 0
             and self.current_difficulty in self.diablo_killed_difficulties
         ):
+            min_lvl = DIFFICULTY_MIN_LEVEL.get(diff, 1)
+            min_xp = DIFFICULTY_MIN_XP.get(diff, 0)
+            plvl = int(player._pLevel)
+            pxp = int(player._pExperience)
+            if plvl < min_lvl or pxp < min_xp:
+                diff_name = DIFFICULTY_NAMES.get(diff, str(diff))
+                gate_msg = (
+                    f"DIFFICULTY_GATE_ISSUE: Attempted {diff_name} entry at clvl {plvl} "
+                    f"({pxp:,} XP); Diablo 1 Multiplayer requires clvl {min_lvl} / {min_xp:,} XP"
+                )
+                if gate_msg not in self.difficulty_gate_flags:
+                    self.difficulty_gate_flags.append(gate_msg)
+                out_violations.append(
+                    self._dq(
+                        6,
+                        "Difficulty Entry Gates",
+                        frame_index,
+                        depth,
+                        gate_msg,
+                    )
+                )
+                return
             self.current_difficulty = diff
             self.max_level_in_difficulty = 0
             if diff == Difficulty.NIGHTMARE:
@@ -604,12 +786,12 @@ class IronmanEnforcer:
                 f"Placing items into Stash slot {cmd.putCursorItem.target} is prohibited",
             )
 
-        # Rule #10: In official mode, disallow engine FPS tampering or pause-menu toggling
-        if self.mode == EnforcementMode.OFFICIAL:
+        # Rule #10: In official and simulator evaluation modes, disallow engine FPS tampering or pause-menu toggling
+        if self.mode in {EnforcementMode.OFFICIAL, EnforcementMode.SIMULATOR}:
             if cmd_name == "setFPS":
-                return reject(10, "Multiplayer Mode Execution", "SetFPS is restricted in Official evaluation")
+                return reject(10, "Multiplayer Mode Execution", "SetFPS is restricted in evaluation mode")
             if cmd_name == "toggleMenu":
-                return reject(10, "Multiplayer Mode Execution", "ToggleMenu is prohibited in Official evaluation")
+                return reject(10, "Multiplayer Mode Execution", "ToggleMenu is prohibited in evaluation mode")
 
         # Rule #2: Town Services allowed ONLY during the 3 discrete town windows
         if cmd_name in _TOWN_SERVICE_COMMANDS and not self.phase.is_town_window:

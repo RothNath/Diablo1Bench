@@ -6,12 +6,23 @@ and emits at most 1 `Command` per game tick. Zero core evaluator imports.
 
 from __future__ import annotations
 
-from dait.constants import HeroClass, MonsterMode, PlayerMode, ShrineType, raw_to_display_hp
+from collections import deque
+
+from dait.constants import (
+    CursorId,
+    HeroClass,
+    MonsterMode,
+    PlayerMode,
+    ShrineType,
+    raw_to_display_hp,
+)
 from dait.proto import command_pb2, game_pb2
 from dait.sdk import (
     cmd_cancel_qtext,
+    cmd_clear_cursor,
     cmd_move,
     cmd_operate_object,
+    cmd_toggle_inventory,
 )
 from examples.ironman_bot.combat import TacticalCombatController
 from examples.ironman_bot.config import BotConfig
@@ -34,9 +45,21 @@ class IronmanExampleBot:
         self._last_pos: tuple[int, int] | None = None
         self._last_goal: tuple[int, int] | None = None
         self._stalled_ticks: int = 0
+        self._tick: int = 0
+        self._last_move_tick: int = -100
+        self._recent_positions: deque[tuple[int, int]] = deque(maxlen=80)
+        self._no_progress_ticks: int = 0
+        self._last_xp_seen: int = 0
+        self._last_level_seen: int = -1
+
+    def _emit_cmd(self, cmd: command_pb2.Command) -> list[command_pb2.Command]:
+        if cmd.WhichOneof("command") == "move":
+            self._last_move_tick = self._tick
+        return [cmd]
 
     def decide(self, frame: game_pb2.FrameUpdate) -> list[command_pb2.Command]:
         """Choose 0 or 1 DAPI `Command` for the current frame."""
+        self._tick += 1
         p = next((pl for pl in frame.playerData if pl.pnum == frame.player), None)
         if p is None or p._pmode == PlayerMode.PM_DEATH:
             return []
@@ -49,14 +72,20 @@ class IronmanExampleBot:
             self._stalled_ticks = 0
         self._last_pos = cur_pos
 
-        if self._stalled_ticks >= 4 and self._last_goal is not None and self._last_goal != cur_pos:
-            self.mapper.blacklisted_targets[self._last_goal] = 12
+        if (
+            self._stalled_ticks >= self.config.stall_blacklist_ticks
+            and self._last_goal is not None
+            and self._last_goal != cur_pos
+        ):
+            self.mapper.blacklisted_targets[self._last_goal] = max(12, self.config.stall_blacklist_ticks * 2)
+            mem.cached_path_goal = None
+            mem.cached_path = []
             self._stalled_ticks = 0
 
         # 1. Drain multi-tick action sequences (e.g., cursor weapon swaps / drops)
         if self.resources.pending_actions:
             self._stalled_ticks = 0
-            return [self.resources.pending_actions.popleft()]
+            return self._emit_cmd(self.resources.pending_actions.popleft())
 
         # 2. Clear blocking NPC dialogue text
         if frame.qtextflag:
@@ -65,7 +94,35 @@ class IronmanExampleBot:
         items_by_id = {it.ID: it for it in frame.itemData}
         active_monsters = [m for m in frame.monsterData if m.mode != MonsterMode.DEATH]
 
-        # 3. Emergency potion / mana epsilon management
+        cur_lvl = int(frame.currlevel)
+        if cur_lvl != self._last_level_seen:
+            self._last_level_seen = cur_lvl
+            self._recent_positions.clear()
+            self._no_progress_ticks = 0
+        xp_now = int(p._pExperience)
+        if (
+            cur_pos not in self._recent_positions
+            or xp_now > self._last_xp_seen
+            or bool(active_monsters)
+            or frame.stextflag > 0
+        ):
+            self._no_progress_ticks = 0
+        else:
+            self._no_progress_ticks += 1
+        self._last_xp_seen = max(self._last_xp_seen, xp_now)
+        self._recent_positions.append(cur_pos)
+
+        if (
+            self._no_progress_ticks >= max(120, self.config.stall_blacklist_ticks * 4)
+            and self._last_goal is not None
+            and self._last_goal != cur_pos
+        ):
+            self.mapper.blacklisted_targets[self._last_goal] = 200
+            mem.cached_path_goal = None
+            mem.cached_path = []
+            self._no_progress_ticks = 0
+
+        # 3. Emergency potion / mana epsilon management (runs even while busy)
         pot_cmd = self.resources.maybe_drink_potion(
             frame,
             self.config,
@@ -75,9 +132,64 @@ class IronmanExampleBot:
         if pot_cmd is not None:
             return [pot_cmd]
 
+        # 3b. Complete or clear any active DevilutionX skill/scroll cursor before acting
+        if self.config.use_cursor_skill_protocol:
+            if frame.cursor == CursorId.CURSOR_REPAIR:
+                self._stalled_ticks = 0
+                eq_cmd = self.resources.maybe_maintain_equipment(
+                    frame, self.config, in_combat=False, items_by_id=items_by_id
+                )
+                return [eq_cmd] if eq_cmd is not None else [cmd_clear_cursor()]
+            if frame.cursor == CursorId.CURSOR_IDENTIFY:
+                self._stalled_ticks = 0
+                id_cmd = self.resources.maybe_use_identify_scroll(
+                    frame, self.config, items_by_id=items_by_id
+                )
+                return [id_cmd] if id_cmd is not None else [cmd_clear_cursor()]
+            if frame.cursor in {CursorId.CURSOR_RECHARGE, CursorId.CURSOR_DISARM}:
+                self._stalled_ticks = 0
+                return [cmd_clear_cursor()]
+            if (
+                frame.invflag
+                and p.HoldItem < 0
+                and frame.cursor == CursorId.CURSOR_HAND
+                and frame.stextflag == 0
+            ):
+                self._stalled_ticks = 0
+                return [cmd_toggle_inventory()]
+
+        # 3c. Respect real-time DevilutionX action/walk animations while keeping combat responsive
+        if self.config.wait_while_busy and frame.stextflag == 0:
+            if p._pmode in {
+                PlayerMode.PM_ATTACK,
+                PlayerMode.PM_RATTACK,
+                PlayerMode.PM_BLOCK,
+                PlayerMode.PM_GOTHIT,
+                PlayerMode.PM_SPELL,
+            }:
+                self._stalled_ticks = 0
+                return []
+            if p._pmode in {
+                PlayerMode.PM_WALK_NORTHWARDS,
+                PlayerMode.PM_WALK_SOUTHWARDS,
+                PlayerMode.PM_WALK_SIDEWAYS,
+            }:
+                self._stalled_ticks = 0
+                combat_interrupt = frame.currlevel > 0 and any(
+                    max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 5
+                    for m in active_monsters
+                )
+                if not combat_interrupt and (self._tick - self._last_move_tick) < 6:
+                    return []
+
         # 4. Town window handler (strictly currlevel == 0)
         if frame.currlevel == 0:
-            self._stalled_ticks = 0
+            if (
+                not self.config.wait_while_busy
+                or frame.stextflag > 0
+                or (mem.down_stairs is not None and cur_pos == mem.down_stairs)
+            ):
+                self._stalled_ticks = 0
             if frame.stextflag == 0:
                 stat_cmd = self.knapsack.maybe_allocate_stat(frame, items_by_id=items_by_id)
                 if stat_cmd is not None:
@@ -88,7 +200,11 @@ class IronmanExampleBot:
                 if eq_cmd is not None:
                     return [eq_cmd]
             town_cmd = self.town.decide_town(frame, self.mapper, mem, self.config)
-            return [town_cmd] if town_cmd is not None else []
+            if town_cmd is not None:
+                if town_cmd.WhichOneof("command") == "move":
+                    self._last_goal = (int(town_cmd.move.targetX), int(town_cmd.move.targetY))
+                return self._emit_cmd(town_cmd)
+            return []
 
         in_immediate_melee = any(
             max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 2 for m in active_monsters
@@ -121,10 +237,16 @@ class IronmanExampleBot:
                     if max(abs(spos[0] - cur_pos[0]), abs(spos[1] - cur_pos[1])) <= 2:
                         mem.visited_shrines.add(spos)
                         return [cmd_operate_object(oidx)]
-                    nxt = self.mapper.next_step_cached(mem, cur_pos, spos, monster_positions=m_pos_set)
-                    if nxt is not None and nxt not in mem.forbidden_adjacent:
+                    nxt = self.mapper.next_step_cached(
+                        mem,
+                        cur_pos,
+                        spos,
+                        monster_positions=m_pos_set,
+                        max_stride=self.config.move_step_stride,
+                    )
+                    if nxt is not None:
                         self._last_goal = spos
-                        return [cmd_move(nxt[0], nxt[1])]
+                        return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         # Pre-boss stat dump on currlevel >= 15 before engaging distant monsters
         if frame.currlevel >= 15 and not in_immediate_melee and p._pStatPts > 0:
@@ -143,7 +265,7 @@ class IronmanExampleBot:
         )
         if combat_cmd is not None:
             self._stalled_ticks = 0
-            return [combat_cmd]
+            return self._emit_cmd(combat_cmd)
 
         if self.combat.holding_choke:
             self._stalled_ticks = 0
@@ -194,7 +316,10 @@ class IronmanExampleBot:
                 or (
                     not active_monsters
                     and not has_close_loot
-                    and (len(mem.frontier_candidates) <= 3 or mem.ticks_on_floor >= 95)
+                    and (
+                        len(mem.frontier_candidates) <= 3
+                        or mem.ticks_on_floor >= self.config.quick_descend_ticks
+                    )
                 )
             )
         )
@@ -222,10 +347,16 @@ class IronmanExampleBot:
                 if sdist <= 2:
                     mem.visited_shrines.add(spos)
                     return [cmd_operate_object(oidx)]
-                nxt = self.mapper.next_step_cached(mem, cur_pos, spos, monster_positions=monster_positions)
-                if nxt is not None and nxt not in mem.forbidden_adjacent:
+                nxt = self.mapper.next_step_cached(
+                    mem,
+                    cur_pos,
+                    spos,
+                    monster_positions=monster_positions,
+                    max_stride=self.config.move_step_stride,
+                )
+                if nxt is not None:
                     self._last_goal = spos
-                    return [cmd_move(nxt[0], nxt[1])]
+                    return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         if not (frame.currlevel == 16 and active_monsters):
             loot_cmd = self.knapsack.maybe_pickup_loot(
@@ -243,16 +374,20 @@ class IronmanExampleBot:
                         self._last_goal = (int(it_match._ix), int(it_match._iy))
                 elif loot_cmd.WhichOneof("command") == "move":
                     self._last_goal = (int(loot_cmd.move.targetX), int(loot_cmd.move.targetY))
-                return [loot_cmd]
+                return self._emit_cmd(loot_cmd)
 
         # 9. Controlled descent onto down-stairs (when frontier cleared or floor tick budget reached)
         if should_descend and mem.down_stairs is not None:
+            if cur_pos == mem.down_stairs:
+                self._stalled_ticks = 0
+                return []
             nxt = self.mapper.next_step_cached(
                 mem,
                 cur_pos,
                 mem.down_stairs,
                 monster_positions=monster_positions,
                 allow_closed_doors=True,
+                max_stride=self.config.move_step_stride,
             )
             if nxt is not None:
                 door = mem.doors.get(nxt)
@@ -261,35 +396,58 @@ class IronmanExampleBot:
                 self._last_goal = mem.down_stairs
                 # If stepping next to a forbidden trigger, target down_stairs directly so Move stays legal
                 if any(max(abs(nxt[0] - fx), abs(nxt[1] - fy)) <= 1 for fx, fy in mem.forbidden_tiles):
-                    return [cmd_move(mem.down_stairs[0], mem.down_stairs[1])]
-                return [cmd_move(nxt[0], nxt[1])]
+                    return self._emit_cmd(cmd_move(mem.down_stairs[0], mem.down_stairs[1]))
+                return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         # 10. Explore unseen frontier or open blocking door
         if frontier is not None:
             if door_idx is not None:
-                if max(abs(frontier[0] - cur_pos[0]), abs(frontier[1] - cur_pos[1])) <= 2:
+                open_range = 3 if self.config.move_step_stride > 1 else 2
+                if max(abs(frontier[0] - cur_pos[0]), abs(frontier[1] - cur_pos[1])) <= open_range:
                     return [cmd_operate_object(door_idx)]
                 nxt = self.mapper.next_step_cached(
-                    mem, cur_pos, frontier, monster_positions=monster_positions, allow_closed_doors=True
+                    mem,
+                    cur_pos,
+                    frontier,
+                    monster_positions=monster_positions,
+                    allow_closed_doors=True,
+                    max_stride=self.config.move_step_stride,
                 )
-                if nxt is not None and nxt not in mem.forbidden_adjacent:
+                if nxt is not None:
+                    door_at_nxt = mem.doors.get(nxt)
+                    if door_at_nxt is not None and door_at_nxt[1] == 0:
+                        return [cmd_operate_object(door_at_nxt[0])]
                     self._last_goal = frontier
-                    return [cmd_move(nxt[0], nxt[1])]
-            nxt = self.mapper.next_step_cached(mem, cur_pos, frontier, monster_positions=monster_positions)
-            if nxt is not None and nxt not in mem.forbidden_adjacent:
+                    return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
+            nxt = self.mapper.next_step_cached(
+                mem,
+                cur_pos,
+                frontier,
+                monster_positions=monster_positions,
+                max_stride=self.config.move_step_stride,
+            )
+            if nxt is not None:
                 self._last_goal = frontier
-                return [cmd_move(nxt[0], nxt[1])]
+                return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         # Fallback: move toward down stairs if known even if path had a closed door
         if mem.down_stairs is not None:
+            if cur_pos == mem.down_stairs:
+                self._stalled_ticks = 0
+                return []
             nxt = self.mapper.next_step_cached(
-                mem, cur_pos, mem.down_stairs, monster_positions=monster_positions, allow_closed_doors=True
+                mem,
+                cur_pos,
+                mem.down_stairs,
+                monster_positions=monster_positions,
+                allow_closed_doors=True,
+                max_stride=self.config.move_step_stride,
             )
             if nxt is not None:
                 door = mem.doors.get(nxt)
                 if door is not None and door[1] == 0:
                     return [cmd_operate_object(door[0])]
-                if nxt not in mem.forbidden_adjacent or nxt == mem.down_stairs:
-                    return [cmd_move(nxt[0], nxt[1])]
+                self._last_goal = mem.down_stairs
+                return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         return []

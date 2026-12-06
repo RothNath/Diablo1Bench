@@ -32,6 +32,7 @@ async def run_bot_async(
     max_ticks: int = 12000,
     verbose: bool = False,
     connect_retries: int = 40,
+    devilutionx: bool = False,
 ) -> dict[str, int]:
     """Run `IronmanExampleBot` over TCP until terminal state or `max_ticks`."""
     client = DAPIClient()
@@ -47,9 +48,11 @@ async def run_bot_async(
     if last_exc is not None:
         raise last_exc
 
-    bot = IronmanExampleBot(BotConfig())
+    cfg = BotConfig.for_devilutionx() if devilutionx else BotConfig()
+    bot = IronmanExampleBot(cfg)
     ticks = 0
     max_depth = 0
+    prev_depth: int | None = None
     final_xp = 0
     last_hp = 0
 
@@ -61,16 +64,27 @@ async def run_bot_async(
             depth = 0 if frame.setlevel else canonical_depth(frame.gnDifficulty, frame.currlevel)
             if depth > max_depth:
                 max_depth = depth
+            px, py, pmode, clvl, max_hp = 0, 0, 0, 1, 0
             for p in frame.playerData:
                 if p.pnum == frame.player:
                     final_xp = int(p._pExperience)
                     last_hp = raw_to_display_hp(p._pHitPoints)
+                    max_hp = raw_to_display_hp(p._pMaxHP)
+                    px, py = int(p._px), int(p._py)
+                    pmode = int(p._pmode)
+                    clvl = int(p._pLevel)
                     break
 
             cmds = bot.decide(frame)
-            if verbose and (ticks % 25 == 0 or depth != max_depth):
+            log_stride = 100 if devilutionx else 25
+            if verbose and (ticks % log_stride == 0 or depth != prev_depth):
                 cname = cmds[0].WhichOneof("command") if cmds else "idle"
-                click.echo(f"[tick={ticks} depth={depth} hp={last_hp} xp={final_xp}] -> {cname}")
+                click.echo(
+                    f"[tick={ticks} diff={frame.gnDifficulty} lvl={frame.currlevel} depth={depth} "
+                    f"pos=({px},{py}) pmode={pmode} hp={last_hp}/{max_hp} clvl={clvl} xp={final_xp} "
+                    f"mobs={len(frame.monsterData)}] -> {cname}"
+                )
+            prev_depth = depth
 
             try:
                 await client.send_commands(cmds)
@@ -92,8 +106,9 @@ async def run_bot_async(
 @click.option("--host", default="127.0.0.1", show_default=True, help="DAIT Evaluator Proxy host.")
 @click.option("--port", default=1026, type=int, show_default=True, help="DAIT Evaluator Proxy TCP port.")
 @click.option("--max-ticks", default=12000, type=int, show_default=True, help="Maximum tick loop iterations.")
+@click.option("--devilutionx", is_flag=True, help="Use real-time DevilutionX timing and cursor-skill presets.")
 @click.option("--verbose", is_flag=True, help="Print periodic tick telemetry.")
-def main(host: str, port: int, max_ticks: int, verbose: bool) -> None:
+def main(host: str, port: int, max_ticks: int, devilutionx: bool, verbose: bool) -> None:
     """Connect the standalone Example Ironman Bot to a running DAIT Evaluator Proxy."""
     summary = asyncio.run(
         run_bot_async(
@@ -101,6 +116,7 @@ def main(host: str, port: int, max_ticks: int, verbose: bool) -> None:
             port=port,
             max_ticks=max_ticks,
             verbose=verbose,
+            devilutionx=devilutionx,
         )
     )
     click.echo(

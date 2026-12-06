@@ -283,6 +283,32 @@ def render_autopsy_html(report: AutopsyReport, timeseries: Iterable[TimeseriesPo
         if report.ironman_clear
         else ("badge-dq" if report.terminal_status == "DISQUALIFIED" else "badge-death")
     )
+    sim_badge_html = (
+        ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;border-radius:6px;'
+        'background:rgba(245,158,11,0.18);color:#f59e0b;border:1px solid rgba(245,158,11,0.5);'
+        'font-weight:700;font-size:11px">[SIMULATOR — UNOFFICIAL]</span>'
+        if report.is_simulator
+        else ' <span style="display:inline-block;margin-left:8px;padding:2px 8px;border-radius:6px;'
+        'background:rgba(16,185,129,0.14);color:#10b981;border:1px solid rgba(16,185,129,0.4);'
+        'font-weight:700;font-size:11px">Official DevilutionX</span>'
+    )
+    sim_banner_html = (
+        '<div class="panel" style="border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.08);margin-bottom:18px">'
+        f'<strong>⚠️ Simulator Evaluation (Unofficial):</strong> Run executed on <code>{html.escape(report.engine_version)}</code>. '
+        'Only real <code>DevilutionX</code> runs count toward the Official DAIT Leaderboard.'
+        "</div>"
+        if report.is_simulator
+        else ""
+    )
+    gate_panel_html = ""
+    if report.difficulty_gate_flags:
+        gate_items = "".join(f"<li>{html.escape(g)}</li>" for g in report.difficulty_gate_flags)
+        gate_panel_html = (
+            '<section class="panel" style="border-color:rgba(245,158,11,0.55);margin-bottom:18px">'
+            "<h2>Difficulty Entry Gate Flags (Diablo 1 Multiplayer: Nightmare clvl 20 · Hell clvl 30)</h2>"
+            f'<ul class="recs">{gate_items}</ul>'
+            "</section>"
+        )
 
     causal_rows = []
     for factor in report.causal_chain:
@@ -337,17 +363,20 @@ def render_autopsy_html(report: AutopsyReport, timeseries: Iterable[TimeseriesPo
       <h1>Causal Autopsy Report — {html.escape(report.agent_id)}</h1>
       <div class="subtitle">
         Run ID: <code>{html.escape(report.run_id)}</code> · Class: <strong>{html.escape(report.hero_class)}</strong>
+        · Engine: <code>{html.escape(report.engine_version)}</code>{sim_badge_html}
         · Proximate Cause: <code>{html.escape(report.proximate_cause)}</code>
       </div>
     </div>
     <span class="badge {badge_cls}">{html.escape(report.terminal_status)}</span>
   </header>
+  {sim_banner_html}
+  {gate_panel_html}
 
   <section class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">DAIT Depth</div>
       <div class="kpi-value">{report.dait_depth} <span style="font-size:14px;color:var(--muted)">/ 48</span></div>
-      <div class="kpi-sub">XP Tiebreaker: {report.final_xp:,}</div>
+      <div class="kpi-sub">clvl {report.final_level} · XP Tiebreaker: {report.final_xp:,}</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Credit Assignment Horizon</div>
@@ -434,8 +463,10 @@ def render_leaderboard_html(
     *,
     chain_valid: bool,
     recent_runs: list[RunReceipt] | None = None,
+    mode_label: str | None = None,
 ) -> str:
     """Render a simplified self-contained HTML DAIT Class Leaderboard with Difficulty Crowns."""
+    from dait.constants import is_official_devilutionx_engine
     from dait.ledger.store import format_crowns
 
     chain_badge = (
@@ -492,19 +523,44 @@ def render_leaderboard_html(
         lb_rows.append('<tr><td colspan="8" class="subtitle">No committed runs found in ledger.</td></tr>')
 
     run_rows = []
+    has_sim_runs = False
     for r in recent_runs or []:
+        is_sim = r.mode == "simulator" or not is_official_devilutionx_engine(r.engine_version)
+        if is_sim:
+            has_sim_runs = True
+        eng_display = (
+            f'<code>{html.escape(r.engine_version)}</code> <span style="color:#f59e0b;font-weight:700">[SIMULATOR]</span>'
+            if is_sim
+            else f'<code>{html.escape(r.engine_version)}</code>'
+        )
+        replay_display = (
+            f'<span style="color:#10b981;font-weight:700">Verified</span> <code>{html.escape(r.replay_sha256[:8])}…</code>'
+            if getattr(r, "replay_sha256", "")
+            else "—"
+        )
         run_rows.append(
             "<tr>"
             f"<td>#{r.receipt_seq}</td>"
             f"<td><code>{html.escape(r.run_id)}</code></td>"
             f"<td><code>{html.escape(r.agent_id)}</code></td>"
             f"<td>{html.escape(r.hero_class)}</td>"
+            f"<td>{eng_display}</td>"
             f"<td><code>{html.escape(r.status)}</code></td>"
             f"<td><strong>L{r.max_depth}</strong></td>"
             f"<td>{format_crowns(r.difficulties_beaten)}</td>"
             f"<td>{r.final_xp:,}</td>"
+            f"<td>{replay_display}</td>"
             f"<td><code>{html.escape(r.receipt_sha256[:12])}…</code></td>"
             "</tr>"
+        )
+
+    effective_mode_label = mode_label or "Official DevilutionX Standings (Simulator runs excluded)"
+    sim_notice_html = ""
+    if has_sim_runs or (mode_label and "simulator" in mode_label.lower()):
+        sim_notice_html = (
+            '<div class="panel" style="border-color:rgba(245,158,11,0.55);background:rgba(245,158,11,0.08);margin-bottom:18px">'
+            '<strong>⚠️ Simulator Results Shown (Unofficial):</strong> Only real <code>DevilutionX</code> runs count on the Official DAIT Leaderboard.'
+            "</div>"
         )
 
     return f"""<!DOCTYPE html>
@@ -519,12 +575,13 @@ def render_leaderboard_html(
 <div class="container">
   <header>
     <div>
-      <div class="eyebrow">Diablo AI Tournament (DAIT) · Ironman Standings by Class</div>
+      <div class="eyebrow">Diablo AI Tournament (DAIT) · {html.escape(effective_mode_label)}</div>
       <h1>DAIT Class Leaderboard — Depth &amp; Difficulty Crowns</h1>
-      <div class="subtitle">1 crown (👑) awarded per difficulty beaten (Normal L16 · Nightmare L32 · Hell L48). Ties broken by XP.</div>
+      <div class="subtitle">1 crown (👑) awarded per difficulty beaten (Normal L16 · Nightmare L32 · Hell L48). Ties broken by XP. Only real DevilutionX runs count officially.</div>
     </div>
     {chain_badge}
   </header>
+  {sim_notice_html}
 
   <section class="kpi-grid">
     {''.join(podium_cards)}
@@ -548,11 +605,11 @@ def render_leaderboard_html(
     <table>
       <thead>
         <tr>
-          <th>Seq</th><th>Run ID</th><th>Agent</th><th>Class</th><th>Status</th>
-          <th>Depth</th><th>Crowns</th><th>XP</th><th>Receipt SHA-256</th>
+          <th>Seq</th><th>Run ID</th><th>Agent</th><th>Class</th><th>Engine</th><th>Status</th>
+          <th>Depth</th><th>Crowns</th><th>XP</th><th>Replay</th><th>Receipt SHA-256</th>
         </tr>
       </thead>
-      <tbody>{''.join(run_rows) if run_rows else '<tr><td colspan="9" class="subtitle">No finalized receipts.</td></tr>'}</tbody>
+      <tbody>{''.join(run_rows) if run_rows else '<tr><td colspan="11" class="subtitle">No finalized receipts.</td></tr>'}</tbody>
     </table>
   </section>
 

@@ -27,7 +27,23 @@ class BotConfig:
     town_target_potions: int = 12
     hold_doorway_choke: bool = True
     conserve_divine_shrines: bool = True
+    stall_blacklist_ticks: int = 4
+    move_step_stride: int = 1
+    quick_descend_ticks: int = 95
+    wait_while_busy: bool = False
+    use_cursor_skill_protocol: bool = False
 
     @classmethod
     def default(cls) -> BotConfig:
         return cls()
+
+    @classmethod
+    def for_devilutionx(cls) -> BotConfig:
+        return cls(
+            max_ticks_per_floor=4800,
+            quick_descend_ticks=2400,
+            stall_blacklist_ticks=30,
+            move_step_stride=4,
+            wait_while_busy=True,
+            use_cursor_skill_protocol=True,
+        )

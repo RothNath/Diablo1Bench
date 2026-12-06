@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dait.constants import (
+    CLASS_MAX_BASE_STATS,
     DUR_INDESTRUCTIBLE,
     HEALING_POTION_MISC_IDS,
     INV_GRID_CELLS,
@@ -12,6 +13,7 @@ from dait.constants import (
     EquipSlot,
     HeroClass,
     ItemMiscId,
+    ItemQuality,
     ItemType,
     SpellID,
     StatCommand,
@@ -35,48 +37,103 @@ class KnapsackManager:
         if p is None or p._pStatPts <= 0:
             return None
 
+        caps = CLASS_MAX_BASE_STATS.get(
+            int(p._pClass),
+            {"str": 250, "mag": 250, "dex": 250, "vit": 250},
+        )
+        can_str = p._pBaseStr < caps["str"]
+        can_mag = p._pBaseMag < caps["mag"]
+        can_dex = p._pBaseDex < caps["dex"]
+        can_vit = p._pBaseVit < caps["vit"]
+
         if items_by_id is None:
             items_by_id = {it.ID: it for it in frame.itemData}
-        # First unlock gear stat requirements carried in inventory (skip identified cursed junk)
+        # First unlock gear stat requirements carried in inventory (skip identified cursed magic/unique junk)
         for iid in p.InvList:
             if iid < 0 or iid not in items_by_id:
                 continue
             it = items_by_id[iid]
-            if it._iIdentified and (it._iPLToHit < 0 or it._iPLAC < 0 or it._iPLDam < 0):
+            if (
+                int(it._iMagical) != ItemQuality.NORMAL
+                and it._iIdentified
+                and (it._iPLToHit < 0 or it._iPLAC < 0 or it._iPLDam < 0)
+            ):
                 continue
-            if it._iMinStr > p._pBaseStr:
+            if it._iMinStr > p._pBaseStr and can_str:
                 return cmd_increase_stat(StatCommand.ADDSTR)
-            if it._iMinDex > p._pBaseDex:
+            if it._iMinDex > p._pBaseDex and can_dex:
                 return cmd_increase_stat(StatCommand.ADDDEX)
-            if it._iMinMag > p._pBaseMag:
+            if it._iMinMag > p._pBaseMag and can_mag:
                 return cmd_increase_stat(StatCommand.ADDMAG)
 
-        # Uncapped 48-floor Ironman stat allocation scaling survival & class damage
+        # Cap-aware 48-floor Ironman stat allocation scaling survival & class damage
         if p._pClass == HeroClass.SORCERER:
-            if p._pBaseMag < 55:
-                stat = StatCommand.ADDMAG
-            elif p._pBaseVit < int(p._pBaseMag * 0.35):
+            if p._pBaseMag < 55 and can_mag:
+                stat: int | None = StatCommand.ADDMAG
+            elif p._pBaseVit < int(p._pBaseMag * 0.35) and can_vit:
                 stat = StatCommand.ADDVIT
-            else:
+            elif can_mag:
                 stat = StatCommand.ADDMAG
+            else:
+                stat = next(
+                    (
+                        c
+                        for ok, c in (
+                            (can_vit, StatCommand.ADDVIT),
+                            (can_dex, StatCommand.ADDDEX),
+                            (can_str, StatCommand.ADDSTR),
+                        )
+                        if ok
+                    ),
+                    None,
+                )
         elif p._pClass == HeroClass.ROGUE:
-            if p._pBaseStr < 45:
+            if p._pBaseStr < 45 and can_str:
                 stat = StatCommand.ADDSTR
-            elif p._pBaseVit < int(p._pBaseStr * 0.50):
+            elif p._pBaseVit < int(p._pBaseStr * 0.50) and can_vit:
                 stat = StatCommand.ADDVIT
-            elif p._pBaseDex < int(p._pBaseStr * 0.55):
+            elif p._pBaseDex < int(p._pBaseStr * 0.55) and can_dex:
+                stat = StatCommand.ADDDEX
+            elif can_dex:
                 stat = StatCommand.ADDDEX
             else:
-                stat = StatCommand.ADDSTR
+                stat = next(
+                    (
+                        c
+                        for ok, c in (
+                            (can_vit, StatCommand.ADDVIT),
+                            (can_str, StatCommand.ADDSTR),
+                            (can_mag, StatCommand.ADDMAG),
+                        )
+                        if ok
+                    ),
+                    None,
+                )
         else:
-            if p._pBaseStr < 45:
+            if p._pBaseStr < 45 and can_str:
                 stat = StatCommand.ADDSTR
-            elif p._pBaseVit < int(p._pBaseStr * 0.50):
+            elif p._pBaseVit < int(p._pBaseStr * 0.50) and can_vit:
                 stat = StatCommand.ADDVIT
-            elif p._pBaseDex < int(p._pBaseStr * 0.35):
+            elif p._pBaseDex < int(p._pBaseStr * 0.35) and can_dex:
                 stat = StatCommand.ADDDEX
-            else:
+            elif can_str:
                 stat = StatCommand.ADDSTR
+            else:
+                stat = next(
+                    (
+                        c
+                        for ok, c in (
+                            (can_vit, StatCommand.ADDVIT),
+                            (can_dex, StatCommand.ADDDEX),
+                            (can_mag, StatCommand.ADDMAG),
+                        )
+                        if ok
+                    ),
+                    None,
+                )
+
+        if stat is None:
+            return None
         return cmd_increase_stat(stat)
 
     def maybe_pickup_loot(
@@ -95,7 +152,10 @@ class KnapsackManager:
         if p is None:
             return None
 
-        occupied = sum(1 for cell in p.InvGrid if cell != 0)
+        if any(cell < 0 for cell in p.InvGrid):
+            occupied = sum(1 for cell in p.InvGrid if cell >= 0)
+        else:
+            occupied = sum(1 for cell in p.InvGrid if cell != 0)
         fill_ratio = occupied / float(INV_GRID_CELLS)
         free_inv = any(v == -1 for v in p.InvList)
         free_belt = any(v == -1 for v in p.SpdList)
@@ -138,7 +198,11 @@ class KnapsackManager:
             it = items_by_id.get(gid)
             if it is None:
                 continue
-            if it._iIdentified and (it._iPLToHit < 0 or it._iPLAC < 0 or it._iPLDam < 0):
+            if (
+                int(it._iMagical) != ItemQuality.NORMAL
+                and it._iIdentified
+                and (it._iPLToHit < 0 or it._iPLAC < 0 or it._iPLDam < 0)
+            ):
                 continue
             pos = (int(it._ix), int(it._iy))
             if pos in mapper.blacklisted_targets or pos in mem.forbidden_adjacent:
@@ -205,12 +269,11 @@ class KnapsackManager:
                 return cmd_get_item(target_id)
             path = mapper.astar_path(mem, (int(p._px), int(p._py)), tpos, allow_closed_doors=True)
             if path is not None and len(path) >= 2:
-                nxt = path[1]
-                door = mem.doors.get(nxt)
-                if door is not None and door[1] == 0:
-                    return cmd_operate_object(door[0])
-                if nxt in mem.forbidden_adjacent:
-                    return None
-                return cmd_move(nxt[0], nxt[1])
+                first_door = mem.doors.get(path[1])
+                if first_door is not None and first_door[1] == 0:
+                    return cmd_operate_object(first_door[0])
+                nxt = mapper.pick_move_target(mem, path, max_stride=config.move_step_stride)
+                if nxt is not None:
+                    return cmd_move(nxt[0], nxt[1])
             return None
         return None

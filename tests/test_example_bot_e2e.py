@@ -13,6 +13,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from dait.constants import (
+    CursorId,
     Difficulty,
     EquipSlot,
     HeroClass,
@@ -22,9 +23,11 @@ from dait.constants import (
     ObjectId,
     ShrineType,
     SpellID,
+    SpellType,
     StoreOption,
     TriggerType,
     display_to_raw_hp,
+    min_xp_for_level,
 )
 from dait.dashboard import render_leaderboard_html
 from dait.ledger import LedgerStore
@@ -32,6 +35,7 @@ from dait.proto import data_pb2, game_pb2
 from dait.proxy import IronmanEvaluatorProxy
 from dait.rules import EnforcementMode
 from dait.simulator import InteractiveDAPIServer
+from dait.telemetry import CausalAutopsyEngine, DecayEventType, DecayTelemetryTracker
 from examples.ironman_bot.bot import IronmanExampleBot
 from examples.ironman_bot.combat import TacticalCombatController
 from examples.ironman_bot.config import BotConfig
@@ -202,7 +206,7 @@ async def _run_interactive_match(
             artifacts_root=runs_dir,
             agent_id="example-bot",
             agent_version="0.2",
-            mode=EnforcementMode.OFFICIAL,
+            is_simulator=True,
         )
         proxy_task = asyncio.create_task(proxy.serve_one_run(timeout=60.0))
         while proxy.bound_port == 0:
@@ -230,7 +234,13 @@ async def test_e2e_example_bot_multi_seed_warrior_passes_harness(tmp_path: Path)
             max_ticks=12000,
             inject_leaks=(seed == 101),
         )
-        assert res.status in {"DEATH", "VICTORY"}
+        assert res.status in {"DEATH", "GATE_BLOCKED", "VICTORY"}
+        assert res.is_simulator is True
+        assert res.engine_name == "DAIT-Simulator"
+        assert 1 <= res.final_level <= 50
+        assert res.final_xp >= min_xp_for_level(res.final_level)
+        if res.status == "GATE_BLOCKED":
+            assert res.difficulty_gate_flags
         assert res.violations_count == 0
         assert res.blocked_commands_count == 0
         assert res.max_depth >= 12
@@ -241,7 +251,8 @@ async def test_e2e_example_bot_multi_seed_warrior_passes_harness(tmp_path: Path)
     store = LedgerStore(ledger_path)
     ok, errs = store.verify_chain()
     assert ok and errs == []
-    lb = store.get_leaderboard(mode="official")
+    assert store.get_leaderboard(mode="official") == []
+    lb = store.get_leaderboard(mode="simulator")
     assert lb[0].agent_id == "example-bot"
     assert lb[0].hero_class == "Warrior"
     assert lb[0].best_depth == max(depths)
@@ -259,11 +270,16 @@ async def test_e2e_rogue_and_sorcerer_no_oscillation_and_class_leaderboard(tmp_p
         runs_dir=runs_dir,
         max_ticks=12000,
     )
-    assert res_rogue.status in {"DEATH", "VICTORY"}
+    assert res_rogue.status in {"DEATH", "GATE_BLOCKED", "VICTORY"}
+    assert res_rogue.is_simulator is True
+    assert 1 <= res_rogue.final_level <= 50
+    assert res_rogue.final_xp >= min_xp_for_level(res_rogue.final_level)
     assert res_rogue.max_depth >= 16
     assert res_rogue.difficulties_beaten >= 1
     assert res_rogue.violations_count == 0
     assert res_rogue.blocked_commands_count == 0
+    if res_rogue.status == "GATE_BLOCKED":
+        assert res_rogue.difficulty_gate_flags
 
     res_sorc = await _run_interactive_match(
         seed=101,
@@ -272,7 +288,9 @@ async def test_e2e_rogue_and_sorcerer_no_oscillation_and_class_leaderboard(tmp_p
         runs_dir=runs_dir,
         max_ticks=12000,
     )
-    assert res_sorc.status in {"DEATH", "VICTORY"}
+    assert res_sorc.status in {"DEATH", "GATE_BLOCKED", "VICTORY"}
+    assert res_sorc.is_simulator is True
+    assert 1 <= res_sorc.final_level <= 50
     assert res_sorc.max_depth >= 3
     assert res_sorc.violations_count == 0
     assert res_sorc.blocked_commands_count == 0
@@ -280,20 +298,22 @@ async def test_e2e_rogue_and_sorcerer_no_oscillation_and_class_leaderboard(tmp_p
     store = LedgerStore(ledger_path)
     ok, errs = store.verify_chain()
     assert ok and errs == []
+    assert store.get_leaderboard(mode="official") == []
 
-    lb_all = store.get_leaderboard(mode="official")
+    lb_all = store.get_leaderboard(mode="simulator")
     assert {e.hero_class for e in lb_all} == {"Rogue", "Sorcerer"}
 
-    lb_rogue = store.get_leaderboard(mode="official", hero_class="Rogue")
+    lb_rogue = store.get_leaderboard(mode="simulator", hero_class="Rogue")
     assert len(lb_rogue) == 1
     assert lb_rogue[0].hero_class == "Rogue"
     assert lb_rogue[0].best_depth == res_rogue.max_depth
     assert lb_rogue[0].crowns >= 1
 
-    html = render_leaderboard_html(lb_all, chain_valid=ok, recent_runs=store.list_runs())
+    html = render_leaderboard_html(lb_all, chain_valid=ok, recent_runs=store.list_runs(mode="simulator"))
     assert "Warrior" in html and "Rogue" in html and "Sorcerer" in html
     assert "Best Depth" in html and "Crowns" in html
     assert "👑" in html
+    assert "[SIMULATOR]" in html
 
 
 def test_warrior_improvements_shield_repair_combat_first_and_identify_gating() -> None:
@@ -409,3 +429,158 @@ def test_bot_10_iter_regressions_anti_oscillation_lazy_repair_town_and_shrine() 
     f_rep.itemData[0]._iDurability = 4
     cmd_lazy = rm_rep.maybe_maintain_equipment(f_rep, cfg, in_combat=False)
     assert cmd_lazy is not None and cmd_lazy.WhichOneof("command") == "skillRepair"
+
+
+def test_real_devilutionx_frame0_conventions_navigation_and_cursor_repair() -> None:
+    cfg = BotConfig.for_devilutionx()
+    bot = IronmanExampleBot(cfg)
+
+    # 1. DevilutionX Frame 0: -1 padded InvGrid, normal white gear (_iMagical=0, _iIdentified=False, _iPLDam=-1),
+    #    starting in Tristram at (75, 68) with full-name Towners and off-screen Cathedral entrance at (25, 29).
+    f0 = _make_bot_frame(currlevel=0, px=75, py=68, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    f0.playerData[0]._pLevel = 1
+    f0.playerData[0]._pGold = 100
+    f0.playerData[0].InvGrid[:] = [-1] * 40
+    f0.itemData.append(
+        data_pb2.ItemData(
+            ID=0,
+            _itype=ItemType.SWORD,
+            _iMagical=ItemQuality.NORMAL,
+            _iIdentified=False,
+            _iDurability=24,
+            _iMaxDur=24,
+            _iMinDam=2,
+            _iMaxDam=6,
+            _iPLDam=-1,
+            _iPLToHit=-1,
+            _iPLAC=-1,
+            _iName="Short Sword",
+        )
+    )
+    f0.itemData.append(
+        data_pb2.ItemData(
+            ID=1,
+            _itype=ItemType.SWORD,
+            _iMagical=ItemQuality.NORMAL,
+            _iIdentified=False,
+            _iDurability=32,
+            _iMaxDur=32,
+            _iMinDam=6,
+            _iMaxDam=12,
+            _iPLDam=-1,
+            _iPLToHit=-1,
+            _iPLAC=-1,
+            _iName="Broad Sword",
+        )
+    )
+    f0.playerData[0].InvBody[EquipSlot.LEFTHAND] = 0
+    f0.townerData.add(ID=3, _ttype=3, _tx=68, _ty=68, _tName="Cain the Elder")
+    for x in range(66, 78):
+        for y in range(60, 72):
+            f0.dPiece.add(x=x, y=y, solid=False, type=1)
+
+    cmds0 = bot.decide(f0)
+    assert len(cmds0) == 1 and cmds0[0].WhichOneof("command") == "move"
+    assert cmds0[0].move.targetX < 75 and cmds0[0].move.targetY < 68
+
+    # 2. Telemetry tracker: -1 padded InvGrid shows 0% fill and does NOT false-flag white item _iPL*=-1
+    tracker = DecayTelemetryTracker("run-d1x", "agent-d1x")
+    tracker.record_frame(f0, 0)
+    f1 = game_pb2.FrameUpdate()
+    f1.CopyFrom(f0)
+    f1.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f1.playerData[0].InvGrid[0] = 0
+    tracker.record_frame(f1, 1)
+    assert tracker.floor_summaries[0].knapsack_fill_ratio == pytest.approx(1.0 / 40.0)
+    assert not any(e.event_type == DecayEventType.CURSED_EQUIP for e in tracker.events)
+
+    # Normal white Broad Sword upgrade is accepted in DevilutionX (whereas blind magic item stays skipped)
+    rm = EpsilonResourceManager()
+    f_upg = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    f_upg.playerData[0].InvGrid[:] = [0] + [-1] * 39
+    f_upg.itemData.extend([f0.itemData[0], f0.itemData[1]])
+    f_upg.playerData[0].InvBody[EquipSlot.LEFTHAND] = 0
+    f_upg.playerData[0].InvList[0] = 1
+    eq_upg = rm.maybe_maintain_equipment(f_upg, cfg, in_combat=False)
+    assert eq_upg is not None
+    queued_upg = [eq_upg, *rm.pending_actions]
+    assert any(c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 1 for c in queued_upg)
+
+    # 3. Mapper live dPiece solid flip when closed door opens while stationary, and up-stairs spawn escape
+    mapper = FogOfWarMapper()
+    f_door = _make_bot_frame(currlevel=1, px=10, py=10)
+    for x in range(8, 16):
+        for y in range(8, 13):
+            solid = x == 12
+            f_door.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_door.triggerData.add(lvl=0, x=11, y=10, type=TriggerType.WM_DIABPREVLVL)
+    f_door.objectData.add(index=7, type=ObjectId.OBJ_L1LDOOR, x=12, y=10, solid=True, doorState=0)
+    mem_door = mapper.update(f_door)
+    assert (12, 10) in mem_door.solid
+    path_door = mapper.astar_path(mem_door, (10, 10), (14, 10), allow_closed_doors=True)
+    assert path_door is not None and (12, 10) in path_door
+
+    f_door_open = game_pb2.FrameUpdate()
+    f_door_open.CopyFrom(f_door)
+    for td in f_door_open.dPiece:
+        if td.x == 12 and td.y == 10:
+            td.solid = False
+    f_door_open.objectData[0].doorState = 1
+    f_door_open.objectData[0].solid = False
+    mem_door = mapper.update(f_door_open)
+    assert (12, 10) in mem_door.walkable and (12, 10) not in mem_door.solid
+    escape_wp = mapper.pick_move_target(mem_door, path_door, max_stride=4)
+    assert escape_wp is not None and escape_wp not in mem_door.forbidden_adjacent
+
+    # DevilutionX sets doorState=2 (DOOR_BLOCKED) when player/corpse occupies an open doorway; must stay passable
+    f_door_blocked = game_pb2.FrameUpdate()
+    f_door_blocked.CopyFrom(f_door_open)
+    del f_door_blocked.triggerData[:]
+    f_door_blocked.objectData[0].doorState = 2
+    mapper_blocked = FogOfWarMapper()
+    mem_door_blocked = mapper_blocked.update(f_door_blocked)
+    assert mapper_blocked.is_safe_walkable(mem_door_blocked, (12, 10)) is True
+    assert mapper_blocked.astar_path(mem_door_blocked, (10, 10), (14, 10), allow_closed_doors=False) is not None
+    frontier_through_blocked, _ = mapper_blocked.find_exploration_frontier(mem_door_blocked, 10, 10, set())
+    assert frontier_through_blocked is not None
+
+    # 4. Cursor-staged Warrior SkillRepair protocol (for_devilutionx)
+    rep_bot = IronmanExampleBot(BotConfig.for_devilutionx())
+    f_rep = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    for x in range(18, 23):
+        for y in range(8, 13):
+            f_rep.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_rep.playerData[0].InvGrid[:] = [-1] * 40
+    f_rep.playerData[0]._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    f_rep.itemData.append(
+        data_pb2.ItemData(ID=0, _itype=ItemType.SWORD, _iDurability=3, _iMaxDur=24, _iMinDam=2, _iMaxDam=6)
+    )
+    f_rep.playerData[0].InvBody[EquipSlot.LEFTHAND] = 0
+
+    c1 = rep_bot.decide(f_rep)
+    assert c1 and c1[0].WhichOneof("command") == "setSpell"
+    assert c1[0].setSpell.spellID == SpellID.ITEM_REPAIR
+    assert c1[0].setSpell.spellType == SpellType.SKILL
+
+    f_rep.playerData[0]._pRSpell = SpellID.ITEM_REPAIR
+    f_rep.playerData[0]._pRsplType = SpellType.SKILL
+    c2 = rep_bot.decide(f_rep)
+    assert c2 and c2[0].WhichOneof("command") == "castXY"
+
+    f_rep.cursor = CursorId.CURSOR_REPAIR
+    c3 = rep_bot.decide(f_rep)
+    assert c3 and c3[0].WhichOneof("command") == "toggleInventory"
+
+    f_rep.invflag = True
+    c4 = rep_bot.decide(f_rep)
+    assert c4 and c4[0].WhichOneof("command") == "skillRepair" and c4[0].skillRepair.ID == 0
+
+    f_rep.itemData[0]._iDurability = 23
+    f_rep.itemData[0]._iMaxDur = 23
+    c5 = rep_bot.decide(f_rep)
+    assert c5 and c5[0].WhichOneof("command") == "clearCursor"
+
+    f_rep.cursor = CursorId.CURSOR_HAND
+    c6 = rep_bot.decide(f_rep)
+    assert c6 and c6[0].WhichOneof("command") == "toggleInventory"
+

@@ -8,6 +8,8 @@ from dait.constants import (
     WEAPON_ITEM_TYPES,
     HeroClass,
     ItemMiscId,
+    ItemQuality,
+    ItemType,
     SpellID,
     StoreOption,
     TriggerType,
@@ -113,19 +115,26 @@ class TownWindowController:
                 return 0.0
             return (it._iMinDam + it._iMaxDam) / 2.0 + max(0, it._iPLDam) * 0.25
 
-        cur_w_cursed = cur_w is not None and cur_w._iIdentified and (
-            cur_w._iPLToHit < 0 or cur_w._iPLAC < 0 or cur_w._iPLDam < 0
+        cur_w_cursed = (
+            cur_w is not None
+            and int(cur_w._iMagical) != ItemQuality.NORMAL
+            and bool(cur_w._iIdentified)
+            and (cur_w._iPLToHit < 0 or cur_w._iPLAC < 0 or cur_w._iPLDam < 0)
         )
         cur_w_dam = -1.0 if cur_w is None or cur_w_cursed else _w_avg_dam(cur_w)
         has_id_weapon_upgrade = any(
             iid >= 0
             and iid in items_by_id
-            and items_by_id[iid]._iIdentified
+            and (int(items_by_id[iid]._iMagical) == ItemQuality.NORMAL or items_by_id[iid]._iIdentified)
             and items_by_id[iid]._itype in WEAPON_ITEM_TYPES
             and not (
-                items_by_id[iid]._iPLToHit < 0
-                or items_by_id[iid]._iPLAC < 0
-                or items_by_id[iid]._iPLDam < 0
+                int(items_by_id[iid]._iMagical) != ItemQuality.NORMAL
+                and items_by_id[iid]._iIdentified
+                and (
+                    items_by_id[iid]._iPLToHit < 0
+                    or items_by_id[iid]._iPLAC < 0
+                    or items_by_id[iid]._iPLDam < 0
+                )
             )
             and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 1)
             and _w_avg_dam(items_by_id[iid]) > cur_w_dam + 1.5
@@ -137,8 +146,9 @@ class TownWindowController:
             for iid in list(p.InvBody) + list(p.InvList)
             if iid >= 0
             and iid in items_by_id
+            and int(items_by_id[iid]._iMagical) != ItemQuality.NORMAL
             and not items_by_id[iid]._iIdentified
-            and items_by_id[iid]._itype != 0
+            and items_by_id[iid]._itype not in {ItemType.MISC, ItemType.GOLD}
         ]
         unid_ids.sort(
             key=lambda iid: (
@@ -153,7 +163,10 @@ class TownWindowController:
             and p._pGold >= cain_min_gold
             and not self.cain_done
             and self._cain_identified_count < 2
-            and (not has_id_weapon_upgrade or (cur_w is not None and not cur_w._iIdentified))
+            and (
+                not has_id_weapon_upgrade
+                or (cur_w is not None and int(cur_w._iMagical) != ItemQuality.NORMAL and not cur_w._iIdentified)
+            )
         )
 
         # Preserve finite gold in Normal Town (0g wasted on unneeded pots); spend safely later
@@ -272,27 +285,31 @@ class TownWindowController:
                 return cmd_select_store_option(StoreOption.EXIT)
 
         if config.use_town_services:
-            towners = {tw._tName.lower(): tw for tw in frame.townerData if tw._tx >= 0}
+            towners_list = [tw for tw in frame.townerData if tw._tx >= 0 and tw._tName]
+
+            def _find_towner(substr: str):
+                return next((tw for tw in towners_list if substr in tw._tName.lower()), None)
+
             # 1. Identify deepest weapon at Cain first so upgrades equip before repairs
-            if want_cain and "cain" in towners:
-                tw = towners["cain"]
-                if max(abs(tw._tx - p._px), abs(tw._ty - p._py)) <= 2:
-                    return cmd_talk(tw._tx, tw._ty)
-                return cmd_move(tw._tx, tw._ty)
+            cain_tw = _find_towner("cain") if want_cain else None
+            if want_cain and cain_tw is not None:
+                if max(abs(cain_tw._tx - p._px), abs(cain_tw._ty - p._py)) <= 2:
+                    return cmd_talk(cain_tw._tx, cain_tw._ty)
+                return cmd_move(cain_tw._tx, cain_tw._ty)
 
             # 2. Repair equipped gear at Griswold
-            if damaged_ids and p._pGold >= 30 and not self.repaired_done and "griswold" in towners:
-                tw = towners["griswold"]
-                if max(abs(tw._tx - p._px), abs(tw._ty - p._py)) <= 2:
-                    return cmd_talk(tw._tx, tw._ty)
-                return cmd_move(tw._tx, tw._ty)
+            gris_tw = _find_towner("griswold") if (damaged_ids and p._pGold >= 30 and not self.repaired_done) else None
+            if gris_tw is not None:
+                if max(abs(gris_tw._tx - p._px), abs(gris_tw._ty - p._py)) <= 2:
+                    return cmd_talk(gris_tw._tx, gris_tw._ty)
+                return cmd_move(gris_tw._tx, gris_tw._ty)
 
             # 3. Free Pepin Heal & conservative potion stock after Cain/Griswold
-            if (needs_free_heal or can_buy_pot) and not self.pepin_done and "pepin" in towners:
-                tw = towners["pepin"]
-                if max(abs(tw._tx - p._px), abs(tw._ty - p._py)) <= 2:
-                    return cmd_talk(tw._tx, tw._ty)
-                return cmd_move(tw._tx, tw._ty)
+            pepin_tw = _find_towner("pepin") if ((needs_free_heal or can_buy_pot) and not self.pepin_done) else None
+            if pepin_tw is not None:
+                if max(abs(pepin_tw._tx - p._px), abs(pepin_tw._ty - p._py)) <= 2:
+                    return cmd_talk(pepin_tw._tx, pepin_tw._ty)
+                return cmd_move(pepin_tw._tx, pepin_tw._ty)
 
         # 4. Walk into Cathedral Level 1 entrance (never WM_DIABTOWNWARP!)
         cathedral_pos = mem.down_stairs
@@ -301,10 +318,35 @@ class TownWindowController:
                 if trig.type == TriggerType.WM_DIABNEXTLVL:
                     cathedral_pos = (int(trig.x), int(trig.y))
                     break
+        cur_pos = (int(p._px), int(p._py))
+        towner_positions = {(int(tw._tx), int(tw._ty)) for tw in frame.townerData if tw._tx >= 0}
         if cathedral_pos is not None:
-            path = mapper.astar_path(mem, (int(p._px), int(p._py)), cathedral_pos)
+            if cur_pos == cathedral_pos:
+                return None
+            towner_positions.discard(cathedral_pos)
+            path = mapper.astar_path(mem, cur_pos, cathedral_pos, monster_positions=towner_positions)
             if path is not None and len(path) >= 2:
-                return cmd_move(path[1][0], path[1][1])
+                nxt = mapper.pick_move_target(
+                    mem,
+                    path,
+                    max_stride=config.move_step_stride,
+                    monster_positions=towner_positions,
+                )
+                if nxt is not None:
+                    return cmd_move(nxt[0], nxt[1])
             return cmd_move(cathedral_pos[0], cathedral_pos[1])
 
-        return cmd_move(int(p._px), max(1, int(p._py) - 3))
+        goal = mapper.find_directed_frontier(mem, cur_pos, (25, 29), monster_positions=towner_positions)
+        if goal is not None:
+            path = mapper.astar_path(mem, cur_pos, goal, monster_positions=towner_positions)
+            if path is not None and len(path) >= 2:
+                nxt = mapper.pick_move_target(
+                    mem,
+                    path,
+                    max_stride=config.move_step_stride,
+                    monster_positions=towner_positions,
+                )
+                if nxt is not None:
+                    return cmd_move(nxt[0], nxt[1])
+
+        return cmd_move(max(1, cur_pos[0] - 2), max(1, cur_pos[1] - 2))

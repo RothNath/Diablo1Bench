@@ -99,6 +99,10 @@ class DecayTelemetryTracker:
         self.total_permanent_mana_lost: int = 0
         self.max_depth_reached: int = 0
         self.final_xp: int = 0
+        self.final_level: int = 1
+        self.engine_version: str = "DevilutionX"
+        self.is_simulator: bool = False
+        self.difficulty_gate_flags: list[str] = []
         self._terminated: bool = False
 
     def close(self) -> None:
@@ -184,18 +188,23 @@ class DecayTelemetryTracker:
 
     @staticmethod
     def _is_cursed_item(it) -> bool:
-        return (
-            it._iPLToHit < 0
-            or it._iPLAC < 0
-            or it._iPLDam < 0
-            or it._iPLStr < 0
-            or it._iPLMag < 0
-            or it._iPLDex < 0
-            or it._iPLVit < 0
-            or it._iPLMana < 0
-            or it._iPLHP < 0
-            or it._iPLLight < 0
+        if int(it._iMagical) == ItemQuality.NORMAL:
+            return False
+        pl_vals = (
+            it._iPLToHit,
+            it._iPLAC,
+            it._iPLDam,
+            it._iPLStr,
+            it._iPLMag,
+            it._iPLDex,
+            it._iPLVit,
+            it._iPLMana,
+            it._iPLHP,
+            it._iPLLight,
         )
+        if not it._iIdentified and all(v == -1 for v in pl_vals):
+            return False
+        return any(v < 0 for v in pl_vals)
 
     def record_command(
         self,
@@ -248,6 +257,32 @@ class DecayTelemetryTracker:
             )
         )
 
+    def record_difficulty_gate_flag(
+        self,
+        *,
+        tick: int,
+        depth: int,
+        detail: str,
+        player_level: int = 0,
+        player_xp: int = 0,
+    ) -> None:
+        """Record a Diablo 1 Multiplayer difficulty gate shortfall warning/block event."""
+        if detail not in self.difficulty_gate_flags:
+            self.difficulty_gate_flags.append(detail)
+        diff = max(0, (depth - 1) // LEVELS_PER_DIFFICULTY) if depth > 0 else 0
+        lvl = ((depth - 1) % LEVELS_PER_DIFFICULTY) + 1 if depth > 0 else 0
+        self._emit(
+            DecayEvent(
+                tick=tick,
+                depth=depth,
+                difficulty=diff,
+                currlevel=lvl,
+                event_type=DecayEventType.DIFFICULTY_GATE_FLAGGED,
+                metrics={"player_level": player_level, "player_xp": player_xp},
+                context={"detail": detail},
+            )
+        )
+
     def record_frame(self, frame: game_pb2.FrameUpdate, tick: int) -> None:
         """Analyze an authoritative `FrameUpdate`, update summaries, and emit `DecayEvent`s."""
         player = self._local_player(frame)
@@ -261,6 +296,7 @@ class DecayTelemetryTracker:
         if depth > self.max_depth_reached:
             self.max_depth_reached = depth
         self.final_xp = max(self.final_xp, int(player._pExperience))
+        self.final_level = max(self.final_level, int(player._pLevel))
 
         items_by_id = {it.ID: it for it in frame.itemData}
         hp = raw_to_display_hp(player._pHitPoints)
@@ -271,7 +307,10 @@ class DecayTelemetryTracker:
         min_dur_pct = self._min_equipped_durability_pct(player, items_by_id)
         total_dur_now = self._total_equipped_durability(player, items_by_id)
 
-        occupied_cells = sum(1 for cell in player.InvGrid if cell != 0)
+        if any(cell < 0 for cell in player.InvGrid):
+            occupied_cells = sum(1 for cell in player.InvGrid if cell >= 0)
+        else:
+            occupied_cells = sum(1 for cell in player.InvGrid if cell != 0)
         knapsack_ratio = min(1.0, occupied_cells / float(INV_GRID_CELLS))
 
         floor_summary = self._get_or_create_floor(depth, potions_now)
@@ -882,11 +921,23 @@ class DecayTelemetryTracker:
         dait_depth: int,
         final_xp: int,
         ironman_clear: bool,
+        final_level: int | None = None,
+        engine_version: str | None = None,
+        is_simulator: bool | None = None,
+        difficulty_gate_flags: list[str] | None = None,
     ) -> None:
         """Emit the final `RUN_TERMINATED` event containing offline autopsy metadata."""
         if self._terminated:
             return
         self._terminated = True
+        lvl = final_level if final_level is not None else self.final_level
+        eng = engine_version if engine_version is not None else self.engine_version
+        sim = is_simulator if is_simulator is not None else self.is_simulator
+        gate_flags = (
+            list(difficulty_gate_flags)
+            if difficulty_gate_flags is not None
+            else list(self.difficulty_gate_flags)
+        )
         ordered_floors = [self.floor_summaries[d].model_dump() for d in sorted(self.floor_summaries)]
         self._emit(
             DecayEvent(
@@ -898,6 +949,7 @@ class DecayTelemetryTracker:
                 metrics={
                     "dait_depth": dait_depth,
                     "final_xp": final_xp,
+                    "final_level": lvl,
                     "ironman_clear": ironman_clear,
                     "terminal_hp": self._prev_hp,
                     "final_potions": self._prev_potions,
@@ -912,6 +964,9 @@ class DecayTelemetryTracker:
                     "agent_id": self.agent_id,
                     "hero_class": self.hero_class_name,
                     "terminal_status": terminal_status,
+                    "engine_version": eng,
+                    "is_simulator": sim,
+                    "difficulty_gate_flags": gate_flags,
                     "broken_items": self._broken_items,
                     "floor_summaries": ordered_floors,
                     "timeseries": [pt.model_dump() for pt in self.timeseries],
