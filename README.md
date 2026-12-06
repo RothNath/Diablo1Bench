@@ -114,6 +114,6 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 To stress-test the evaluator end-to-end without coupling agent logic into the benchmark harness, [`examples/ironman_bot/`](examples/ironman_bot/README.md) provides a standalone, moderately competitive Ironman agent that communicates strictly over TCP via `dait.sdk` (zero internal imports of `dait.rules`, `dait.telemetry`, `dait.ledger`, or `dait.proxy`):
 
 ```bash
-# Run a paired head-to-head benchmark (disciplined vs greedy_baseline) over live TCP proxies
-python3 examples/ironman_bot/benchmark_demo.py --seeds 101,202,303 --out /tmp/dait_bot_bench
+# Run the standalone Example Ironman Bot across Warrior/Rogue/Sorcerer over live TCP proxies
+python3 examples/ironman_bot/benchmark_demo.py --classes warrior,rogue,sorcerer --seeds 101,202,303 --out /tmp/dait_bot_bench
 ```

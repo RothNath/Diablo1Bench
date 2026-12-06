@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-from typing import Literal
 
 import click
 
@@ -30,8 +29,7 @@ async def run_bot_async(
     *,
     host: str,
     port: int,
-    profile: Literal["disciplined", "greedy_baseline"] = "disciplined",
-    max_ticks: int = 3000,
+    max_ticks: int = 12000,
     verbose: bool = False,
     connect_retries: int = 40,
 ) -> dict[str, int]:
@@ -49,7 +47,7 @@ async def run_bot_async(
     if last_exc is not None:
         raise last_exc
 
-    bot = IronmanExampleBot(BotConfig.for_profile(profile))
+    bot = IronmanExampleBot(BotConfig())
     ticks = 0
     max_depth = 0
     final_xp = 0
@@ -93,28 +91,20 @@ async def run_bot_async(
 @click.command()
 @click.option("--host", default="127.0.0.1", show_default=True, help="DAIT Evaluator Proxy host.")
 @click.option("--port", default=1026, type=int, show_default=True, help="DAIT Evaluator Proxy TCP port.")
-@click.option(
-    "--profile",
-    type=click.Choice(["disciplined", "greedy_baseline"]),
-    default="disciplined",
-    show_default=True,
-    help="Bot strategic profile.",
-)
-@click.option("--max-ticks", default=3000, type=int, show_default=True, help="Maximum tick loop iterations.")
+@click.option("--max-ticks", default=12000, type=int, show_default=True, help="Maximum tick loop iterations.")
 @click.option("--verbose", is_flag=True, help="Print periodic tick telemetry.")
-def main(host: str, port: int, profile: str, max_ticks: int, verbose: bool) -> None:
+def main(host: str, port: int, max_ticks: int, verbose: bool) -> None:
     """Connect the standalone Example Ironman Bot to a running DAIT Evaluator Proxy."""
     summary = asyncio.run(
         run_bot_async(
             host=host,
             port=port,
-            profile=profile,  # type: ignore[arg-type]
             max_ticks=max_ticks,
             verbose=verbose,
         )
     )
     click.echo(
-        f"Bot finished ({profile}): ticks={summary['ticks']} "
+        f"Bot finished: ticks={summary['ticks']} "
         f"max_depth={summary['max_depth']} xp={summary['final_xp']} hp={summary['final_hp']}"
     )
 
