@@ -203,6 +203,25 @@ class SpellID(IntEnum):
 FORBIDDEN_DESCENT_SPELLS: frozenset[int] = frozenset({SpellID.TOWN_PORTAL, SpellID.WARP})
 
 
+class SpellType(IntEnum):
+    """Verified SpellType values from Source/tables/spelldat.h."""
+
+    SKILL = 0
+    SPELL = 1
+    SCROLL = 2
+    CHARGES = 3
+    INVALID = 4
+
+
+class StatCommand(IntEnum):
+    """Verified CommandType values from Source/dapi/Server.h for IncreaseStat."""
+
+    ADDSTR = 3
+    ADDMAG = 4
+    ADDDEX = 5
+    ADDVIT = 6
+
+
 class ItemType(IntEnum):
     NONE = -1
     MISC = 0

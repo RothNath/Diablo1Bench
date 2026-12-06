@@ -11,11 +11,13 @@ from dait.dashboard.report import render_autopsy_html, render_leaderboard_html
 from dait.ledger.store import LedgerStore
 from dait.proxy.evaluator import IronmanEvaluatorProxy
 from dait.rules.models import EnforcementMode
+from dait.constants import HeroClass
 from dait.simulator.dapi_sim import (
     SCENARIO_NAMES,
     SyntheticDAPIServer,
     drive_scenario_client,
 )
+from dait.simulator.interactive_sim import InteractiveDAPIServer
 from dait.telemetry.autopsy import CausalAutopsyEngine
 
 
@@ -213,6 +215,55 @@ def leaderboard(db_path: str, mode: str, verify: bool, html_out: Path | None) ->
         html_out.parent.mkdir(parents=True, exist_ok=True)
         html_out.write_text(render_leaderboard_html(entries, chain_valid=chain_ok, recent_runs=recent), encoding="utf-8")
         click.echo(f"Exported leaderboard HTML -> {html_out}")
+
+
+@main.command("sim-server")
+@click.option("--seed", default=42, type=int, show_default=True, help="Procedural dungeon seed.")
+@click.option("--host", default="127.0.0.1", show_default=True, help="Bind host.")
+@click.option("--port", default=1025, type=int, show_default=True, help="Bind TCP port.")
+@click.option(
+    "--hero-class",
+    type=click.Choice(["warrior", "rogue", "sorcerer"]),
+    default="warrior",
+    show_default=True,
+    help="Starting Ironman class.",
+)
+@click.option("--max-ticks", default=2500, type=int, show_default=True, help="Max simulation ticks.")
+@click.option("--inject-leaks", is_flag=True, help="Inject synthetic Fog-of-War leaks to test Sanitizer.")
+def sim_server(
+    seed: int,
+    host: str,
+    port: int,
+    hero_class: str,
+    max_ticks: int,
+    inject_leaks: bool,
+) -> None:
+    """Run an interactive procedural DAPI dungeon server (no MPQ required)."""
+    class_map = {
+        "warrior": HeroClass.WARRIOR,
+        "rogue": HeroClass.ROGUE,
+        "sorcerer": HeroClass.SORCERER,
+    }
+
+    async def _serve() -> None:
+        srv = InteractiveDAPIServer(
+            seed=seed,
+            hero_class=class_map[hero_class],
+            host=host,
+            port=port,
+            max_ticks=max_ticks,
+            inject_leaks=inject_leaks,
+        )
+        bound = await srv.start()
+        click.echo(f"InteractiveDAPIServer listening on {host}:{bound} (seed={seed}, class={hero_class})")
+        assert srv._server is not None
+        try:
+            async with srv._server:
+                await srv._server.serve_forever()
+        finally:
+            await srv.stop()
+
+    asyncio.run(_serve())
 
 
 if __name__ == "__main__":

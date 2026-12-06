@@ -176,6 +176,36 @@ def cmd_clear_cursor() -> command_pb2.Command:
     return c
 
 
+def cmd_toggle_inventory() -> command_pb2.Command:
+    c = command_pb2.Command()
+    c.toggleInventory.SetInParent()
+    return c
+
+
+def cmd_toggle_character_sheet() -> command_pb2.Command:
+    c = command_pb2.Command()
+    c.toggleCharacterSheet.SetInParent()
+    return c
+
+
+def cmd_identify_store_item(item_id: int) -> command_pb2.Command:
+    c = command_pb2.Command()
+    c.identifyStoreItem.ID = item_id
+    return c
+
+
+def cmd_skill_repair(item_id: int) -> command_pb2.Command:
+    c = command_pb2.Command()
+    c.skillRepair.ID = item_id
+    return c
+
+
+def cmd_skill_recharge(item_id: int) -> command_pb2.Command:
+    c = command_pb2.Command()
+    c.skillRecharge.ID = item_id
+    return c
+
+
 class DAPIClient:
     """Async TCP client for DAPI / DAIT Ironman Evaluator."""
 

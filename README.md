@@ -106,3 +106,14 @@ dait proxy \
 ```
 
 See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-compose.yml`](docker/docker-compose.yml) for isolated deployment.
+
+---
+
+## Standalone Example Competitor Bot (`examples/ironman_bot/`)
+
+To stress-test the evaluator end-to-end without coupling agent logic into the benchmark harness, [`examples/ironman_bot/`](examples/ironman_bot/README.md) provides a standalone, moderately competitive Ironman agent that communicates strictly over TCP via `dait.sdk` (zero internal imports of `dait.rules`, `dait.telemetry`, `dait.ledger`, or `dait.proxy`):
+
+```bash
+# Run a paired head-to-head benchmark (disciplined vs greedy_baseline) over live TCP proxies
+python3 examples/ironman_bot/benchmark_demo.py --seeds 101,202,303 --out /tmp/dait_bot_bench
+```

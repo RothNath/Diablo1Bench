@@ -5,8 +5,10 @@ from dait.simulator.dapi_sim import (
     SyntheticDAPIServer,
     drive_scenario_client,
 )
+from dait.simulator.interactive_sim import InteractiveDAPIServer
 
 __all__ = [
+    "InteractiveDAPIServer",
     "SCENARIO_NAMES",
     "SyntheticDAPIServer",
     "drive_scenario_client",
