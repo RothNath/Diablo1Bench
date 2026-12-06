@@ -8,11 +8,22 @@ services:
   devilutionx:
     # Build from NiteKat/devilutionX PR #7983 and mount your legally owned DIABDAT.MPQ
     image: devilutionx-dapi:pr7983
+    command:
+      - "--diablo"
+      - "--data-dir"
+      - "/data/mpq"
+      - "--config-dir"
+      - "/data/config"
+      - "--save-dir"
+      - "/data/save"
+      - "-n"
     environment:
       - SDL_VIDEODRIVER=dummy
       - SDL_AUDIODRIVER=dummy
     volumes:
       - ./mpq:/data/mpq:ro
+      - ./official_diablo.ini:/data/config/diablo.ini:ro
+      - devilutionx_saves:/data/save
     networks:
       - engine_net
 
@@ -22,8 +33,29 @@ services:
       dockerfile: docker/Dockerfile.evaluator
     depends_on:
       - devilutionx
+    command:
+      - "--engine-host"
+      - "devilutionx"
+      - "--engine-port"
+      - "0"
+      - "--listen-host"
+      - "0.0.0.0"
+      - "--listen-port"
+      - "1026"
+      - "--ledger"
+      - "/data/ledger.sqlite"
+      - "--out"
+      - "/data/runs"
+      - "--config-ini"
+      - "/data/config/diablo.ini"
+      - "--diabdat-mpq"
+      - "/data/mpq/diabdat.mpq"
+      # Optionally mount the host-built binary read-only (e.g. - /path/to/devilutionx:/data/bin/devilutionx:ro)
+      # and pass "--engine-binary", "/data/bin/devilutionx" to attest the engine executable in the SQLite ledger.
     volumes:
       - dait_ledger:/data
+      - ./official_diablo.ini:/data/config/diablo.ini:ro
+      - ./mpq:/data/mpq:ro
     networks:
       - engine_net
       - agent_net
@@ -48,3 +80,4 @@ networks:
 
 volumes:
   dait_ledger:
+  devilutionx_saves:

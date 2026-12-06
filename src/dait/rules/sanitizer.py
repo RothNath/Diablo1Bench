@@ -16,14 +16,93 @@ the competing agent.
 
 from __future__ import annotations
 
-from dait.constants import StoreOption
+from dait.constants import ItemQuality, ItemType, StoreOption
 from dait.proto import game_pb2
 from dait.protocol.adapter import is_tile_on_screen
 from dait.rules.models import SanitizationReport
 
+# Hidden magical/cursed fields stripped whenever `_iIdentified == 0`
+_UNIDENTIFIED_ZERO_FIELDS: tuple[str, ...] = (
+    "_iFlags",
+    "_iPLDam",
+    "_iPLToHit",
+    "_iPLAC",
+    "_iPLStr",
+    "_iPLMag",
+    "_iPLDex",
+    "_iPLVit",
+    "_iPLFR",
+    "_iPLLR",
+    "_iPLMR",
+    "_iPLMana",
+    "_iPLHP",
+    "_iPLDamMod",
+    "_iPLGetHit",
+    "_iPLLight",
+    "_iSplLvlAdd",
+    "_iFMinDam",
+    "_iFMaxDam",
+    "_iLMinDam",
+    "_iLMaxDam",
+)
+# Prefix/suffix effect IDs use -1 (IPL_INVALID) so 0 (IPL_TOHIT) cannot collide
+_UNIDENTIFIED_POWER_FIELDS: tuple[str, ...] = ("_iPrePower", "_iSufPower")
+# Magical/unique items only reveal base item damage/AC/durability/charges once identified
+_UNIDENTIFIED_MAGIC_MASK_FIELDS: tuple[str, ...] = (
+    "_iMinDam",
+    "_iMaxDam",
+    "_iAC",
+    "_iDurability",
+    "_iMaxDur",
+    "_iCharges",
+    "_iMaxCharges",
+)
+
+
+def _sanitize_unidentified_item(it, *, is_store_item: bool) -> bool:
+    """Strip hidden magical/cursed metadata from an unidentified `ItemData`.
+
+    Returns True if any non-sentinel metadata leak was present and scrubbed.
+    """
+    if it._iIdentified:
+        return False
+
+    leaked = False
+    if it._iIName:
+        it._iIName = ""
+        leaked = True
+
+    for fname in _UNIDENTIFIED_POWER_FIELDS:
+        val = int(getattr(it, fname))
+        if val not in (0, -1):
+            leaked = True
+        setattr(it, fname, -1)
+
+    for fname in _UNIDENTIFIED_ZERO_FIELDS:
+        val = int(getattr(it, fname))
+        if val not in (0, -1):
+            leaked = True
+        setattr(it, fname, 0)
+
+    if int(it._iMagical) != ItemQuality.NORMAL:
+        for fname in _UNIDENTIFIED_MAGIC_MASK_FIELDS:
+            if int(getattr(it, fname)) > 0:
+                leaked = True
+                setattr(it, fname, -1)
+        if not is_store_item and int(it._itype) != ItemType.GOLD:
+            if int(it._iValue) > 0:
+                leaked = True
+                it._iValue = -1
+        if int(it._itype) != ItemType.MISC:
+            if int(it._iSpell) > 0:
+                leaked = True
+                it._iSpell = 0
+
+    return leaked
+
 
 def sanitize_frame(raw_frame: game_pb2.FrameUpdate) -> tuple[game_pb2.FrameUpdate, SanitizationReport]:
-    """Return `(sanitized_frame, report)` with all off-screen and stash leaks removed."""
+    """Return `(sanitized_frame, report)` with all off-screen, stash, and unidentified leaks removed."""
     sanitized = game_pb2.FrameUpdate()
     sanitized.CopyFrom(raw_frame)
     report = SanitizationReport()
@@ -177,5 +256,11 @@ def sanitize_frame(raw_frame: game_pb2.FrameUpdate) -> tuple[game_pb2.FrameUpdat
         report.stripped_item_data = len(sanitized.itemData) - len(kept_items)
         del sanitized.itemData[:]
         sanitized.itemData.extend(kept_items)
+
+    # 5. Strip hidden magical/cursed metadata from all kept unidentified items (`_iIdentified == 0`)
+    store_item_ids = set(sanitized.storeItems)
+    for it in sanitized.itemData:
+        if _sanitize_unidentified_item(it, is_store_item=(it.ID in store_item_ids)):
+            report.masked_unidentified_items += 1
 
     return sanitized, report

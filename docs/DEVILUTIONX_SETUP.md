@@ -28,21 +28,32 @@ cmake --build build -j"$(nproc)"
 
 ---
 
-## 2. Place `DIABDAT.MPQ` & Launch Headless Multiplayer
+## 2. Locked Official Config (`docker/official_diablo.ini`) & Headless Launch
 
-Copy your legally owned `DIABDAT.MPQ` (lowercase `diabdat.mpq` on Linux) into DevilutionX's data directory (e.g. `~/.local/share/diasurgical/devilution/` or alongside `devilutionx`):
+Copy your legally owned `DIABDAT.MPQ` (lowercase `diabdat.mpq` on Linux) into DevilutionX's data directory (e.g. `~/.local/share/diasurgical/devilution/`).
+
+For Official benchmarks, mount **`docker/official_diablo.ini`** read-only via `--config-dir` with `--diablo` (forcing Diablo 1 mode without Hellfire and disabling QoL alterations such as `Disable Crippling Shrines`, `Auto Gold Pickup`, `Auto Refill Belt`, `adria_refills_mana`, V-Sync, and CPU FPS sleep caps):
 
 ```bash
-SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./build/devilutionx --data-dir /path/to/mpq
+mkdir -p /tmp/dx_config /tmp/dx_save
+cp docker/official_diablo.ini /tmp/dx_config/diablo.ini
+chmod 0444 /tmp/dx_config/diablo.ini
+
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./build/devilutionx \
+  --diablo \
+  --data-dir /path/to/mpq \
+  --config-dir /tmp/dx_config \
+  --save-dir /tmp/dx_save \
+  -n
 ```
 
 Start a **Multiplayer** game with a brand-new Level 1 Warrior, Rogue, or Sorcerer on Normal difficulty (`gameMode=1`, `gnDifficulty=0`, `currlevel=0`, empty stash).
 
 ---
 
-## 3. Attach the DAIT Ironman Evaluator Proxy
+## 3. Attach the DAIT Ironman Evaluator Proxy (with Attestation & Accelerated Execution)
 
-Start `dait proxy` with `--engine-port 0` to auto-discover DevilutionX's DAPI port via UDP port `1024` (required by `DAPIProtoClient::checkForConnection()` before it accepts TCP on `1025`):
+Start `dait proxy` with `--engine-port 0` to auto-discover DevilutionX's DAPI port via UDP port `1024`, attach Rule #11 SHA-256 attestation hashes to the SQLite ledger, and optionally set server-controlled speed (`--server-tps`) or tick striding (`--tick-stride`):
 
 ```bash
 dait proxy \
@@ -53,7 +64,15 @@ dait proxy \
   --ledger runs/official/ledger.sqlite \
   --out runs/official/runs \
   --agent-id my-ironman-agent \
+  --engine-binary /path/to/devilutionx \
+  --diabdat-mpq /path/to/mpq/diabdat.mpq \
+  --config-ini docker/official_diablo.ini \
+  --server-tps 100 \
+  --tick-stride 1 \
   --mode official
 ```
 
-Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame will be validated against Rules #1-#11, sanitized for strict Fog-of-War compliance, and logged to `telemetry.jsonl`, `autopsy.html`, and `replay.dait.gz`.
+> **Note on DevilutionX `--server-tps` cap (`<= 255`):** In upstream DevilutionX (`Source/multi.h`), `sgGameInitInfo.nTickRate` is stored as `uint8_t` (`gnTickDelay = 1000 / nTickRate`). Values above `255` wrap modulo `256`, and `1024` (`0 mod 256`) causes division-by-zero (`SIGFPE`). `dait proxy` validates `--server-tps` in `[1, 255]` (`255` yields `gnTickDelay = 3 ms`) while keeping client `SetFPS` commands blocked in Official mode.
+
+Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame is validated against Rules #1-#11, sanitized for strict Fog-of-War & unidentified item compliance, profiled (`timing_profile.json`), attested (`attestation.json`), and logged to `telemetry.jsonl`, `autopsy.html`, and `replay.dait.gz`.
+

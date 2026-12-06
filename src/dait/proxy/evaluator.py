@@ -4,19 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from dait.constants import (
     DEFAULT_DAPI_DISCOVERY_PORT,
     EXPECTED_ENGINE_NAME,
     HERO_CLASS_NAMES,
     SIMULATOR_ENGINE_NAME,
+    MonsterMode,
+    canonical_depth,
     is_official_devilutionx_engine,
+    raw_to_display_hp,
 )
 from dait.dashboard.report import render_autopsy_html
+from dait.ledger.attestation import RuntimeAttestation, build_runtime_attestation
 from dait.ledger.store import LedgerStore, RunReceipt
 from dait.proto import command_pb2, game_pb2, message_pb2
+from dait.protocol.adapter import is_tile_on_screen
 from dait.protocol.framing import (
     pack_udp_broadcast,
     pack_udp_response,
@@ -32,6 +39,34 @@ from dait.rules.sanitizer import sanitize_frame
 from dait.telemetry.autopsy import CausalAutopsyEngine
 from dait.telemetry.models import AutopsyReport
 from dait.telemetry.tracker import DecayTelemetryTracker
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 4)
+    idx = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(idx)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = idx - lo
+    return round(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac, 4)
+
+
+def _stage_stats(samples_ms: list[float]) -> dict[str, float]:
+    if not samples_ms:
+        return {"count": 0, "total_ms": 0.0, "mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0, "max_ms": 0.0}
+    s = sorted(samples_ms)
+    total = sum(s)
+    return {
+        "count": len(s),
+        "total_ms": round(total, 3),
+        "mean_ms": round(total / len(s), 4),
+        "p50_ms": _percentile(s, 50.0),
+        "p95_ms": _percentile(s, 95.0),
+        "p99_ms": _percentile(s, 99.0),
+        "max_ms": round(s[-1], 4),
+    }
 
 
 @dataclass
@@ -55,6 +90,8 @@ class ProxyRunResult:
     difficulty_gate_flags: list[str] = field(default_factory=list)
     replay_path: Path | None = None
     replay_sha256: str = ""
+    attestation: RuntimeAttestation | None = None
+    timing_profile: dict[str, Any] = field(default_factory=dict)
 
 
 class _UdpDiscoveryClientProtocol(asyncio.DatagramProtocol):
@@ -148,7 +185,27 @@ class IronmanEvaluatorProxy:
         strict_dq_on_command_violation: bool = False,
         is_simulator: bool = False,
         record_replay: bool = True,
+        engine_binary_path: str | Path | None = None,
+        diabdat_mpq_path: str | Path | None = None,
+        config_ini_path: str | Path | None = None,
+        server_tps: int | None = None,
+        tick_stride: int = 1,
     ) -> None:
+        if server_tps is not None:
+            tps = int(server_tps)
+            if tps < 1 or tps > 255:
+                raise ValueError(
+                    f"server_tps={tps} must be in [1, 255]; DevilutionX stores sgGameInitInfo.nTickRate "
+                    "as uint8_t (values > 255 wrap mod 256 and multiples of 256 trigger SIGFPE in 1000 / nTickRate)"
+                )
+            self.server_tps: int | None = tps
+        else:
+            self.server_tps = None
+
+        if int(tick_stride) < 1:
+            raise ValueError(f"tick_stride={tick_stride} must be >= 1")
+        self.tick_stride: int = int(tick_stride)
+
         if is_simulator:
             if engine_name == EXPECTED_ENGINE_NAME:
                 engine_name = SIMULATOR_ENGINE_NAME
@@ -169,6 +226,9 @@ class IronmanEvaluatorProxy:
         self.mode = mode
         self.strict_dq_on_command_violation = strict_dq_on_command_violation
         self.record_replay = record_replay
+        self.engine_binary_path = engine_binary_path
+        self.diabdat_mpq_path = diabdat_mpq_path
+        self.config_ini_path = config_ini_path
         self.is_simulator = bool(
             is_simulator
             or mode == EnforcementMode.SIMULATOR
@@ -183,6 +243,56 @@ class IronmanEvaluatorProxy:
         self._udp_transport: asyncio.DatagramTransport | None = None
         self.bound_port: int = listen_port
         self.last_result: ProxyRunResult | None = None
+
+    @staticmethod
+    def _frame_signature(raw_frame: game_pb2.FrameUpdate) -> dict[str, Any]:
+        local_player = None
+        for p in raw_frame.playerData:
+            if p.pnum == raw_frame.player:
+                local_player = p
+                break
+        if local_player is None:
+            return {
+                "hp": 0,
+                "level": 1,
+                "floor": (int(raw_frame.gnDifficulty), int(raw_frame.currlevel), bool(raw_frame.setlevel)),
+                "ui": (int(raw_frame.stextflag), bool(raw_frame.qtextflag), int(raw_frame.cursor)),
+                "live_monsters": set(),
+            }
+        px, py = int(local_player._px), int(local_player._py)
+        char_open = bool(raw_frame.chrflag) ^ bool(raw_frame.invflag)
+        live_monsters = {
+            int(m.index)
+            for m in raw_frame.monsterData
+            if int(m.mode) != MonsterMode.DEATH
+            and is_tile_on_screen(px, py, m.x, m.y, char_panel_open=char_open)
+        }
+        return {
+            "hp": raw_to_display_hp(local_player._pHitPoints),
+            "level": int(local_player._pLevel),
+            "floor": (int(raw_frame.gnDifficulty), int(raw_frame.currlevel), bool(raw_frame.setlevel)),
+            "ui": (int(raw_frame.stextflag), bool(raw_frame.qtextflag), int(raw_frame.cursor)),
+            "live_monsters": live_monsters,
+        }
+
+    @staticmethod
+    def _stride_interrupt_reason(
+        cur_sig: dict[str, Any],
+        prev_sig: dict[str, Any] | None,
+    ) -> str | None:
+        if prev_sig is None:
+            return "initial"
+        if cur_sig["floor"] != prev_sig["floor"]:
+            return "floor_change"
+        if cur_sig["hp"] < prev_sig["hp"]:
+            return "hp_loss"
+        if cur_sig["live_monsters"] - prev_sig["live_monsters"]:
+            return "new_monster"
+        if cur_sig["level"] > prev_sig["level"]:
+            return "level_up"
+        if cur_sig["ui"] != prev_sig["ui"]:
+            return "ui_change"
+        return None
 
     async def start(self) -> int:
         """Bind the evaluator TCP server (and optional UDP responder) and return bound TCP port."""
@@ -271,6 +381,27 @@ class IronmanEvaluatorProxy:
         agent_reader: asyncio.StreamReader,
         agent_writer: asyncio.StreamWriter,
     ) -> ProxyRunResult:
+        try:
+            attestation = build_runtime_attestation(
+                engine_binary_path=self.engine_binary_path,
+                diabdat_mpq_path=self.diabdat_mpq_path,
+                config_ini_path=self.config_ini_path,
+                server_tps=self.server_tps,
+                tick_stride=self.tick_stride,
+            )
+            if self.mode == EnforcementMode.OFFICIAL and attestation.official_config_valid is False:
+                raise ValueError(
+                    "Rule #11 config attestation failed for OFFICIAL mode: "
+                    + "; ".join(attestation.config_validation_errors)
+                )
+        except Exception:
+            agent_writer.close()
+            try:
+                await agent_writer.wait_closed()
+            except OSError:
+                pass
+            raise
+
         target_port = self.engine_port
         if target_port is None:
             target_port = await discover_engine_port(
@@ -285,10 +416,15 @@ class IronmanEvaluatorProxy:
             hero_class="Pending",
             engine_version=self.engine_name,
             mode=self.mode.value,
+            engine_binary_sha256=attestation.engine_binary_sha256,
+            diabdat_mpq_sha256=attestation.diabdat_mpq_sha256,
+            config_ini_sha256=attestation.config_ini_sha256,
+            attestation_sha256=attestation.attestation_sha256,
         )
         run_dir = self.artifacts_root / run_record.run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         telemetry_path = run_dir / "telemetry.jsonl"
+        (run_dir / "attestation.json").write_text(attestation.model_dump_json(indent=2), encoding="utf-8")
 
         enforcer = IronmanEnforcer(
             mode=self.mode,
@@ -315,6 +451,10 @@ class IronmanEvaluatorProxy:
                     mode=self.mode.value,
                     is_simulator=self.is_simulator,
                     started_at=run_record.started_at,
+                    engine_binary_sha256=attestation.engine_binary_sha256,
+                    diabdat_mpq_sha256=attestation.diabdat_mpq_sha256,
+                    config_ini_sha256=attestation.config_ini_sha256,
+                    attestation_sha256=attestation.attestation_sha256,
                 ),
             )
             if replay_path is not None
@@ -334,10 +474,66 @@ class IronmanEvaluatorProxy:
             "stripped_missiles": 0,
             "stripped_portals": 0,
             "masked_remote_players": 0,
+            "masked_unidentified_items": 0,
         }
         blocked_commands_count = 0
         final_status = "ABORTED"
         frame_index = 0
+
+        # Performance profiling & tick-striding state
+        run_start_ns = time.perf_counter_ns()
+        engine_wait_samples_ms: list[float] = []
+        proxy_work_samples_ms: list[float] = []
+        agent_rtt_samples_ms: list[float] = []
+        engine_send_samples_ms: list[float] = []
+        by_floor: dict[int, dict[str, int]] = {}
+        stride_interrupt_counts: dict[str, int] = {}
+        strided_ticks = 0
+        agent_round_trips = 0
+        prev_sig: dict[str, Any] | None = None
+        ticks_since_agent_turn = 0
+        server_fps_injected = False
+        timing_profile: dict[str, Any] = {}
+
+        def _record_floor_tick(
+            depth_key: int,
+            *,
+            wall_ns: int,
+            engine_wait_ns: int,
+            proxy_work_ns: int,
+            agent_rtt_ns: int,
+            engine_send_ns: int,
+            was_strided: bool,
+        ) -> None:
+            bucket = by_floor.get(depth_key)
+            if bucket is None:
+                bucket = {
+                    "ticks": 0,
+                    "strided_ticks": 0,
+                    "agent_round_trips": 0,
+                    "wall_ns": 0,
+                    "engine_wait_ns": 0,
+                    "proxy_work_ns": 0,
+                    "agent_rtt_ns": 0,
+                    "engine_send_ns": 0,
+                }
+                by_floor[depth_key] = bucket
+            bucket["ticks"] += 1
+            if was_strided:
+                bucket["strided_ticks"] += 1
+            else:
+                bucket["agent_round_trips"] += 1
+            bucket["wall_ns"] += wall_ns
+            bucket["engine_wait_ns"] += engine_wait_ns
+            bucket["proxy_work_ns"] += proxy_work_ns
+            bucket["agent_rtt_ns"] += agent_rtt_ns
+            bucket["engine_send_ns"] += engine_send_ns
+
+            engine_wait_samples_ms.append(engine_wait_ns / 1e6)
+            proxy_work_samples_ms.append(proxy_work_ns / 1e6)
+            if not was_strided:
+                agent_rtt_samples_ms.append(agent_rtt_ns / 1e6)
+            engine_send_samples_ms.append(engine_send_ns / 1e6)
 
         engine_reader: asyncio.StreamReader | None = None
         engine_writer: asyncio.StreamWriter | None = None
@@ -354,10 +550,13 @@ class IronmanEvaluatorProxy:
                         pass
 
             while True:
+                t_ew0 = time.perf_counter_ns()
                 try:
                     engine_batch = await read_message_batch(engine_reader)
                 except (EOFError, OSError, ConnectionError):
                     engine_batch = None
+                t_ew1 = time.perf_counter_ns()
+
                 if engine_batch is None:
                     if not enforcer.phase.is_terminal:
                         if (
@@ -384,6 +583,9 @@ class IronmanEvaluatorProxy:
                     await write_message_batch(engine_writer, agent_cmds)
                     continue
 
+                tick_depth = 0 if raw_frame.setlevel else canonical_depth(raw_frame.gnDifficulty, raw_frame.currlevel)
+                engine_wait_ns = t_ew1 - t_ew0
+
                 # 1. Validate raw frame against all 11 Ironman rules
                 validation = enforcer.validate_frame(raw_frame, frame_index)
                 # 2. Record raw ground-truth frame in DecayTelemetryTracker
@@ -402,6 +604,7 @@ class IronmanEvaluatorProxy:
                 if validation.terminal:
                     if recorder is not None:
                         recorder.record_tick(frame_index, raw_frame, violations=validation.violations)
+                    t_pw_end = time.perf_counter_ns()
                     if validation.ironman_clear:
                         final_status = "VICTORY"
                     elif enforcer.phase == IronmanPhase.DISQUALIFIED:
@@ -410,6 +613,7 @@ class IronmanEvaluatorProxy:
                         final_status = "DEATH"
 
                     # Deliver final frame to agent on clean death or victory so it observes terminal outcome
+                    t_ar0 = time.perf_counter_ns()
                     if final_status in {"DEATH", "VICTORY"}:
                         sanitized_frame, san_rep = sanitize_frame(raw_frame)
                         self._accumulate_sanitization(sanitization_totals, san_rep)
@@ -421,14 +625,73 @@ class IronmanEvaluatorProxy:
                             await asyncio.wait_for(read_message_batch(agent_reader), timeout=0.25)
                         except (OSError, ConnectionError, EOFError, asyncio.TimeoutError):
                             pass
+                    t_ar1 = time.perf_counter_ns()
+                    _record_floor_tick(
+                        tick_depth,
+                        wall_ns=t_ar1 - t_ew0,
+                        engine_wait_ns=engine_wait_ns,
+                        proxy_work_ns=t_pw_end - t_ew1,
+                        agent_rtt_ns=t_ar1 - t_ar0,
+                        engine_send_ns=0,
+                        was_strided=False,
+                    )
+                    frame_index += 1
                     break
 
-                # 3. Sanitize Fog-of-War & stash leaks before forwarding to agent (Rule #8)
+                # Optional server-side tick striding (forward 1 of N ordinary ticks; wake immediately on combat/floor/UI events)
+                if self.tick_stride > 1:
+                    cur_sig = self._frame_signature(raw_frame)
+                    interrupt_reason = self._stride_interrupt_reason(cur_sig, prev_sig)
+                    if frame_index > 0 and ticks_since_agent_turn < self.tick_stride and interrupt_reason is None:
+                        if recorder is not None:
+                            recorder.record_tick(
+                                frame_index,
+                                raw_frame,
+                                commands=[],
+                                blocked_commands=[],
+                                violations=list(validation.violations),
+                            )
+                        t_es0 = time.perf_counter_ns()
+                        try:
+                            await write_message_batch(engine_writer, [])
+                        except (OSError, ConnectionError):
+                            if (
+                                enforcer.difficulty_gate_flags
+                                and enforcer.current_difficulty in enforcer.diablo_killed_difficulties
+                            ):
+                                final_status = "GATE_BLOCKED"
+                            else:
+                                final_status = "ABORTED"
+                            break
+                        t_es1 = time.perf_counter_ns()
+                        strided_ticks += 1
+                        ticks_since_agent_turn += 1
+                        assert prev_sig is not None
+                        prev_sig["hp"] = max(prev_sig["hp"], cur_sig["hp"])
+                        prev_sig["live_monsters"] &= cur_sig["live_monsters"]
+                        _record_floor_tick(
+                            tick_depth,
+                            wall_ns=t_es1 - t_ew0,
+                            engine_wait_ns=engine_wait_ns,
+                            proxy_work_ns=t_es0 - t_ew1,
+                            agent_rtt_ns=0,
+                            engine_send_ns=t_es1 - t_es0,
+                            was_strided=True,
+                        )
+                        frame_index += 1
+                        continue
+                    if interrupt_reason is not None and frame_index > 0 and ticks_since_agent_turn < self.tick_stride:
+                        stride_interrupt_counts[interrupt_reason] = stride_interrupt_counts.get(interrupt_reason, 0) + 1
+                    prev_sig = cur_sig
+
+                # 3. Sanitize Fog-of-War, stash, & unidentified item leaks before forwarding to agent (Rule #8)
                 sanitized_frame, san_rep = sanitize_frame(raw_frame)
                 self._accumulate_sanitization(sanitization_totals, san_rep)
+                t_pw1 = time.perf_counter_ns()
 
                 out_msg = message_pb2.Message()
                 out_msg.frameUpdate.CopyFrom(sanitized_frame)
+                t_ar0 = time.perf_counter_ns()
                 try:
                     await write_message_batch(agent_writer, [out_msg])
                 except (OSError, ConnectionError):
@@ -448,6 +711,7 @@ class IronmanEvaluatorProxy:
                     agent_batch = await read_message_batch(agent_reader)
                 except (EOFError, OSError, ConnectionError):
                     agent_batch = None
+                t_ar1 = time.perf_counter_ns()
 
                 if agent_batch is None:
                     if recorder is not None:
@@ -460,6 +724,9 @@ class IronmanEvaluatorProxy:
                     else:
                         final_status = "ABORTED"
                     break
+
+                agent_round_trips += 1
+                ticks_since_agent_turn = 1
 
                 forwarded: list[message_pb2.Message] = []
                 raw_cmds: list[command_pb2.Command] = []
@@ -486,6 +753,12 @@ class IronmanEvaluatorProxy:
                             final_status = "DISQUALIFIED"
                             break
 
+                if not server_fps_injected and self.server_tps is not None and not dq_from_cmd:
+                    fps_msg = message_pb2.Message()
+                    fps_msg.command.setFPS.FPS = self.server_tps
+                    forwarded.insert(0, fps_msg)
+                    server_fps_injected = True
+
                 if recorder is not None:
                     recorder.record_tick(
                         frame_index,
@@ -494,10 +767,22 @@ class IronmanEvaluatorProxy:
                         blocked_commands=tick_blocked,
                         violations=tick_violations,
                     )
+                t_pw2_end = time.perf_counter_ns()
 
                 if dq_from_cmd:
+                    _record_floor_tick(
+                        tick_depth,
+                        wall_ns=t_pw2_end - t_ew0,
+                        engine_wait_ns=engine_wait_ns,
+                        proxy_work_ns=(t_pw1 - t_ew1) + (t_pw2_end - t_ar1),
+                        agent_rtt_ns=t_ar1 - t_ar0,
+                        engine_send_ns=0,
+                        was_strided=False,
+                    )
+                    frame_index += 1
                     break
 
+                t_es0 = time.perf_counter_ns()
                 try:
                     await write_message_batch(engine_writer, forwarded)
                 except (OSError, ConnectionError):
@@ -509,7 +794,17 @@ class IronmanEvaluatorProxy:
                     else:
                         final_status = "ABORTED"
                     break
+                t_es1 = time.perf_counter_ns()
 
+                _record_floor_tick(
+                    tick_depth,
+                    wall_ns=t_es1 - t_ew0,
+                    engine_wait_ns=engine_wait_ns,
+                    proxy_work_ns=(t_pw1 - t_ew1) + (t_pw2_end - t_ar1),
+                    agent_rtt_ns=t_ar1 - t_ar0,
+                    engine_send_ns=t_es1 - t_es0,
+                    was_strided=False,
+                )
                 frame_index += 1
 
         finally:
@@ -524,6 +819,45 @@ class IronmanEvaluatorProxy:
                 await agent_writer.wait_closed()
             except OSError:
                 pass
+
+            total_wall_s = max(1e-6, (time.perf_counter_ns() - run_start_ns) / 1e9)
+            timing_profile = {
+                "run_id": run_record.run_id,
+                "engine_name": self.engine_name,
+                "server_tps": self.server_tps,
+                "tick_stride": self.tick_stride,
+                "total_ticks": frame_index,
+                "agent_round_trips": agent_round_trips,
+                "strided_ticks": strided_ticks,
+                "stride_interrupts": stride_interrupt_counts,
+                "wall_s": round(total_wall_s, 6),
+                "effective_tps": round(frame_index / total_wall_s, 2) if frame_index > 0 else 0.0,
+                "stages_ms": {
+                    "engine_wait": _stage_stats(engine_wait_samples_ms),
+                    "proxy_work": _stage_stats(proxy_work_samples_ms),
+                    "agent_rtt": _stage_stats(agent_rtt_samples_ms),
+                    "engine_send": _stage_stats(engine_send_samples_ms),
+                },
+                "by_floor": {
+                    str(k): {
+                        "depth": k,
+                        "ticks": v["ticks"],
+                        "agent_round_trips": v["agent_round_trips"],
+                        "strided_ticks": v["strided_ticks"],
+                        "wall_s": round(v["wall_ns"] / 1e9, 6),
+                        "effective_tps": round(v["ticks"] / (v["wall_ns"] / 1e9), 2) if v["wall_ns"] > 0 else 0.0,
+                        "engine_wait_s": round(v["engine_wait_ns"] / 1e9, 6),
+                        "proxy_work_s": round(v["proxy_work_ns"] / 1e9, 6),
+                        "agent_rtt_s": round(v["agent_rtt_ns"] / 1e9, 6),
+                        "engine_send_s": round(v["engine_send_ns"] / 1e9, 6),
+                    }
+                    for k, v in sorted(by_floor.items())
+                },
+            }
+            (run_dir / "timing_profile.json").write_text(
+                json.dumps(timing_profile, indent=2),
+                encoding="utf-8",
+            )
 
             tracker.record_termination(
                 tick=frame_index,
@@ -624,6 +958,8 @@ class IronmanEvaluatorProxy:
             difficulty_gate_flags=list(enforcer.difficulty_gate_flags),
             replay_path=replay_path if (replay_path is not None and replay_path.exists()) else None,
             replay_sha256=replay_sha,
+            attestation=attestation,
+            timing_profile=timing_profile,
         )
 
     @staticmethod
@@ -640,3 +976,4 @@ class IronmanEvaluatorProxy:
         totals["stripped_missiles"] += rep.stripped_missiles
         totals["stripped_portals"] += rep.stripped_portals
         totals["masked_remote_players"] += rep.masked_remote_players
+        totals["masked_unidentified_items"] += rep.masked_unidentified_items

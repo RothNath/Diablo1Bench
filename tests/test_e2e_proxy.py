@@ -175,3 +175,145 @@ async def test_e2e_simulator_flagged_and_excluded_from_official_leaderboard(tmp_
     sim_lb = store.get_leaderboard(mode="simulator")
     assert len(sim_lb) == 1 and sim_lb[0].agent_id == "sim-e2e-agent"
 
+
+@pytest.mark.asyncio
+async def test_e2e_tick_striding_early_interrupts_server_tps_and_timing_profile(tmp_path: Path) -> None:
+    import json
+    from dait.constants import HeroClass, MonsterMode, PlayerMode, display_to_raw_hp
+    from dait.proto import game_pb2
+    from dait.replay import verify_replay
+    from dait.sdk import DAPIClient, cmd_move, cmd_set_fps
+
+    # Guard against > 255 TPS (DevilutionX uint8_t nTickRate wrap/SIGFPE)
+    with pytest.raises(ValueError, match="255"):
+        IronmanEvaluatorProxy(
+            ledger_path=tmp_path / "bad_tps.sqlite",
+            artifacts_root=tmp_path / "bad_runs",
+            server_tps=1024,
+        )
+
+    def _mk_frame(currlevel: int, px: int, hp: int, *, mob: bool = False) -> game_pb2.FrameUpdate:
+        f = game_pb2.FrameUpdate()
+        f.player = 0
+        f.gameMode = 1
+        f.currlevel = currlevel
+        f.cursor = 1
+        p = f.playerData.add()
+        p.pnum = 0
+        p._pClass = HeroClass.WARRIOR
+        p._pLevel = 1
+        p._pExperience = 0
+        p._px = px
+        p._py = 25
+        p._pfutx = px
+        p._pfuty = 25
+        p._pmode = PlayerMode.PM_STAND
+        p.plrlevel = currlevel
+        p._pHitPoints = display_to_raw_hp(hp)
+        p._pMaxHP = display_to_raw_hp(70)
+        p._pGold = 100
+        p.HoldItem = -1
+        p.InvBody.extend([-1] * 7)
+        p.InvList.extend([-1] * 40)
+        p.InvGrid.extend([-1] * 40)
+        p.SpdList.extend([-1] * 8)
+        if mob:
+            f.monsterData.add(index=5, name="Skeleton", x=px + 2, y=25, mode=MonsterMode.STAND)
+        return f
+
+    # Build 12-frame sequence exercising strided quiet ticks + all early interrupts:
+    # t=0: Town (delivered)
+    # t=1: L1 entry -> interrupt floor_change (delivered)
+    # t=2..4: quiet walk on L1 -> strided (t=2..4 skipped? ticks_since=1..3 -> t=2,3,4 strided, t=5 delivered at stride=4? Wait: stride=5 skips up to 4 ticks!)
+    # t=2,3 quiet (strided)
+    # t=4: new visible Skeleton -> interrupt new_monster (delivered!)
+    # t=5: quiet with same Skeleton (strided)
+    # t=6: HP drops 70 -> 58 -> interrupt hp_loss (delivered!)
+    # t=7..10: quiet ticks -> ticks_since 1..4 skipped at t=7..10, t=11 delivered on stride boundary!
+    # t=12: DEATH
+    frames = [
+        _mk_frame(0, 25, 70),
+        _mk_frame(1, 30, 70),
+        _mk_frame(1, 31, 70),
+        _mk_frame(1, 32, 70),
+        _mk_frame(1, 33, 70, mob=True),
+        _mk_frame(1, 33, 70, mob=True),
+        _mk_frame(1, 33, 58, mob=True),
+        _mk_frame(1, 34, 58, mob=True),
+        _mk_frame(1, 35, 58, mob=True),
+        _mk_frame(1, 36, 58, mob=True),
+        _mk_frame(1, 37, 58, mob=True),
+        _mk_frame(1, 38, 58, mob=True),
+        _mk_frame(1, 38, 0, mob=True),
+    ]
+
+    repo_ini = Path(__file__).resolve().parents[1] / "docker" / "official_diablo.ini"
+    fake_bin = tmp_path / "devilutionx"
+    fake_bin.write_bytes(b"devilutionx-bin")
+    fake_mpq = tmp_path / "diabdat.mpq"
+    fake_mpq.write_bytes(b"diabdat-mpq")
+
+    ledger_path = tmp_path / "stride_ledger.sqlite"
+    async with SyntheticDAPIServer(custom_frames=frames, host="127.0.0.1", port=0) as sim:
+        proxy = IronmanEvaluatorProxy(
+            engine_host="127.0.0.1",
+            engine_port=sim.bound_port,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            ledger_path=ledger_path,
+            artifacts_root=tmp_path / "runs",
+            agent_id="stride-agent",
+            mode=EnforcementMode.OFFICIAL,
+            engine_binary_path=fake_bin,
+            diabdat_mpq_path=fake_mpq,
+            config_ini_path=repo_ini,
+            server_tps=100,
+            tick_stride=5,
+        )
+        proxy_task = asyncio.create_task(proxy.serve_one_run(timeout=15.0))
+        while proxy.bound_port == 0:
+            await asyncio.sleep(0.01)
+
+        client = DAPIClient()
+        await client.connect("127.0.0.1", proxy.bound_port)
+        seen_levels: list[int] = []
+        try:
+            while True:
+                fr = await client.recv_frame()
+                if fr is None:
+                    break
+                seen_levels.append(fr.currlevel)
+                cmds = [cmd_move(26, 26)]
+                # Client attempts SetFPS on turn 0 -> MUST be blocked by IronmanEnforcer while server_tps=100 is injected
+                if len(seen_levels) == 1:
+                    cmds.append(cmd_set_fps(200))
+                try:
+                    await client.send_commands(cmds)
+                except (OSError, ConnectionError):
+                    break
+        finally:
+            await client.close()
+
+        res = await proxy_task
+
+    assert res.status == "DEATH"
+    assert res.blocked_commands_count == 1
+    # Server injected setFPS once on tick 0 + client move commands forwarded on active turns (only 1 setFPS received upstream)
+    assert sim.received_commands.count("setFPS") == 1
+    assert res.timing_profile["total_ticks"] == 13
+    assert res.timing_profile["strided_ticks"] == 7
+    assert res.timing_profile["agent_round_trips"] == 5
+    assert res.timing_profile["stride_interrupts"].get("floor_change", 0) == 1
+    assert res.timing_profile["stride_interrupts"].get("new_monster", 0) == 1
+    assert res.timing_profile["stride_interrupts"].get("hp_loss", 0) == 1
+    assert "0" in res.timing_profile["by_floor"] and "1" in res.timing_profile["by_floor"]
+    assert (res.artifacts_dir / "timing_profile.json").exists()
+    att_json = json.loads((res.artifacts_dir / "attestation.json").read_text(encoding="utf-8"))
+    assert att_json["server_tps"] == 100 and att_json["tick_stride"] == 5
+    assert res.receipt is not None and len(res.receipt.attestation_sha256) == 64
+
+    vrep = verify_replay(res.replay_path, ledger_path=ledger_path)
+    assert vrep.verified is True and vrep.ledger_match is True
+    assert vrep.total_ticks == 13
+
+

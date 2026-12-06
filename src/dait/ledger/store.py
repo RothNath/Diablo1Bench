@@ -35,6 +35,10 @@ class RunRecord(BaseModel):
     final_xp: int = 0
     ironman_clear: bool = False
     difficulties_beaten: int = 0
+    engine_binary_sha256: str = ""
+    diabdat_mpq_sha256: str = ""
+    config_ini_sha256: str = ""
+    attestation_sha256: str = ""
 
 
 class RunReceipt(RunRecord):
@@ -111,6 +115,10 @@ class LedgerStore:
                     telemetry_sha256 TEXT NOT NULL DEFAULT '',
                     replay_path TEXT,
                     replay_sha256 TEXT NOT NULL DEFAULT '',
+                    engine_binary_sha256 TEXT NOT NULL DEFAULT '',
+                    diabdat_mpq_sha256 TEXT NOT NULL DEFAULT '',
+                    config_ini_sha256 TEXT NOT NULL DEFAULT '',
+                    attestation_sha256 TEXT NOT NULL DEFAULT '',
                     autopsy_json TEXT NOT NULL DEFAULT '{}',
                     receipt_seq INTEGER,
                     prev_receipt_hash TEXT,
@@ -136,6 +144,14 @@ class LedgerStore:
                 conn.execute("ALTER TABLE runs ADD COLUMN replay_path TEXT")
             if "replay_sha256" not in cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN replay_sha256 TEXT NOT NULL DEFAULT ''")
+            for col in (
+                "engine_binary_sha256",
+                "diabdat_mpq_sha256",
+                "config_ini_sha256",
+                "attestation_sha256",
+            ):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _now_iso() -> str:
@@ -183,6 +199,10 @@ class LedgerStore:
         telemetry_sha256: str,
         autopsy_json: str,
         replay_sha256: str = "",
+        engine_binary_sha256: str = "",
+        diabdat_mpq_sha256: str = "",
+        config_ini_sha256: str = "",
+        attestation_sha256: str = "",
     ) -> dict:
         payload = {
             "agent_id": agent_id,
@@ -208,6 +228,14 @@ class LedgerStore:
         }
         if replay_sha256:
             payload["replay_sha256"] = replay_sha256
+        if engine_binary_sha256:
+            payload["engine_binary_sha256"] = engine_binary_sha256
+        if diabdat_mpq_sha256:
+            payload["diabdat_mpq_sha256"] = diabdat_mpq_sha256
+        if config_ini_sha256:
+            payload["config_ini_sha256"] = config_ini_sha256
+        if attestation_sha256:
+            payload["attestation_sha256"] = attestation_sha256
         return payload
 
     def commit_run_start(
@@ -220,6 +248,10 @@ class LedgerStore:
         mode: str = "official",
         seed_attestation: str | None = None,
         run_id: str | None = None,
+        engine_binary_sha256: str = "",
+        diabdat_mpq_sha256: str = "",
+        config_ini_sha256: str = "",
+        attestation_sha256: str = "",
     ) -> RunRecord:
         """Commit a run BEFORE Frame 0 is delivered to prevent seed cherry-picking."""
         rid = run_id or f"run-{uuid.uuid4().hex[:12]}"
@@ -232,10 +264,24 @@ class LedgerStore:
                 INSERT INTO runs (
                     run_id, agent_id, agent_version, hero_class, engine_version,
                     mode, seed_attestation, started_at, status, max_depth, final_xp,
-                    ironman_clear, difficulties_beaten
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 0, 0, 0, 0)
+                    ironman_clear, difficulties_beaten,
+                    engine_binary_sha256, diabdat_mpq_sha256, config_ini_sha256, attestation_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 0, 0, 0, 0, ?, ?, ?, ?)
                 """,
-                (rid, agent_id, agent_version, hero_class, engine_version, mode, seed_attestation, started_at),
+                (
+                    rid,
+                    agent_id,
+                    agent_version,
+                    hero_class,
+                    engine_version,
+                    mode,
+                    seed_attestation,
+                    started_at,
+                    engine_binary_sha256,
+                    diabdat_mpq_sha256,
+                    config_ini_sha256,
+                    attestation_sha256,
+                ),
             )
             conn.execute(
                 """
@@ -264,6 +310,10 @@ class LedgerStore:
             final_xp=0,
             ironman_clear=False,
             difficulties_beaten=0,
+            engine_binary_sha256=engine_binary_sha256,
+            diabdat_mpq_sha256=diabdat_mpq_sha256,
+            config_ini_sha256=config_ini_sha256,
+            attestation_sha256=attestation_sha256,
         )
 
     def finalize_run(
@@ -315,6 +365,11 @@ class LedgerStore:
             receipt_seq = (int(prev_row["receipt_seq"]) + 1) if prev_row is not None else 1
             prev_hash = str(prev_row["receipt_sha256"]) if prev_row is not None else GENESIS_HASH
 
+            eb_sha = str(row["engine_binary_sha256"] or "")
+            mpq_sha = str(row["diabdat_mpq_sha256"] or "")
+            ini_sha = str(row["config_ini_sha256"] or "")
+            att_sha = str(row["attestation_sha256"] or "")
+
             resolved_hero_class = hero_class or (autopsy_report.hero_class if autopsy_report else row["hero_class"])
             payload = self._payload_from_values(
                 run_id=run_id,
@@ -337,6 +392,10 @@ class LedgerStore:
                 strategic_drift_score=drift,
                 telemetry_sha256=t_sha,
                 replay_sha256=r_sha,
+                engine_binary_sha256=eb_sha,
+                diabdat_mpq_sha256=mpq_sha,
+                config_ini_sha256=ini_sha,
+                attestation_sha256=att_sha,
                 autopsy_json=autopsy_json,
             )
             receipt_hash = self._compute_receipt_hash(payload)
@@ -410,6 +469,10 @@ class LedgerStore:
                 final_xp=int(final_xp),
                 ironman_clear=ironman_clear,
                 difficulties_beaten=effective_crowns,
+                engine_binary_sha256=eb_sha,
+                diabdat_mpq_sha256=mpq_sha,
+                config_ini_sha256=ini_sha,
+                attestation_sha256=att_sha,
                 proximate_cause=proximate,
                 credit_assignment_horizon=int(cah),
                 strategic_drift_score=round(float(drift), 6),
@@ -449,6 +512,10 @@ class LedgerStore:
                     f"Run {rid}: prev_receipt_hash mismatch (expected {expected_prev[:12]}, got {str(row['prev_receipt_hash'])[:12]})"
                 )
             r_sha = str(row["replay_sha256"] or "")
+            eb_sha = str(row["engine_binary_sha256"] or "")
+            mpq_sha = str(row["diabdat_mpq_sha256"] or "")
+            ini_sha = str(row["config_ini_sha256"] or "")
+            att_sha = str(row["attestation_sha256"] or "")
             payload = self._payload_from_values(
                 run_id=rid,
                 receipt_seq=int(row["receipt_seq"]),
@@ -470,6 +537,10 @@ class LedgerStore:
                 strategic_drift_score=float(row["strategic_drift_score"]),
                 telemetry_sha256=row["telemetry_sha256"],
                 replay_sha256=r_sha,
+                engine_binary_sha256=eb_sha,
+                diabdat_mpq_sha256=mpq_sha,
+                config_ini_sha256=ini_sha,
+                attestation_sha256=att_sha,
                 autopsy_json=row["autopsy_json"],
             )
             recomputed = self._compute_receipt_hash(payload)
@@ -517,6 +588,10 @@ class LedgerStore:
             final_xp=int(row["final_xp"]),
             ironman_clear=bool(row["ironman_clear"]),
             difficulties_beaten=int(row["difficulties_beaten"]),
+            engine_binary_sha256=str(row["engine_binary_sha256"] or ""),
+            diabdat_mpq_sha256=str(row["diabdat_mpq_sha256"] or ""),
+            config_ini_sha256=str(row["config_ini_sha256"] or ""),
+            attestation_sha256=str(row["attestation_sha256"] or ""),
         )
 
     def list_runs(self, *, mode: str | None = None, limit: int = 100) -> list[RunReceipt]:
@@ -552,6 +627,10 @@ class LedgerStore:
             final_xp=int(row["final_xp"]),
             ironman_clear=bool(row["ironman_clear"]),
             difficulties_beaten=int(row["difficulties_beaten"]),
+            engine_binary_sha256=str(row["engine_binary_sha256"] or ""),
+            diabdat_mpq_sha256=str(row["diabdat_mpq_sha256"] or ""),
+            config_ini_sha256=str(row["config_ini_sha256"] or ""),
+            attestation_sha256=str(row["attestation_sha256"] or ""),
             proximate_cause=row["proximate_cause"],
             credit_assignment_horizon=int(row["credit_assignment_horizon"]),
             strategic_drift_score=float(row["strategic_drift_score"]),

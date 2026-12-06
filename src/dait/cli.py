@@ -53,6 +53,11 @@ def main() -> None:
 )
 @click.option("--strict-dq-commands", is_flag=True, help="Disqualify immediately on disallowed commands instead of blocking.")
 @click.option("--single-run", is_flag=True, help="Evaluate a single run and exit.")
+@click.option("--engine-binary", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="DevilutionX executable to SHA-256 attest in SQLite ledger (Rule #11).")
+@click.option("--diabdat-mpq", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="DIABDAT.MPQ archive to SHA-256 attest in SQLite ledger (Rule #11).")
+@click.option("--config-ini", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Official diablo.ini file to validate against Rule #11 & SHA-256 attest.")
+@click.option("--server-tps", type=int, default=None, help="Server-injected DevilutionX tick rate in [1..255] TPS (client SetFPS remains blocked).")
+@click.option("--tick-stride", type=int, default=1, show_default=True, help="Forward 1 of N ordinary ticks to agent (interrupts early on HP loss, new monster, or floor change).")
 def proxy(
     engine_host: str,
     engine_port: int,
@@ -68,6 +73,11 @@ def proxy(
     simulator: bool,
     strict_dq_commands: bool,
     single_run: bool,
+    engine_binary: Path | None,
+    diabdat_mpq: Path | None,
+    config_ini: Path | None,
+    server_tps: int | None,
+    tick_stride: int,
 ) -> None:
     """Run the live Ironman Evaluator Proxy in front of DevilutionX + DAPI."""
     resolved_engine_port = None if engine_port == 0 else engine_port
@@ -85,17 +95,26 @@ def proxy(
         mode=EnforcementMode(mode),
         strict_dq_on_command_violation=strict_dq_commands,
         is_simulator=simulator,
+        engine_binary_path=engine_binary,
+        diabdat_mpq_path=diabdat_mpq,
+        config_ini_path=config_ini,
+        server_tps=server_tps,
+        tick_stride=tick_stride,
     )
 
     sim_tag = " [SIMULATOR — UNOFFICIAL]" if ev_proxy.is_simulator else ""
     if single_run:
         click.echo(f"DAIT Ironman Evaluator{sim_tag} listening on {listen_host}:{listen_port} (single-run mode)...")
         res = asyncio.run(ev_proxy.serve_one_run())
+        att_short = res.attestation.attestation_sha256[:12] if (res.attestation and res.attestation.attestation_sha256) else "none"
+        tp = res.timing_profile or {}
         click.echo(
             f"Run {res.run_id} finished{sim_tag}: engine={res.engine_name} status={res.status} "
             f"depth={res.max_depth}/48 clvl={res.final_level} xp={res.final_xp:,} "
             f"CAH={res.autopsy_report.credit_assignment_horizon} "
-            f"cause={res.autopsy_report.proximate_cause} artifacts={res.artifacts_dir}"
+            f"cause={res.autopsy_report.proximate_cause} "
+            f"wall={tp.get('wall_s', 0.0):.2f}s eff_tps={tp.get('effective_tps', 0.0):.1f} "
+            f"strided={tp.get('strided_ticks', 0)} att={att_short} artifacts={res.artifacts_dir}"
         )
         if res.replay_path is not None:
             click.echo(f"Replay saved -> {res.replay_path} (sha256={res.replay_sha256[:12]})")

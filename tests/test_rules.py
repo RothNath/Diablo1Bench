@@ -451,3 +451,258 @@ def test_rule11_rejects_simulator_in_official_mode_allows_in_simulator_mode() ->
     fps_cmd.setFPS.FPS = 100
     assert not enf_sim.gate_command(fps_cmd, f0, 0).allowed
 
+
+def test_rule8_unidentified_item_metadata_leak_sanitization() -> None:
+    raw = _make_valid_frame(currlevel=4)
+
+    # 1. Unidentified magical ring on ground leaking prefix/suffix, cursed flags, and all _iPL* mods
+    raw.itemData.append(
+        data_pb2.ItemData(
+            ID=10,
+            _itype=ItemType.RING,
+            _ix=26,
+            _iy=25,
+            _iIdentified=False,
+            _iMagical=ItemQuality.MAGIC,
+            _iName="Ring",
+            _iIName="Ring of the Zodiac (Cursed)",
+            _iClass=3,
+            _iCurs=42,
+            _iValue=1250,
+            _iFlags=0x10,
+            _iMiscId=ItemMiscId.IMISC_NONE,
+            _iSpell=7,
+            _iMinDam=2,
+            _iMaxDam=5,
+            _iAC=4,
+            _iDurability=10,
+            _iMaxDur=10,
+            _iCharges=12,
+            _iMaxCharges=12,
+            _iPLDam=55,
+            _iPLToHit=18,
+            _iPLAC=40,
+            _iPLStr=12,
+            _iPLMag=-5,
+            _iPLDex=8,
+            _iPLVit=9,
+            _iPLFR=25,
+            _iPLLR=15,
+            _iPLMR=10,
+            _iPLMana=20,
+            _iPLHP=30,
+            _iPLDamMod=3,
+            _iPLGetHit=-2,
+            _iPLLight=2,
+            _iSplLvlAdd=1,
+            _iFMinDam=1,
+            _iFMaxDam=6,
+            _iLMinDam=2,
+            _iLMaxDam=8,
+            _iPrePower=14,
+            _iSufPower=29,
+            IDidx=112,
+        )
+    )
+    raw.groundItemID.append(10)
+
+    # 2. Unidentified unique sword in inventory (InvList) leaking unique name, fire damage, and charges
+    raw.itemData.append(
+        data_pb2.ItemData(
+            ID=11,
+            _itype=ItemType.SWORD,
+            _ix=25,
+            _iy=25,
+            _iIdentified=False,
+            _iMagical=ItemQuality.UNIQUE,
+            _iName="Bastard Sword",
+            _iIName="The Grandfather",
+            _iValue=9999,
+            _iFlags=0x04,
+            _iMinDam=8,
+            _iMaxDam=18,
+            _iDurability=255,
+            _iMaxDur=255,
+            _iPLStr=5,
+            _iFMinDam=3,
+            _iFMaxDam=9,
+            _iPrePower=1,
+            IDidx=77,
+        )
+    )
+    raw.playerData[0].InvList[0] = 11
+
+    # 3. Unidentified cursed helm equipped in InvBody[HEAD] leaking negative PLAC (-1 sentinel trap & -30%)
+    raw.itemData.append(
+        data_pb2.ItemData(
+            ID=12,
+            _itype=ItemType.HELM,
+            _ix=25,
+            _iy=25,
+            _iIdentified=False,
+            _iMagical=ItemQuality.MAGIC,
+            _iName="Helm",
+            _iIName="Helm of Brittle",
+            _iAC=7,
+            _iDurability=5,
+            _iMaxDur=10,
+            _iPLAC=-30,
+            _iPrePower=5,
+        )
+    )
+    raw.playerData[0].InvBody[EquipSlot.HEAD] = 12
+
+    # 4. Identified magical sword in InvBody[LEFTHAND] must keep ALL revealed stats intact
+    raw.itemData.append(
+        data_pb2.ItemData(
+            ID=13,
+            _itype=ItemType.SWORD,
+            _ix=25,
+            _iy=25,
+            _iIdentified=True,
+            _iMagical=ItemQuality.MAGIC,
+            _iName="Short Sword",
+            _iIName="King's Short Sword of Haste",
+            _iValue=5000,
+            _iFlags=0x02,
+            _iMinDam=2,
+            _iMaxDam=6,
+            _iDurability=24,
+            _iMaxDur=24,
+            _iPLDam=85,
+            _iPLToHit=78,
+            _iPrePower=3,
+            _iSufPower=12,
+        )
+    )
+    raw.playerData[0].InvBody[EquipSlot.LEFTHAND] = 13
+
+    # 5. Normal white Sword (DevilutionX sets _iIdentified=False and -1 sentinels on _iPL*) must retain base stats & NOT trigger leak count
+    raw.itemData.append(
+        data_pb2.ItemData(
+            ID=14,
+            _itype=ItemType.SWORD,
+            _ix=25,
+            _iy=25,
+            _iIdentified=False,
+            _iMagical=ItemQuality.NORMAL,
+            _iName="Club",
+            _iIName="",
+            _iValue=-1,
+            _iMinDam=1,
+            _iMaxDam=6,
+            _iDurability=20,
+            _iMaxDur=20,
+            _iFlags=-1,
+            _iPrePower=-1,
+            _iSufPower=-1,
+            _iPLDam=-1,
+            _iPLToHit=-1,
+            _iPLAC=-1,
+            _iPLStr=-1,
+        )
+    )
+    raw.playerData[0].InvList[1] = 14
+
+    # 6. Normal Potion/Scroll in belt (SpdList) keeps _iMiscId and _iSpell
+    raw.itemData.append(
+        data_pb2.ItemData(
+            ID=15,
+            _itype=ItemType.MISC,
+            _ix=25,
+            _iy=25,
+            _iIdentified=False,
+            _iMagical=ItemQuality.NORMAL,
+            _iName="Scroll of Identify",
+            _iMiscId=ItemMiscId.IMISC_SCROLL,
+            _iSpell=SpellID.IDENTIFY,
+            _iFlags=-1,
+            _iPrePower=-1,
+            _iSufPower=-1,
+        )
+    )
+    raw.playerData[0].SpdList[0] = 15
+
+    # 7. Unidentified magical amulet on cursor (HoldItem) leaking resists & light radius
+    raw.itemData.append(
+        data_pb2.ItemData(
+            ID=17,
+            _itype=ItemType.AMULET,
+            _ix=25,
+            _iy=25,
+            _iIdentified=False,
+            _iMagical=ItemQuality.MAGIC,
+            _iName="Amulet",
+            _iIName="Amber Amulet of Brilliance",
+            _iValue=2100,
+            _iFlags=0x08,
+            _iPLLR=35,
+            _iPLLight=4,
+            _iPrePower=11,
+        )
+    )
+    raw.playerData[0].HoldItem = 17
+
+    # 8. Store item unidentified price remains intact for town shop quotes while hidden affixes are stripped
+    raw.itemData.append(
+        data_pb2.ItemData(
+            ID=16,
+            _itype=ItemType.BOW,
+            _ix=25,
+            _iy=25,
+            _iIdentified=False,
+            _iMagical=ItemQuality.MAGIC,
+            _iName="Long Bow",
+            _iIName="Savage Long Bow",
+            _iValue=800,
+            _iPLDam=45,
+            _iPrePower=8,
+        )
+    )
+    raw.storeItems.append(16)
+
+    san, rep = sanitize_frame(raw)
+    assert rep.masked_unidentified_items == 5  # IDs 10, 11, 12, 16, 17 (not 13, 14, or 15)
+    san_by_id = {it.ID: it for it in san.itemData}
+
+    # Check unidentified ground ring (ID 10)
+    r = san_by_id[10]
+    assert r._iName == "Ring" and r._iIName == ""
+    assert r._iClass == 3 and r._iCurs == 42 and r.IDidx == 112 and r._ix == 26 and r._iy == 25
+    assert r._iPrePower == -1 and r._iSufPower == -1
+    assert r._iFlags == 0 and r._iPLDam == 0 and r._iPLToHit == 0 and r._iPLAC == 0
+    assert r._iPLStr == 0 and r._iPLMag == 0 and r._iPLDex == 0 and r._iPLVit == 0
+    assert r._iPLFR == 0 and r._iPLLR == 0 and r._iPLMR == 0
+    assert r._iPLMana == 0 and r._iPLHP == 0 and r._iPLDamMod == 0 and r._iPLGetHit == 0 and r._iPLLight == 0
+    assert r._iSplLvlAdd == 0 and r._iFMinDam == 0 and r._iFMaxDam == 0 and r._iLMinDam == 0 and r._iLMaxDam == 0
+    assert r._iValue == -1 and r._iAC == -1 and r._iMinDam == -1 and r._iMaxDam == -1
+    assert r._iDurability == -1 and r._iMaxDur == -1 and r._iCharges == -1 and r._iMaxCharges == -1
+    assert r._iSpell == 0
+
+    # Check unidentified unique (ID 11), cursed helm (ID 12), and HoldItem amulet (ID 17)
+    u = san_by_id[11]
+    assert u._iIName == "" and u._iMagical == ItemQuality.UNIQUE and not u._iIdentified
+    assert u._iPrePower == -1 and u._iFlags == 0 and u._iPLStr == 0 and u._iFMinDam == 0 and u._iValue == -1
+    assert san_by_id[12]._iIName == "" and san_by_id[12]._iPLAC == 0 and san_by_id[12]._iAC == -1
+    assert san_by_id[17]._iIName == "" and san_by_id[17]._iPLLR == 0 and san_by_id[17]._iPLLight == 0 and san_by_id[17]._iFlags == 0 and san_by_id[17]._iValue == -1
+
+    # Check identified magic sword (ID 13) untouched
+    ident = san_by_id[13]
+    assert ident._iIName == "King's Short Sword of Haste" and ident._iPLDam == 85 and ident._iPLToHit == 78
+    assert ident._iPrePower == 3 and ident._iSufPower == 12 and ident._iValue == 5000
+
+    # Check normal white club (ID 14) and belt scroll (ID 15) retain wire contract & base fields
+    club = san_by_id[14]
+    assert club._iName == "Club" and club._iMinDam == 1 and club._iMaxDam == 6
+    assert club._iDurability == 20 and club._iMaxDur == 20 and club._iPLDam == 0
+    assert san_by_id[15]._iMiscId == ItemMiscId.IMISC_SCROLL and san_by_id[15]._iSpell == SpellID.IDENTIFY
+
+    # Check store item retains purchase price _iValue while stripping hidden affixes
+    store_bow = san_by_id[16]
+    assert store_bow._iValue == 800 and store_bow._iIName == "" and store_bow._iPLDam == 0 and store_bow._iPrePower == -1
+
+    # Ensure raw_frame was NOT mutated
+    raw_ring = next(it for it in raw.itemData if it.ID == 10)
+    assert raw_ring._iIName == "Ring of the Zodiac (Cursed)" and raw_ring._iPLDam == 55 and raw_ring._iPrePower == 14
+
+

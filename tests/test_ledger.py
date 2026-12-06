@@ -5,7 +5,13 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from dait.ledger import GENESIS_HASH, LedgerStore, format_crowns
+from dait.ledger import (
+    GENESIS_HASH,
+    LedgerStore,
+    build_runtime_attestation,
+    format_crowns,
+    validate_official_diablo_ini,
+)
 from dait.telemetry import AutopsyReport
 
 
@@ -213,4 +219,83 @@ def test_official_leaderboard_excludes_simulator_and_non_devilutionx_runs(tmp_pa
     assert [r.agent_id for r in store.list_runs(mode="official")] == ["real-dx-warrior"]
     assert [e.agent_id for e in store.get_leaderboard(mode="simulator")] == ["sim-hero"]
     assert len(store.get_leaderboard(mode=None)) == 3
+
+
+def test_rule11_config_and_binary_attestation_in_ledger_hash_chain(tmp_path: Path) -> None:
+    repo_ini = Path(__file__).resolve().parents[1] / "docker" / "official_diablo.ini"
+    ok_ini, errs_ini = validate_official_diablo_ini(repo_ini)
+    assert ok_ini and errs_ini == []
+
+    base_text = repo_ini.read_text(encoding="utf-8")
+    for bad_from, bad_to in (
+        ("Disable Crippling Shrines=0", "Disable Crippling Shrines=1"),
+        ("Auto Gold Pickup=0", "Auto Gold Pickup=1"),
+        ("Auto Refill Belt=0", "Auto Refill Belt=1"),
+        ("adria_refills_mana=0", "adria_refills_mana=1"),
+        ("hf=0", "hf=1"),
+        ("Game=2", "Game=1"),
+        ("Frame Rate Control=0", "Frame Rate Control=1"),
+        ("Speed=20", "Speed=1024"),
+    ):
+        bad_ini = tmp_path / "bad_diablo.ini"
+        bad_ini.write_text(base_text.replace(bad_from, bad_to, 1), encoding="utf-8")
+        ok_bad, errs_bad = validate_official_diablo_ini(bad_ini)
+        assert not ok_bad and errs_bad
+
+    fake_bin = tmp_path / "devilutionx"
+    fake_bin.write_bytes(b"ELF-devilutionx-binary")
+    fake_mpq = tmp_path / "diabdat.mpq"
+    fake_mpq.write_bytes(b"MPQ-diabdat-contents")
+
+    att = build_runtime_attestation(
+        engine_binary_path=fake_bin,
+        diabdat_mpq_path=fake_mpq,
+        config_ini_path=repo_ini,
+        server_tps=100,
+        tick_stride=4,
+    )
+    assert att.official_config_valid is True
+    assert len(att.engine_binary_sha256) == 64
+    assert len(att.diabdat_mpq_sha256) == 64
+    assert len(att.config_ini_sha256) == 64
+    assert len(att.attestation_sha256) == 64
+
+    db = tmp_path / "attested.sqlite"
+    store = LedgerStore(db)
+    rec = store.commit_run_start(
+        agent_id="attested-warrior",
+        hero_class="Warrior",
+        engine_version="DevilutionX",
+        mode="official",
+        engine_binary_sha256=att.engine_binary_sha256,
+        diabdat_mpq_sha256=att.diabdat_mpq_sha256,
+        config_ini_sha256=att.config_ini_sha256,
+        attestation_sha256=att.attestation_sha256,
+    )
+    receipt = store.finalize_run(
+        run_id=rec.run_id,
+        status="DEATH",
+        max_depth=8,
+        final_xp=12500,
+        ironman_clear=False,
+        autopsy_report=_dummy_autopsy(rec.run_id, "attested-warrior", 8, 12500, False, "DEATH", "Warrior"),
+    )
+    assert receipt.engine_binary_sha256 == att.engine_binary_sha256
+    assert receipt.diabdat_mpq_sha256 == att.diabdat_mpq_sha256
+    assert receipt.config_ini_sha256 == att.config_ini_sha256
+    assert receipt.attestation_sha256 == att.attestation_sha256
+
+    ok_chain, errs_chain = store.verify_chain()
+    assert ok_chain and errs_chain == []
+
+    for col in ("config_ini_sha256", "engine_binary_sha256", "diabdat_mpq_sha256", "attestation_sha256"):
+        orig = getattr(receipt, col)
+        with sqlite3.connect(str(db)) as conn:
+            conn.execute(f"UPDATE runs SET {col} = ? WHERE run_id = ?", ("f" * 64, rec.run_id))
+        ok_t, errs_t = store.verify_chain()
+        assert not ok_t and any("tamper detected" in e.lower() for e in errs_t)
+        with sqlite3.connect(str(db)) as conn:
+            conn.execute(f"UPDATE runs SET {col} = ? WHERE run_id = ?", (orig, rec.run_id))
+    assert store.verify_chain()[0]
+
 

@@ -72,6 +72,7 @@ class SanitizationReport(BaseModel):
     stripped_missiles: int = 0
     stripped_portals: int = 0
     masked_remote_players: int = 0
+    masked_unidentified_items: int = 0
 
     @property
     def total_leaks_stripped(self) -> int:
@@ -87,6 +88,7 @@ class SanitizationReport(BaseModel):
             + self.stripped_missiles
             + self.stripped_portals
             + self.masked_remote_players
+            + self.masked_unidentified_items
         )
 
 

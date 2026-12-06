@@ -25,6 +25,10 @@ class ReplayHeader(BaseModel):
     mode: str
     is_simulator: bool = False
     started_at: str
+    engine_binary_sha256: str = ""
+    diabdat_mpq_sha256: str = ""
+    config_ini_sha256: str = ""
+    attestation_sha256: str = ""
 
 
 class ReplayFooter(BaseModel):
