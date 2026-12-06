@@ -11,6 +11,8 @@ from dait.constants import (
     DEFAULT_DAPI_DISCOVERY_PORT,
     EXPECTED_ENGINE_NAME,
     HERO_CLASS_NAMES,
+    SIMULATOR_ENGINE_NAME,
+    is_official_devilutionx_engine,
 )
 from dait.dashboard.report import render_autopsy_html
 from dait.ledger.store import LedgerStore, RunReceipt
@@ -23,6 +25,7 @@ from dait.protocol.framing import (
     read_message_batch,
     write_message_batch,
 )
+from dait.replay import ReplayFooter, ReplayHeader, ReplayRecorder, render_replay_html, sha256_file
 from dait.rules.enforcer import IronmanEnforcer
 from dait.rules.models import EnforcementMode, IronmanPhase
 from dait.rules.sanitizer import sanitize_frame
@@ -46,6 +49,12 @@ class ProxyRunResult:
     blocked_commands_count: int = 0
     receipt: RunReceipt | None = None
     artifacts_dir: Path | None = None
+    final_level: int = 1
+    engine_name: str = EXPECTED_ENGINE_NAME
+    is_simulator: bool = False
+    difficulty_gate_flags: list[str] = field(default_factory=list)
+    replay_path: Path | None = None
+    replay_sha256: str = ""
 
 
 class _UdpDiscoveryClientProtocol(asyncio.DatagramProtocol):
@@ -70,19 +79,38 @@ class _UdpDiscoveryClientProtocol(asyncio.DatagramProtocol):
 async def discover_engine_port(
     host: str = "127.0.0.1",
     discovery_port: int = DEFAULT_DAPI_DISCOVERY_PORT,
-    timeout: float = 3.0,
+    timeout: float = 5.0,
 ) -> int:
     """Discover a running DevilutionX DAPI instance via UDP broadcast/unicast."""
     loop = asyncio.get_running_loop()
     future: asyncio.Future[int] = loop.create_future()
+    protocol = _UdpDiscoveryClientProtocol(future)
     transport, _ = await loop.create_datagram_endpoint(
-        lambda: _UdpDiscoveryClientProtocol(future),
+        lambda: protocol,
         remote_addr=(host, discovery_port),
         allow_broadcast=True,
     )
+
+    async def _retry_broadcasts() -> None:
+        payload = pack_udp_broadcast()
+        while not future.done():
+            await asyncio.sleep(0.25)
+            if future.done() or protocol.transport is None:
+                break
+            try:
+                protocol.transport.sendto(payload)
+            except OSError:
+                break
+
+    retry_task = asyncio.create_task(_retry_broadcasts())
     try:
         return await asyncio.wait_for(future, timeout=timeout)
     finally:
+        retry_task.cancel()
+        try:
+            await retry_task
+        except asyncio.CancelledError:
+            pass
         transport.close()
 
 
@@ -118,7 +146,15 @@ class IronmanEvaluatorProxy:
         engine_name: str = EXPECTED_ENGINE_NAME,
         mode: EnforcementMode = EnforcementMode.OFFICIAL,
         strict_dq_on_command_violation: bool = False,
+        is_simulator: bool = False,
+        record_replay: bool = True,
     ) -> None:
+        if is_simulator:
+            if engine_name == EXPECTED_ENGINE_NAME:
+                engine_name = SIMULATOR_ENGINE_NAME
+            if mode == EnforcementMode.OFFICIAL:
+                mode = EnforcementMode.SIMULATOR
+
         self.engine_host = engine_host
         self.engine_port = engine_port
         self.engine_discovery_port = engine_discovery_port
@@ -132,6 +168,16 @@ class IronmanEvaluatorProxy:
         self.engine_name = engine_name
         self.mode = mode
         self.strict_dq_on_command_violation = strict_dq_on_command_violation
+        self.record_replay = record_replay
+        self.is_simulator = bool(
+            is_simulator
+            or mode == EnforcementMode.SIMULATOR
+            or (
+                engine_name.strip().lower() == SIMULATOR_ENGINE_NAME.lower()
+                or "simulator" in engine_name.lower()
+            )
+            or (mode == EnforcementMode.LOCAL_DEV and not is_official_devilutionx_engine(engine_name))
+        )
 
         self._server: asyncio.AbstractServer | None = None
         self._udp_transport: asyncio.DatagramTransport | None = None
@@ -254,6 +300,26 @@ class IronmanEvaluatorProxy:
             agent_id=self.agent_id,
             telemetry_path=telemetry_path,
         )
+        tracker.engine_version = self.engine_name
+        tracker.is_simulator = self.is_simulator
+
+        replay_path: Path | None = (run_dir / "replay.dait.gz") if self.record_replay else None
+        recorder: ReplayRecorder | None = (
+            ReplayRecorder(
+                replay_path,
+                ReplayHeader(
+                    run_id=run_record.run_id,
+                    agent_id=self.agent_id,
+                    agent_version=self.agent_version,
+                    engine_name=self.engine_name,
+                    mode=self.mode.value,
+                    is_simulator=self.is_simulator,
+                    started_at=run_record.started_at,
+                ),
+            )
+            if replay_path is not None
+            else None
+        )
 
         sanitization_totals: dict[str, int] = {
             "total_leaks_stripped": 0,
@@ -288,9 +354,19 @@ class IronmanEvaluatorProxy:
                         pass
 
             while True:
-                engine_batch = await read_message_batch(engine_reader)
+                try:
+                    engine_batch = await read_message_batch(engine_reader)
+                except (EOFError, OSError, ConnectionError):
+                    engine_batch = None
                 if engine_batch is None:
-                    final_status = "ABORTED" if not enforcer.phase.is_terminal else final_status
+                    if not enforcer.phase.is_terminal:
+                        if (
+                            enforcer.difficulty_gate_flags
+                            and enforcer.current_difficulty in enforcer.diablo_killed_difficulties
+                        ):
+                            final_status = "GATE_BLOCKED"
+                        else:
+                            final_status = "ABORTED"
                     break
 
                 raw_frame: game_pb2.FrameUpdate | None = None
@@ -314,8 +390,18 @@ class IronmanEvaluatorProxy:
                 tracker.record_frame(raw_frame, frame_index)
                 for viol in validation.violations:
                     tracker.record_violation(viol)
+                    if viol.severity == "WARNING" and viol.rule_id == 6:
+                        tracker.record_difficulty_gate_flag(
+                            tick=frame_index,
+                            depth=validation.depth,
+                            detail=viol.detail,
+                            player_level=enforcer.final_level,
+                            player_xp=enforcer.final_xp,
+                        )
 
                 if validation.terminal:
+                    if recorder is not None:
+                        recorder.record_tick(frame_index, raw_frame, violations=validation.violations)
                     if validation.ironman_clear:
                         final_status = "VICTORY"
                     elif enforcer.phase == IronmanPhase.DISQUALIFIED:
@@ -346,7 +432,15 @@ class IronmanEvaluatorProxy:
                 try:
                     await write_message_batch(agent_writer, [out_msg])
                 except (OSError, ConnectionError):
-                    final_status = "ABORTED"
+                    if recorder is not None:
+                        recorder.record_tick(frame_index, raw_frame, violations=validation.violations)
+                    if (
+                        enforcer.difficulty_gate_flags
+                        and enforcer.current_difficulty in enforcer.diablo_killed_difficulties
+                    ):
+                        final_status = "GATE_BLOCKED"
+                    else:
+                        final_status = "ABORTED"
                     break
 
                 # 4. Read agent commands and enforce pre-forwarding command gate
@@ -356,15 +450,27 @@ class IronmanEvaluatorProxy:
                     agent_batch = None
 
                 if agent_batch is None:
-                    final_status = "ABORTED"
+                    if recorder is not None:
+                        recorder.record_tick(frame_index, raw_frame, violations=validation.violations)
+                    if (
+                        enforcer.difficulty_gate_flags
+                        and enforcer.current_difficulty in enforcer.diablo_killed_difficulties
+                    ):
+                        final_status = "GATE_BLOCKED"
+                    else:
+                        final_status = "ABORTED"
                     break
 
                 forwarded: list[message_pb2.Message] = []
+                raw_cmds: list[command_pb2.Command] = []
+                tick_blocked: list[dict] = []
+                tick_violations = list(validation.violations)
                 dq_from_cmd = False
                 for msg in agent_batch:
                     if msg.WhichOneof("msg") != "command":
                         continue
                     cmd: command_pb2.Command = msg.command
+                    raw_cmds.append(cmd)
                     gate_res = enforcer.gate_command(cmd, raw_frame, frame_index)
                     if gate_res.allowed:
                         tracker.record_command(cmd, raw_frame, frame_index)
@@ -373,10 +479,21 @@ class IronmanEvaluatorProxy:
                         blocked_commands_count += 1
                         if gate_res.violation is not None:
                             tracker.record_violation(gate_res.violation)
+                            tick_violations.append(gate_res.violation)
+                            tick_blocked.append(gate_res.violation.model_dump())
                         if gate_res.disqualified:
                             dq_from_cmd = True
                             final_status = "DISQUALIFIED"
                             break
+
+                if recorder is not None:
+                    recorder.record_tick(
+                        frame_index,
+                        raw_frame,
+                        commands=raw_cmds,
+                        blocked_commands=tick_blocked,
+                        violations=tick_violations,
+                    )
 
                 if dq_from_cmd:
                     break
@@ -384,7 +501,13 @@ class IronmanEvaluatorProxy:
                 try:
                     await write_message_batch(engine_writer, forwarded)
                 except (OSError, ConnectionError):
-                    final_status = "ABORTED"
+                    if (
+                        enforcer.difficulty_gate_flags
+                        and enforcer.current_difficulty in enforcer.diablo_killed_difficulties
+                    ):
+                        final_status = "GATE_BLOCKED"
+                    else:
+                        final_status = "ABORTED"
                     break
 
                 frame_index += 1
@@ -408,14 +531,41 @@ class IronmanEvaluatorProxy:
                 dait_depth=enforcer.max_depth_overall,
                 final_xp=enforcer.final_xp,
                 ironman_clear=enforcer.ironman_clear,
+                final_level=enforcer.final_level,
+                engine_version=self.engine_name,
+                is_simulator=self.is_simulator,
+                difficulty_gate_flags=enforcer.difficulty_gate_flags,
             )
             autopsy_report = CausalAutopsyEngine.analyze_tracker(
                 tracker,
                 terminal_status=final_status,
                 dait_depth=enforcer.max_depth_overall,
                 final_xp=enforcer.final_xp,
+                final_level=enforcer.final_level,
                 ironman_clear=enforcer.ironman_clear,
+                engine_version=self.engine_name,
+                is_simulator=self.is_simulator,
+                difficulty_gate_flags=enforcer.difficulty_gate_flags,
             )
+
+            replay_sha = ""
+            if recorder is not None and replay_path is not None:
+                recorder.finalize(
+                    ReplayFooter(
+                        terminal_status=final_status,
+                        max_depth=enforcer.max_depth_overall,
+                        difficulties_beaten=enforcer.difficulties_beaten,
+                        final_level=enforcer.final_level,
+                        final_xp=enforcer.final_xp,
+                        ironman_clear=enforcer.ironman_clear,
+                        difficulty_gate_flags=list(enforcer.difficulty_gate_flags),
+                        total_ticks=recorder.total_ticks,
+                        engine_name=self.engine_name,
+                        is_simulator=self.is_simulator,
+                        proximate_cause=autopsy_report.proximate_cause,
+                    )
+                )
+                replay_sha = sha256_file(replay_path)
 
             (run_dir / "autopsy.json").write_text(
                 CausalAutopsyEngine.to_json(autopsy_report),
@@ -443,9 +593,17 @@ class IronmanEvaluatorProxy:
                 difficulties_beaten=enforcer.difficulties_beaten,
                 autopsy_report=autopsy_report,
                 telemetry_path=telemetry_path,
+                replay_path=replay_path,
                 hero_class=tracker.hero_class_name if tracker.hero_class_name != "Unknown" else "Warrior",
             )
 
+            if replay_path is not None and replay_path.exists():
+                (run_dir / "replay.html").write_text(
+                    render_replay_html(replay_path, ledger_path=self.ledger.db_path),
+                    encoding="utf-8",
+                )
+
+        blocking_violations_count = sum(1 for v in enforcer.violations if v.severity != "WARNING")
         return ProxyRunResult(
             run_id=run_record.run_id,
             agent_id=self.agent_id,
@@ -456,10 +614,16 @@ class IronmanEvaluatorProxy:
             autopsy_report=autopsy_report,
             difficulties_beaten=enforcer.difficulties_beaten,
             sanitization_totals=sanitization_totals,
-            violations_count=len(enforcer.violations),
+            violations_count=blocking_violations_count,
             blocked_commands_count=blocked_commands_count,
             receipt=receipt,
             artifacts_dir=run_dir,
+            final_level=enforcer.final_level,
+            engine_name=self.engine_name,
+            is_simulator=self.is_simulator,
+            difficulty_gate_flags=list(enforcer.difficulty_gate_flags),
+            replay_path=replay_path if (replay_path is not None and replay_path.exists()) else None,
+            replay_sha256=replay_sha,
         )
 
     @staticmethod

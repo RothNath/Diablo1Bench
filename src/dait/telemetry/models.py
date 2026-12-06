@@ -26,6 +26,7 @@ class DecayEventType(str, Enum):
     MONSTER_KILLED = "MONSTER_KILLED"
     DIABLO_KILLED = "DIABLO_KILLED"
     RULE_VIOLATION = "RULE_VIOLATION"
+    DIFFICULTY_GATE_FLAGGED = "DIFFICULTY_GATE_FLAGGED"
     RUN_TERMINATED = "RUN_TERMINATED"
 
 
@@ -87,7 +88,11 @@ class AutopsyReport(BaseModel):
     terminal_status: str
     dait_depth: int
     final_xp: int
+    final_level: int = 1
     ironman_clear: bool
+    engine_version: str = "DevilutionX"
+    is_simulator: bool = False
+    difficulty_gate_flags: list[str] = Field(default_factory=list)
     proximate_cause: str
     secondary_causes: list[str] = Field(default_factory=list)
     credit_assignment_horizon: int = 0

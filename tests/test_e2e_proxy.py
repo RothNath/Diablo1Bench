@@ -138,3 +138,40 @@ async def test_e2e_proxy_udp_discovery_advertisement(tmp_path: Path) -> None:
             assert discovered == bound_tcp
         finally:
             await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_e2e_simulator_flagged_and_excluded_from_official_leaderboard(tmp_path: Path) -> None:
+    async with SyntheticDAPIServer("ironman_clear", host="127.0.0.1", port=0) as sim:
+        proxy = IronmanEvaluatorProxy(
+            engine_host="127.0.0.1",
+            engine_port=sim.bound_port,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            ledger_path=tmp_path / "sim_ledger.sqlite",
+            artifacts_root=tmp_path / "runs",
+            agent_id="sim-e2e-agent",
+            is_simulator=True,
+        )
+        proxy_task = asyncio.create_task(proxy.serve_one_run(timeout=15.0))
+        while proxy.bound_port == 0:
+            await asyncio.sleep(0.01)
+
+        await drive_scenario_client("127.0.0.1", proxy.bound_port, "ironman_clear")
+        res = await proxy_task
+
+    assert res.status == "VICTORY"
+    assert res.max_depth == 48
+    assert res.is_simulator is True
+    assert res.engine_name == "DAIT-Simulator"
+    assert res.final_level == 33
+    assert res.autopsy_report.is_simulator is True
+    assert res.autopsy_report.engine_version == "DAIT-Simulator"
+    assert "[SIMULATOR — UNOFFICIAL]" in (res.artifacts_dir / "autopsy.html").read_text(encoding="utf-8")
+    assert "[SIMULATOR — UNOFFICIAL]" in (res.artifacts_dir / "autopsy.md").read_text(encoding="utf-8")
+
+    store = LedgerStore(tmp_path / "sim_ledger.sqlite")
+    assert store.get_leaderboard(mode="official") == []
+    sim_lb = store.get_leaderboard(mode="simulator")
+    assert len(sim_lb) == 1 and sim_lb[0].agent_id == "sim-e2e-agent"
+

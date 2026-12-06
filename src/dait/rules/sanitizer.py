@@ -105,7 +105,7 @@ def sanitize_frame(raw_frame: game_pb2.FrameUpdate) -> tuple[game_pb2.FrameUpdat
 
     px = local_player._px
     py = local_player._py
-    char_open = bool(sanitized.chrflag)
+    char_open = bool(sanitized.chrflag) ^ bool(sanitized.invflag)
 
     # 2. Strip off-screen triggers (specifically catches Server.cpp quest trigger 1029 leak)
     if sanitized.triggerData:

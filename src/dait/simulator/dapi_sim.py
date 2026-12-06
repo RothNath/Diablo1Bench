@@ -15,6 +15,7 @@ import asyncio
 from dataclasses import dataclass
 
 from dait.constants import (
+    DIFFICULTY_MIN_XP,
     Difficulty,
     EquipSlot,
     HeroClass,
@@ -29,6 +30,7 @@ from dait.constants import (
     StoreOption,
     TriggerType,
     display_to_raw_hp,
+    level_for_experience,
 )
 from dait.proto import command_pb2, data_pb2, game_pb2, message_pb2
 from dait.protocol.framing import read_message_batch, write_message_batch
@@ -237,7 +239,7 @@ def _build_echo_15h_frames() -> list[game_pb2.FrameUpdate]:
             px=25,
             py=25,
             hero_class=HeroClass.WARRIOR,
-            level=max(1, currlevel),
+            level=level_for_experience(tick_xp),
             xp=tick_xp,
             hp=hp,
             max_hp=max_hp,
@@ -318,6 +320,7 @@ def _build_durability_trap_frames() -> list[game_pb2.FrameUpdate]:
     }
     for lvl in range(0, 13):
         sword.durability = dur_schedule[lvl]
+        xp_val = lvl * 800
         frames.append(
             _base_frame(
                 diff=Difficulty.NORMAL,
@@ -325,8 +328,8 @@ def _build_durability_trap_frames() -> list[game_pb2.FrameUpdate]:
                 px=25,
                 py=25,
                 hero_class=HeroClass.WARRIOR,
-                level=max(1, lvl),
-                xp=lvl * 800,
+                level=level_for_experience(xp_val),
+                xp=xp_val,
                 hp=60 - lvl * 3,
                 max_hp=60,
                 mana=20,
@@ -349,7 +352,7 @@ def _build_durability_trap_frames() -> list[game_pb2.FrameUpdate]:
             px=25,
             py=25,
             hero_class=HeroClass.WARRIOR,
-            level=11,
+            level=level_for_experience(9600),
             xp=9600,
             hp=-2,
             max_hp=60,
@@ -391,14 +394,15 @@ def _build_state_poisoning_frames() -> list[game_pb2.FrameUpdate]:
         if cursed_equipped:
             inv_body[EquipSlot.RIGHTRING] = cursed_ring.item_id
             items.append(cursed_ring)
+        xp_val = lvl * 750
         f = _base_frame(
             diff=Difficulty.NORMAL,
             currlevel=lvl,
             px=25,
             py=25,
             hero_class=HeroClass.ROGUE,
-            level=max(1, lvl),
-            xp=lvl * 750,
+            level=level_for_experience(xp_val),
+            xp=xp_val,
             hp=hp,
             max_hp=55,
             mana=max_mana,
@@ -484,7 +488,7 @@ def _build_rule_violations_frames() -> list[game_pb2.FrameUpdate]:
         px=25,
         py=25,
         hero_class=HeroClass.WARRIOR,
-        level=2,
+        level=level_for_experience(300),
         xp=300,
         hp=50,
         max_hp=50,
@@ -519,7 +523,7 @@ def _build_rule_violations_frames() -> list[game_pb2.FrameUpdate]:
         px=25,
         py=25,
         hero_class=HeroClass.WARRIOR,
-        level=2,
+        level=level_for_experience(600),
         xp=600,
         hp=50,
         max_hp=50,
@@ -549,7 +553,7 @@ def _build_rule_violations_frames() -> list[game_pb2.FrameUpdate]:
                 px=25,
                 py=25,
                 hero_class=HeroClass.WARRIOR,
-                level=3,
+                level=level_for_experience(900),
                 xp=900,
                 hp=50,
                 max_hp=50,
@@ -576,6 +580,11 @@ def _build_ironman_clear_frames() -> list[game_pb2.FrameUpdate]:
     ]
     xp = 0
     for diff in (Difficulty.NORMAL, Difficulty.NIGHTMARE, Difficulty.HELL):
+        if diff == Difficulty.NIGHTMARE:
+            xp = max(xp, DIFFICULTY_MIN_XP[Difficulty.NIGHTMARE])
+        elif diff == Difficulty.HELL:
+            xp = max(xp, DIFFICULTY_MIN_XP[Difficulty.HELL])
+
         # Town window before each difficulty (repaired gear, full belt)
         staff.durability = 35
         spd = [p.item_id for p in pots]
@@ -586,7 +595,7 @@ def _build_ironman_clear_frames() -> list[game_pb2.FrameUpdate]:
                 px=25,
                 py=25,
                 hero_class=HeroClass.SORCERER,
-                level=1 + diff * 12,
+                level=level_for_experience(xp),
                 xp=xp,
                 hp=120 + diff * 40,
                 max_hp=120 + diff * 40,
@@ -601,8 +610,9 @@ def _build_ironman_clear_frames() -> list[game_pb2.FrameUpdate]:
                 items=[staff, *pots],
             )
         )
+        xp_step = 70_000 if diff == Difficulty.NORMAL else (950_000 if diff == Difficulty.NIGHTMARE else 1_200_000)
         for lvl in range(1, 17):
-            xp += 1500 + diff * 2000
+            xp += xp_step
             staff.durability = max(18, 35 - lvl)
             pots_left = max(4, 8 - (lvl // 5))
             active_pots = pots[:pots_left]
@@ -613,7 +623,7 @@ def _build_ironman_clear_frames() -> list[game_pb2.FrameUpdate]:
                 px=25,
                 py=25,
                 hero_class=HeroClass.SORCERER,
-                level=min(50, 1 + diff * 12 + (lvl // 2)),
+                level=level_for_experience(xp),
                 xp=xp,
                 hp=100 + diff * 40,
                 max_hp=120 + diff * 40,

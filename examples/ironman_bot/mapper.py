@@ -32,11 +32,17 @@ class FloorMemory:
     solid: set[tuple[int, int]] = field(default_factory=set)
     stop_missile: set[tuple[int, int]] = field(default_factory=set)
     doors: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)  # (x,y)->(index, state)
+    solid_objects: set[tuple[int, int]] = field(default_factory=set)
     shrines: dict[tuple[int, int], tuple[int, int, int]] = field(default_factory=dict)  # (x,y)->(index, otype, shrine_type)
     visited_shrines: set[tuple[int, int]] = field(default_factory=set)
     down_stairs: tuple[int, int] | None = None
     forbidden_tiles: set[tuple[int, int]] = field(default_factory=set)
     forbidden_adjacent: set[tuple[int, int]] = field(default_factory=set)
+    frontier_candidates: set[tuple[int, int]] = field(default_factory=set)
+    choke_cache: dict[tuple[int, int], bool] = field(default_factory=dict)
+    true_doorway_cache: dict[tuple[int, int], bool] = field(default_factory=dict)
+    cached_path_goal: tuple[int, int] | None = None
+    cached_path: list[tuple[int, int]] = field(default_factory=list)
     last_dpiece_key: tuple[int, int, bool] | None = None
     ticks_on_floor: int = 0
 
@@ -65,37 +71,6 @@ class FogOfWarMapper:
         for pos in list(self.blacklisted_targets):
             self.blacklisted_targets[pos] -= 1
 
-        lp = next((p for p in frame.playerData if p.pnum == frame.player), None)
-        dpiece_key = (int(lp._px), int(lp._py), bool(frame.chrflag)) if lp is not None else None
-        if dpiece_key is None or dpiece_key != mem.last_dpiece_key:
-            seen = mem.seen
-            walkable = mem.walkable
-            solid = mem.solid
-            stop_missile = mem.stop_missile
-            for td in frame.dPiece:
-                pos = (int(td.x), int(td.y))
-                if pos in seen:
-                    continue
-                seen.add(pos)
-                if td.solid:
-                    solid.add(pos)
-                    walkable.discard(pos)
-                else:
-                    walkable.add(pos)
-                    solid.discard(pos)
-                if td.stopMissile:
-                    stop_missile.add(pos)
-            mem.last_dpiece_key = dpiece_key
-
-        for obj in frame.objectData:
-            pos = (int(obj.x), int(obj.y))
-            if obj.type in DOOR_OBJECT_IDS:
-                mem.doors[pos] = (int(obj.index), int(obj.doorState))
-            elif obj.type in SHRINE_OBJECT_IDS:
-                mem.shrines[pos] = (int(obj.index), int(obj.type), int(obj.shrineType))
-                if not obj.selectable:
-                    mem.visited_shrines.add(pos)
-
         def _mark_forbidden(fpos: tuple[int, int]) -> None:
             if fpos not in mem.forbidden_tiles:
                 mem.forbidden_tiles.add(fpos)
@@ -108,6 +83,7 @@ class FogOfWarMapper:
             pos = (int(trig.x), int(trig.y))
             if trig.type == TriggerType.WM_DIABNEXTLVL:
                 mem.down_stairs = pos
+                mem.solid_objects.discard(pos)
             elif trig.type in FORBIDDEN_TRIGGER_TYPES:
                 _mark_forbidden(pos)
 
@@ -115,28 +91,135 @@ class FogOfWarMapper:
             for pt in frame.portalData:
                 _mark_forbidden((int(pt.x), int(pt.y)))
 
+        lp = next((p for p in frame.playerData if p.pnum == frame.player), None)
+        dpiece_key = (
+            (int(lp._px), int(lp._py), bool(frame.chrflag) ^ bool(frame.invflag))
+            if lp is not None
+            else None
+        )
+        seen = mem.seen
+        walkable = mem.walkable
+        solid = mem.solid
+        stop_missile = mem.stop_missile
+        changed_tiles: list[tuple[int, int]] = []
+        solid_flipped = False
+        for td in frame.dPiece:
+            pos = (int(td.x), int(td.y))
+            if pos in seen:
+                if td.solid and pos not in solid:
+                    solid.add(pos)
+                    walkable.discard(pos)
+                    mem.frontier_candidates.discard(pos)
+                    changed_tiles.append(pos)
+                    solid_flipped = True
+                elif (not td.solid) and pos not in walkable:
+                    walkable.add(pos)
+                    solid.discard(pos)
+                    changed_tiles.append(pos)
+                    solid_flipped = True
+            else:
+                seen.add(pos)
+                changed_tiles.append(pos)
+                if td.solid:
+                    solid.add(pos)
+                    walkable.discard(pos)
+                    mem.frontier_candidates.discard(pos)
+                else:
+                    walkable.add(pos)
+                    solid.discard(pos)
+            if td.stopMissile:
+                stop_missile.add(pos)
+            else:
+                stop_missile.discard(pos)
+
+        if changed_tiles:
+            mem.choke_cache.clear()
+            mem.true_doorway_cache.clear()
+            if solid_flipped:
+                mem.cached_path_goal = None
+                mem.cached_path = []
+            fc = mem.frontier_candidates
+            for pos in changed_tiles:
+                if pos in walkable:
+                    px0, py0 = pos
+                    if (
+                        (px0 + 1, py0) not in seen
+                        or (px0 - 1, py0) not in seen
+                        or (px0, py0 + 1) not in seen
+                        or (px0, py0 - 1) not in seen
+                    ):
+                        fc.add(pos)
+            for pos in changed_tiles:
+                px0, py0 = pos
+                for npos in ((px0 + 1, py0), (px0 - 1, py0), (px0, py0 + 1), (px0, py0 - 1)):
+                    if npos in fc:
+                        nx0, ny0 = npos
+                        if (
+                            (nx0 + 1, ny0) in seen
+                            and (nx0 - 1, ny0) in seen
+                            and (nx0, ny0 + 1) in seen
+                            and (nx0, ny0 - 1) in seen
+                        ):
+                            fc.discard(npos)
+        mem.last_dpiece_key = dpiece_key
+
+        for obj in frame.objectData:
+            pos = (int(obj.x), int(obj.y))
+            if obj.type in DOOR_OBJECT_IDS:
+                mem.doors[pos] = (int(obj.index), int(obj.doorState))
+                mem.solid_objects.discard(pos)
+            else:
+                if obj.type in SHRINE_OBJECT_IDS:
+                    mem.shrines[pos] = (int(obj.index), int(obj.type), int(obj.shrineType))
+                    if not obj.selectable:
+                        mem.visited_shrines.add(pos)
+                if obj.solid and pos != mem.down_stairs:
+                    mem.solid_objects.add(pos)
+                else:
+                    mem.solid_objects.discard(pos)
+
         return mem
 
     def is_safe_walkable(self, mem: FloorMemory, pos: tuple[int, int]) -> bool:
-        if pos not in mem.walkable or pos in mem.forbidden_adjacent:
+        if pos not in mem.walkable or pos in mem.forbidden_adjacent or pos in mem.solid_objects:
             return False
         door = mem.doors.get(pos)
         if door is not None and door[1] == 0:
-            # Closed door blocks walking until opened
+            # Closed door prevents walking until opened (doorState 1=OPEN, 2=BLOCKED are open)
             return False
         return True
 
+    def is_true_doorway(self, mem: FloorMemory, px: int, py: int) -> bool:
+        """True if standing between two opposing walls (true 1-tile funnel doorway)."""
+        key = (px, py)
+        cached = mem.true_doorway_cache.get(key)
+        if cached is not None:
+            return cached
+        if key not in mem.seen:
+            return False
+        res = ((px - 1, py) in mem.solid and (px + 1, py) in mem.solid) or (
+            (px, py - 1) in mem.solid and (px, py + 1) in mem.solid
+        )
+        mem.true_doorway_cache[key] = res
+        return res
+
     def is_doorway_choke(self, mem: FloorMemory, px: int, py: int) -> bool:
         """True if standing at (px, py) benefits from a 1-tile doorway or wall choke."""
-        if (px, py) not in mem.seen:
+        key = (px, py)
+        cached = mem.choke_cache.get(key)
+        if cached is not None:
+            return cached
+        if key not in mem.seen:
             return False
         left_solid = (px - 1, py) in mem.solid
         right_solid = (px + 1, py) in mem.solid
         up_solid = (px, py - 1) in mem.solid
         down_solid = (px, py + 1) in mem.solid
-        if (left_solid and right_solid) or (up_solid and down_solid):
-            return True
-        return (int(left_solid) + int(right_solid) + int(up_solid) + int(down_solid)) >= 2
+        res = (left_solid and right_solid) or (up_solid and down_solid) or (
+            int(left_solid) + int(right_solid) + int(up_solid) + int(down_solid) >= 2
+        )
+        mem.choke_cache[key] = res
+        return res
 
     def astar_path(
         self,
@@ -153,18 +236,28 @@ class FogOfWarMapper:
         walkable = mem.walkable
         forbidden = mem.forbidden_tiles
         forbidden_adj = mem.forbidden_adjacent
+        solid_objects = mem.solid_objects
         doors = mem.doors
 
         def passable(pos: tuple[int, int]) -> bool:
             if pos == goal:
-                return pos in walkable and pos not in forbidden
-            if pos in monster_positions or pos in forbidden or pos not in walkable:
-                return False
-            if not allow_closed_doors:
-                door = doors.get(pos)
-                if door is not None and door[1] == 0:
+                if pos in forbidden:
                     return False
-            return True
+                door = doors.get(pos)
+                if allow_closed_doors and door is not None and door[1] == 0:
+                    return True
+                return pos in walkable
+            if pos in monster_positions or pos in forbidden or pos in solid_objects:
+                return False
+            door = doors.get(pos)
+            if door is not None:
+                if door[1] == 0:
+                    return allow_closed_doors
+                return pos in walkable
+            return pos in walkable
+
+        if max(abs(goal[0] - start[0]), abs(goal[1] - start[1])) == 1 and passable(goal):
+            return [start, goal]
 
         pq: list[tuple[int, int, tuple[int, int]]] = [(max(abs(goal[0] - start[0]), abs(goal[1] - start[1])), 0, start)]
         best_g: dict[tuple[int, int], int] = {start: 0}
@@ -196,6 +289,143 @@ class FogOfWarMapper:
                     heapq.heappush(pq, (ng + h, ng, nxt))
         return None
 
+    def astar_path_cached(
+        self,
+        mem: FloorMemory,
+        start: tuple[int, int],
+        goal: tuple[int, int],
+        *,
+        monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+        allow_closed_doors: bool = False,
+    ) -> list[tuple[int, int]] | None:
+        if start == goal:
+            return [start]
+
+        if mem.cached_path_goal == goal and mem.cached_path and start in mem.cached_path:
+            idx = mem.cached_path.index(start)
+            subpath = mem.cached_path[idx:]
+            if len(subpath) >= 2:
+                ok = True
+                for s_idx, step in enumerate(subpath[1:], start=1):
+                    if step in mem.forbidden_tiles:
+                        ok = False
+                        break
+                    if s_idx == 1 and max(abs(step[0] - start[0]), abs(step[1] - start[1])) != 1:
+                        ok = False
+                        break
+                    if step != goal and (step in monster_positions or step in mem.solid_objects):
+                        ok = False
+                        break
+                    door = mem.doors.get(step)
+                    if door is not None:
+                        if door[1] == 0:
+                            if not allow_closed_doors:
+                                ok = False
+                                break
+                        elif step not in mem.walkable:
+                            ok = False
+                            break
+                    elif step not in mem.walkable:
+                        ok = False
+                        break
+                if ok:
+                    mem.cached_path = subpath
+                    return subpath
+
+        path = self.astar_path(
+            mem,
+            start,
+            goal,
+            monster_positions=monster_positions,
+            allow_closed_doors=allow_closed_doors,
+        )
+        if path is not None and len(path) >= 2:
+            mem.cached_path_goal = goal
+            mem.cached_path = list(path)
+            return path
+        mem.cached_path_goal = None
+        mem.cached_path = []
+        return None
+
+    def pick_move_target(
+        self,
+        mem: FloorMemory,
+        path: list[tuple[int, int]] | None,
+        *,
+        max_stride: int = 1,
+        monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+    ) -> tuple[int, int] | None:
+        """Select safe move waypoint up to `max_stride` steps ahead, escaping forbidden_adjacent."""
+        if path is None or len(path) < 2:
+            return None
+        first = path[1]
+        first_door = mem.doors.get(first)
+        if first_door is not None and first_door[1] == 0:
+            return first
+
+        stride = max(1, int(max_stride))
+        chosen: tuple[int, int] | None = None
+        max_idx = min(len(path) - 1, stride)
+        for idx in range(1, max_idx + 1):
+            step = path[idx]
+            door = mem.doors.get(step)
+            if door is not None and door[1] == 0:
+                break
+            if step in monster_positions or step in mem.forbidden_tiles:
+                break
+            if step in mem.forbidden_adjacent and step != mem.down_stairs:
+                continue
+            if idx == len(path) - 1 and step in mem.solid_objects and chosen is not None:
+                break
+            chosen = step
+
+        if chosen is not None:
+            return chosen
+
+        # If immediate steps are inside forbidden_adjacent (e.g., spawned next to up-stairs),
+        # advance along the remainder of `path` to the first safe step outside forbidden_adjacent.
+        for idx in range(max_idx + 1, len(path)):
+            step = path[idx]
+            door = mem.doors.get(step)
+            if door is not None and door[1] == 0:
+                break
+            if step in monster_positions or step in mem.forbidden_tiles:
+                break
+            if step not in mem.forbidden_adjacent or step == mem.down_stairs:
+                if idx == len(path) - 1 and step in mem.solid_objects and idx > 1:
+                    prev = path[idx - 1]
+                    if prev not in mem.forbidden_adjacent:
+                        return prev
+                return step
+
+        return None
+
+    def next_step_cached(
+        self,
+        mem: FloorMemory,
+        start: tuple[int, int],
+        goal: tuple[int, int],
+        *,
+        monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+        allow_closed_doors: bool = False,
+        max_stride: int = 1,
+    ) -> tuple[int, int] | None:
+        if start == goal:
+            return None
+        path = self.astar_path_cached(
+            mem,
+            start,
+            goal,
+            monster_positions=monster_positions,
+            allow_closed_doors=allow_closed_doors,
+        )
+        return self.pick_move_target(
+            mem,
+            path,
+            max_stride=max_stride,
+            monster_positions=monster_positions,
+        )
+
     def find_nearest_doorway_choke(
         self,
         mem: FloorMemory,
@@ -215,12 +445,21 @@ class FogOfWarMapper:
             if not self.is_doorway_choke(mem, cx, cy):
                 continue
             adj_monsters = sum(1 for mx, my in monster_positions if max(abs(mx - cx), abs(my - cy)) <= 1)
+            min_enemy_dist = min((max(abs(mx - cx), abs(my - cy)) for mx, my in monster_positions), default=5)
             dist = max(abs(cx - px), abs(cy - py))
             path = self.astar_path(mem, (px, py), pos, monster_positions=monster_positions)
             if path is None:
                 continue
-            # Prefer close doorway chokes that limit adjacent monsters to <= 1
-            score = 20.0 - len(path) * 1.5 - max(0, adj_monsters - 1) * 12.0 - dist * 0.2
+            doorway_bonus = 10.0 if self.is_true_doorway(mem, cx, cy) else 0.0
+            # Strongly prefer true opposite-wall doorways close to player and away from multi-enemy flanks
+            score = (
+                20.0
+                + doorway_bonus
+                + min(4, min_enemy_dist) * 0.8
+                - len(path) * 1.4
+                - max(0, adj_monsters - 1) * 14.0
+                - dist * 0.15
+            )
             if score > best_score:
                 best_score = score
                 best_tile = pos
@@ -242,40 +481,130 @@ class FogOfWarMapper:
                 if best_door is None or dist < best_door[0]:
                     best_door = (dist, dpos, didx)
 
-        # 2. Single BFS from (px, py) to find closest reachable frontier bordering unseen tiles
+        # 2. BFS wave from (px, py) picking highest information-gain frontier candidate in closest wave
         start = (px, py)
         walkable = mem.walkable
-        if start in walkable:
+        frontier_candidates = mem.frontier_candidates
+        if frontier_candidates and start in walkable:
             seen = mem.seen
             doors = mem.doors
             forbidden = mem.forbidden_tiles
             forbidden_adj = mem.forbidden_adjacent
+            solid_objects = mem.solid_objects
             blacklisted = self.blacklisted_targets
-            q: deque[tuple[int, int]] = deque([start])
+            q: deque[tuple[tuple[int, int], int]] = deque([(start, 0)])
             visited: set[tuple[int, int]] = {start}
+            found_dist: int | None = None
+            best_tile: tuple[int, int] | None = None
+            best_gain = -1
             while q:
-                cur = q.popleft()
-                cx, cy = cur
-                if cur != start and cur not in blacklisted and cur not in forbidden_adj:
+                cur, dist = q.popleft()
+                if found_dist is not None and dist > found_dist:
+                    break
+                if (
+                    cur != start
+                    and cur in frontier_candidates
+                    and cur not in blacklisted
+                    and cur not in forbidden_adj
+                    and cur not in solid_objects
+                ):
                     door = doors.get(cur)
                     if door is None or door[1] != 0:
-                        if (
-                            (cx + 1, cy) not in seen
-                            or (cx - 1, cy) not in seen
-                            or (cx, cy + 1) not in seen
-                            or (cx, cy - 1) not in seen
-                        ):
-                            return cur, None
+                        cx, cy = cur
+                        gain = sum(
+                            1
+                            for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+                            if (cx + ox, cy + oy) not in seen
+                        )
+                        found_dist = dist
+                        if gain > best_gain:
+                            best_gain = gain
+                            best_tile = cur
+                if found_dist is not None:
+                    continue
+                cx, cy = cur
                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
                     nxt = (cx + dx, cy + dy)
-                    if nxt in visited or nxt in monster_positions or nxt in forbidden or nxt not in walkable:
+                    if (
+                        nxt in visited
+                        or nxt in monster_positions
+                        or nxt in forbidden
+                        or nxt in solid_objects
+                        or nxt not in walkable
+                    ):
                         continue
                     door = doors.get(nxt)
                     if door is not None and door[1] == 0:
                         continue
                     visited.add(nxt)
-                    q.append(nxt)
+                    q.append((nxt, dist + 1))
+            if best_tile is not None:
+                return best_tile, None
 
         if best_door is not None:
             return best_door[1], best_door[2]
         return None, None
+
+    def find_directed_frontier(
+        self,
+        mem: FloorMemory,
+        start: tuple[int, int],
+        target: tuple[int, int],
+        monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+    ) -> tuple[int, int] | None:
+        """Find best reachable frontier tile (or walkable fallback) heading toward `target`."""
+        walkable = mem.walkable
+        if start not in walkable:
+            return None
+        forbidden = mem.forbidden_tiles
+        forbidden_adj = mem.forbidden_adjacent
+        solid_objects = mem.solid_objects
+        doors = mem.doors
+        blacklisted = self.blacklisted_targets
+        frontier_candidates = mem.frontier_candidates
+
+        q: deque[tuple[tuple[int, int], int]] = deque([(start, 0)])
+        visited: set[tuple[int, int]] = {start}
+        best_frontier: tuple[float, int, tuple[int, int]] | None = None
+        best_fallback: tuple[int, int, tuple[int, int]] | None = None
+
+        while q:
+            cur, bfs_dist = q.popleft()
+            if (
+                cur != start
+                and cur not in blacklisted
+                and cur not in forbidden_adj
+                and cur not in solid_objects
+            ):
+                tdist = max(abs(cur[0] - target[0]), abs(cur[1] - target[1]))
+                if cur in frontier_candidates:
+                    score = tdist + 0.25 * bfs_dist
+                    cand_f = (score, bfs_dist, cur)
+                    if best_frontier is None or cand_f < best_frontier:
+                        best_frontier = cand_f
+                cand_fb = (tdist, bfs_dist, cur)
+                if best_fallback is None or cand_fb < best_fallback:
+                    best_fallback = cand_fb
+
+            cx, cy = cur
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                nxt = (cx + dx, cy + dy)
+                if (
+                    nxt in visited
+                    or nxt in monster_positions
+                    or nxt in forbidden
+                    or nxt in solid_objects
+                    or nxt not in walkable
+                ):
+                    continue
+                door = doors.get(nxt)
+                if door is not None and door[1] == 0:
+                    continue
+                visited.add(nxt)
+                q.append((nxt, bfs_dist + 1))
+
+        if best_frontier is not None:
+            return best_frontier[2]
+        if best_fallback is not None:
+            return best_fallback[2]
+        return None

@@ -6,12 +6,23 @@ and emits at most 1 `Command` per game tick. Zero core evaluator imports.
 
 from __future__ import annotations
 
-from dait.constants import MonsterMode, PlayerMode
+from collections import deque
+
+from dait.constants import (
+    CursorId,
+    HeroClass,
+    MonsterMode,
+    PlayerMode,
+    ShrineType,
+    raw_to_display_hp,
+)
 from dait.proto import command_pb2, game_pb2
 from dait.sdk import (
     cmd_cancel_qtext,
+    cmd_clear_cursor,
     cmd_move,
     cmd_operate_object,
+    cmd_toggle_inventory,
 )
 from examples.ironman_bot.combat import TacticalCombatController
 from examples.ironman_bot.config import BotConfig
@@ -25,7 +36,7 @@ class IronmanExampleBot:
     """Moderately competitive standalone Diablo 1 Ironman example agent."""
 
     def __init__(self, config: BotConfig | None = None) -> None:
-        self.config = config or BotConfig.for_profile("disciplined")
+        self.config = config or BotConfig()
         self.mapper = FogOfWarMapper()
         self.resources = EpsilonResourceManager()
         self.combat = TacticalCombatController()
@@ -34,9 +45,21 @@ class IronmanExampleBot:
         self._last_pos: tuple[int, int] | None = None
         self._last_goal: tuple[int, int] | None = None
         self._stalled_ticks: int = 0
+        self._tick: int = 0
+        self._last_move_tick: int = -100
+        self._recent_positions: deque[tuple[int, int]] = deque(maxlen=80)
+        self._no_progress_ticks: int = 0
+        self._last_xp_seen: int = 0
+        self._last_level_seen: int = -1
+
+    def _emit_cmd(self, cmd: command_pb2.Command) -> list[command_pb2.Command]:
+        if cmd.WhichOneof("command") == "move":
+            self._last_move_tick = self._tick
+        return [cmd]
 
     def decide(self, frame: game_pb2.FrameUpdate) -> list[command_pb2.Command]:
         """Choose 0 or 1 DAPI `Command` for the current frame."""
+        self._tick += 1
         p = next((pl for pl in frame.playerData if pl.pnum == frame.player), None)
         if p is None or p._pmode == PlayerMode.PM_DEATH:
             return []
@@ -49,122 +72,382 @@ class IronmanExampleBot:
             self._stalled_ticks = 0
         self._last_pos = cur_pos
 
-        if self._stalled_ticks >= 4 and self._last_goal is not None and self._last_goal != cur_pos:
-            self.mapper.blacklisted_targets[self._last_goal] = 12
+        if (
+            self._stalled_ticks >= self.config.stall_blacklist_ticks
+            and self._last_goal is not None
+            and self._last_goal != cur_pos
+        ):
+            self.mapper.blacklisted_targets[self._last_goal] = max(12, self.config.stall_blacklist_ticks * 2)
+            mem.cached_path_goal = None
+            mem.cached_path = []
             self._stalled_ticks = 0
 
-        # 1. Drain multi-tick action sequences (e.g., cursor weapon swaps)
+        # 1. Drain multi-tick action sequences (e.g., cursor weapon swaps / drops)
         if self.resources.pending_actions:
-            return [self.resources.pending_actions.popleft()]
+            self._stalled_ticks = 0
+            return self._emit_cmd(self.resources.pending_actions.popleft())
 
         # 2. Clear blocking NPC dialogue text
         if frame.qtextflag:
             return [cmd_cancel_qtext()]
 
-        # 3. Emergency potion / mana epsilon management
-        pot_cmd = self.resources.maybe_drink_potion(frame, self.config)
+        items_by_id = {it.ID: it for it in frame.itemData}
+        active_monsters = [m for m in frame.monsterData if m.mode != MonsterMode.DEATH]
+
+        cur_lvl = int(frame.currlevel)
+        if cur_lvl != self._last_level_seen:
+            self._last_level_seen = cur_lvl
+            self._recent_positions.clear()
+            self._no_progress_ticks = 0
+        xp_now = int(p._pExperience)
+        if (
+            cur_pos not in self._recent_positions
+            or xp_now > self._last_xp_seen
+            or bool(active_monsters)
+            or frame.stextflag > 0
+        ):
+            self._no_progress_ticks = 0
+        else:
+            self._no_progress_ticks += 1
+        self._last_xp_seen = max(self._last_xp_seen, xp_now)
+        self._recent_positions.append(cur_pos)
+
+        if (
+            self._no_progress_ticks >= max(120, self.config.stall_blacklist_ticks * 4)
+            and self._last_goal is not None
+            and self._last_goal != cur_pos
+        ):
+            self.mapper.blacklisted_targets[self._last_goal] = 200
+            mem.cached_path_goal = None
+            mem.cached_path = []
+            self._no_progress_ticks = 0
+
+        # 3. Emergency potion / mana epsilon management (runs even while busy)
+        pot_cmd = self.resources.maybe_drink_potion(
+            frame,
+            self.config,
+            items_by_id=items_by_id,
+            active_monsters=active_monsters,
+        )
         if pot_cmd is not None:
             return [pot_cmd]
 
+        # 3b. Complete or clear any active DevilutionX skill/scroll cursor before acting
+        if self.config.use_cursor_skill_protocol:
+            if frame.cursor == CursorId.CURSOR_REPAIR:
+                self._stalled_ticks = 0
+                eq_cmd = self.resources.maybe_maintain_equipment(
+                    frame, self.config, in_combat=False, items_by_id=items_by_id
+                )
+                return [eq_cmd] if eq_cmd is not None else [cmd_clear_cursor()]
+            if frame.cursor == CursorId.CURSOR_IDENTIFY:
+                self._stalled_ticks = 0
+                id_cmd = self.resources.maybe_use_identify_scroll(
+                    frame, self.config, items_by_id=items_by_id
+                )
+                return [id_cmd] if id_cmd is not None else [cmd_clear_cursor()]
+            if frame.cursor in {CursorId.CURSOR_RECHARGE, CursorId.CURSOR_DISARM}:
+                self._stalled_ticks = 0
+                return [cmd_clear_cursor()]
+            if (
+                frame.invflag
+                and p.HoldItem < 0
+                and frame.cursor == CursorId.CURSOR_HAND
+                and frame.stextflag == 0
+            ):
+                self._stalled_ticks = 0
+                return [cmd_toggle_inventory()]
+
+        # 3c. Respect real-time DevilutionX action/walk animations while keeping combat responsive
+        if self.config.wait_while_busy and frame.stextflag == 0:
+            if p._pmode in {
+                PlayerMode.PM_ATTACK,
+                PlayerMode.PM_RATTACK,
+                PlayerMode.PM_BLOCK,
+                PlayerMode.PM_GOTHIT,
+                PlayerMode.PM_SPELL,
+            }:
+                self._stalled_ticks = 0
+                return []
+            if p._pmode in {
+                PlayerMode.PM_WALK_NORTHWARDS,
+                PlayerMode.PM_WALK_SOUTHWARDS,
+                PlayerMode.PM_WALK_SIDEWAYS,
+            }:
+                self._stalled_ticks = 0
+                combat_interrupt = frame.currlevel > 0 and any(
+                    max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 5
+                    for m in active_monsters
+                )
+                if not combat_interrupt and (self._tick - self._last_move_tick) < 6:
+                    return []
+
         # 4. Town window handler (strictly currlevel == 0)
         if frame.currlevel == 0:
+            if (
+                not self.config.wait_while_busy
+                or frame.stextflag > 0
+                or (mem.down_stairs is not None and cur_pos == mem.down_stairs)
+            ):
+                self._stalled_ticks = 0
+            if frame.stextflag == 0:
+                stat_cmd = self.knapsack.maybe_allocate_stat(frame, items_by_id=items_by_id)
+                if stat_cmd is not None:
+                    return [stat_cmd]
+                eq_cmd = self.resources.maybe_maintain_equipment(
+                    frame, self.config, in_combat=False, items_by_id=items_by_id
+                )
+                if eq_cmd is not None:
+                    return [eq_cmd]
             town_cmd = self.town.decide_town(frame, self.mapper, mem, self.config)
-            return [town_cmd] if town_cmd is not None else []
+            if town_cmd is not None:
+                if town_cmd.WhichOneof("command") == "move":
+                    self._last_goal = (int(town_cmd.move.targetX), int(town_cmd.move.targetY))
+                return self._emit_cmd(town_cmd)
+            return []
 
-        # 5. Stat allocation on level-up
-        stat_cmd = self.knapsack.maybe_allocate_stat(frame)
+        in_immediate_melee = any(
+            max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 2 for m in active_monsters
+        )
+
+        # 5. Emergency gear repair (<= 3 dur) or broken-weapon swap even while engaged in combat
+        if in_immediate_melee:
+            emerg_eq = self.resources.maybe_maintain_equipment(
+                frame, self.config, in_combat=True, items_by_id=items_by_id
+            )
+            if emerg_eq is not None:
+                self._stalled_ticks = 0
+                return [emerg_eq]
+
+        mana_disp = raw_to_display_hp(p._pMana)
+        max_mana_disp = max(1, raw_to_display_hp(p._pMaxMana))
+        mana_pct = mana_disp / float(max_mana_disp)
+        has_adj_monster = any(
+            max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 1 for m in active_monsters
+        )
+        if p._pClass == HeroClass.SORCERER and mana_disp < 6 and not has_adj_monster:
+            m_pos_set = {(int(m.x), int(m.y)) for m in active_monsters}
+            for spos, (oidx, otype, stype) in list(mem.shrines.items()):
+                if (
+                    stype == ShrineType.DIVINE
+                    and spos not in mem.visited_shrines
+                    and spos not in self.mapper.blacklisted_targets
+                    and max(abs(spos[0] - cur_pos[0]), abs(spos[1] - cur_pos[1])) <= 6
+                ):
+                    if max(abs(spos[0] - cur_pos[0]), abs(spos[1] - cur_pos[1])) <= 2:
+                        mem.visited_shrines.add(spos)
+                        return [cmd_operate_object(oidx)]
+                    nxt = self.mapper.next_step_cached(
+                        mem,
+                        cur_pos,
+                        spos,
+                        monster_positions=m_pos_set,
+                        max_stride=self.config.move_step_stride,
+                    )
+                    if nxt is not None:
+                        self._last_goal = spos
+                        return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
+
+        # Pre-boss stat dump on currlevel >= 15 before engaging distant monsters
+        if frame.currlevel >= 15 and not in_immediate_melee and p._pStatPts > 0:
+            stat_cmd = self.knapsack.maybe_allocate_stat(frame, items_by_id=items_by_id)
+            if stat_cmd is not None:
+                return [stat_cmd]
+
+        # 6. Combat & doorway ambush/kiting BEFORE non-urgent stat allocation or gear upgrades
+        combat_cmd = self.combat.decide_combat(
+            frame,
+            self.mapper,
+            mem,
+            self.config,
+            items_by_id=items_by_id,
+            active_monsters=active_monsters,
+        )
+        if combat_cmd is not None:
+            self._stalled_ticks = 0
+            return self._emit_cmd(combat_cmd)
+
+        if self.combat.holding_choke:
+            self._stalled_ticks = 0
+            stat_cmd = self.knapsack.maybe_allocate_stat(frame, items_by_id=items_by_id)
+            if stat_cmd is not None:
+                return [stat_cmd]
+            eq_cmd = self.resources.maybe_maintain_equipment(
+                frame, self.config, in_combat=False, items_by_id=items_by_id
+            )
+            if eq_cmd is not None:
+                return [eq_cmd]
+            id_cmd = self.resources.maybe_use_identify_scroll(frame, self.config, items_by_id=items_by_id)
+            if id_cmd is not None:
+                return [id_cmd]
+            return []
+
+        # 7. Safe out-of-combat maintenance: stat allocation, proactive repair/upgrades, Identify scrolls
+        stat_cmd = self.knapsack.maybe_allocate_stat(frame, items_by_id=items_by_id)
         if stat_cmd is not None:
             return [stat_cmd]
 
-        # 6. Equipment durability rotation / Warrior SkillRepair / Identify scrolls
-        eq_cmd = self.resources.maybe_maintain_equipment(frame, self.config)
+        eq_cmd = self.resources.maybe_maintain_equipment(
+            frame, self.config, in_combat=False, items_by_id=items_by_id
+        )
         if eq_cmd is not None:
             return [eq_cmd]
 
-        id_cmd = self.resources.maybe_use_identify_scroll(frame, self.config)
+        id_cmd = self.resources.maybe_use_identify_scroll(frame, self.config, items_by_id=items_by_id)
         if id_cmd is not None:
             return [id_cmd]
 
-        # 7. Combat & doorway kiting (with Black Death discipline)
-        combat_cmd = self.combat.decide_combat(frame, self.mapper, mem, self.config)
-        if combat_cmd is not None:
-            return [combat_cmd]
+        # 8. Safe shrine gamble (conserving Divine Shrines until injured or descending) & high-value loot pickup
+        monster_positions = {(int(m.x), int(m.y)) for m in active_monsters}
+        frontier, door_idx = self.mapper.find_exploration_frontier(mem, cur_pos[0], cur_pos[1], monster_positions)
+        has_close_loot = any(
+            gid not in self.resources.dropped_item_ids
+            and gid in items_by_id
+            and (int(items_by_id[gid]._ix), int(items_by_id[gid]._iy)) not in self.mapper.blacklisted_targets
+            and (int(items_by_id[gid]._ix), int(items_by_id[gid]._iy)) not in mem.forbidden_adjacent
+            and max(abs(int(items_by_id[gid]._ix) - cur_pos[0]), abs(int(items_by_id[gid]._iy) - cur_pos[1])) <= 6
+            for gid in frame.groundItemID
+        )
+        should_descend = (
+            mem.down_stairs is not None
+            and (
+                frontier is None
+                or mem.ticks_on_floor >= self.config.max_ticks_per_floor
+                or (
+                    not active_monsters
+                    and not has_close_loot
+                    and (
+                        len(mem.frontier_candidates) <= 3
+                        or mem.ticks_on_floor >= self.config.quick_descend_ticks
+                    )
+                )
+            )
+        )
+        hp_pct = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
 
-        # 8. Safe shrine gamble & high-value loot pickup
-        monster_positions = {(int(m.x), int(m.y)) for m in frame.monsterData if m.mode != MonsterMode.DEATH}
         for spos, (oidx, otype, stype) in list(mem.shrines.items()):
             if spos in mem.visited_shrines or spos in self.mapper.blacklisted_targets:
                 continue
             if self.resources.should_use_shrine(otype, stype, frame, self.config):
-                if max(abs(spos[0] - cur_pos[0]), abs(spos[1] - cur_pos[1])) <= 2:
+                sdist = max(abs(spos[0] - cur_pos[0]), abs(spos[1] - cur_pos[1]))
+                if should_descend and sdist > 14 and hp_pct >= 0.65 and (
+                    p._pClass != HeroClass.SORCERER or mana_pct >= 0.65
+                ):
+                    continue
+                if self.config.conserve_divine_shrines and stype == ShrineType.DIVINE:
+                    hp_low = hp_pct < 0.78
+                    sorc_mana_low = p._pClass == HeroClass.SORCERER and mana_pct < 0.65
+                    descend_topoff = (
+                        should_descend
+                        and sdist <= 8
+                        and (hp_pct < 0.92 or (p._pClass == HeroClass.SORCERER and mana_pct < 0.92))
+                    )
+                    if not (hp_low or sorc_mana_low or descend_topoff):
+                        continue
+                if sdist <= 2:
                     mem.visited_shrines.add(spos)
                     return [cmd_operate_object(oidx)]
-                path = self.mapper.astar_path(mem, cur_pos, spos, monster_positions=monster_positions)
-                if path is not None and len(path) >= 2:
+                nxt = self.mapper.next_step_cached(
+                    mem,
+                    cur_pos,
+                    spos,
+                    monster_positions=monster_positions,
+                    max_stride=self.config.move_step_stride,
+                )
+                if nxt is not None:
                     self._last_goal = spos
-                    return [cmd_move(path[1][0], path[1][1])]
+                    return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
-        loot_cmd = self.knapsack.maybe_pickup_loot(frame, self.mapper, mem, self.config)
-        if loot_cmd is not None:
-            if loot_cmd.WhichOneof("command") == "getItem":
-                it_match = next((it for it in frame.itemData if it.ID == loot_cmd.getItem.ID), None)
-                if it_match is not None:
-                    self._last_goal = (int(it_match._ix), int(it_match._iy))
-            elif loot_cmd.WhichOneof("command") == "move":
-                self._last_goal = (int(loot_cmd.move.targetX), int(loot_cmd.move.targetY))
-            return [loot_cmd]
+        if not (frame.currlevel == 16 and active_monsters):
+            loot_cmd = self.knapsack.maybe_pickup_loot(
+                frame,
+                self.mapper,
+                mem,
+                self.config,
+                ignored_item_ids=self.resources.dropped_item_ids,
+                items_by_id=items_by_id,
+            )
+            if loot_cmd is not None:
+                if loot_cmd.WhichOneof("command") == "getItem":
+                    it_match = items_by_id.get(loot_cmd.getItem.ID)
+                    if it_match is not None:
+                        self._last_goal = (int(it_match._ix), int(it_match._iy))
+                elif loot_cmd.WhichOneof("command") == "move":
+                    self._last_goal = (int(loot_cmd.move.targetX), int(loot_cmd.move.targetY))
+                return self._emit_cmd(loot_cmd)
 
         # 9. Controlled descent onto down-stairs (when frontier cleared or floor tick budget reached)
-        frontier, door_idx = self.mapper.find_exploration_frontier(mem, cur_pos[0], cur_pos[1], monster_positions)
-        should_descend = (
-            mem.down_stairs is not None
-            and (frontier is None or mem.ticks_on_floor >= self.config.max_ticks_per_floor)
-        )
         if should_descend and mem.down_stairs is not None:
-            path = self.mapper.astar_path(
+            if cur_pos == mem.down_stairs:
+                self._stalled_ticks = 0
+                return []
+            nxt = self.mapper.next_step_cached(
                 mem,
                 cur_pos,
                 mem.down_stairs,
                 monster_positions=monster_positions,
                 allow_closed_doors=True,
+                max_stride=self.config.move_step_stride,
             )
-            if path is not None and len(path) >= 2:
-                nxt = path[1]
+            if nxt is not None:
                 door = mem.doors.get(nxt)
                 if door is not None and door[1] == 0:
                     return [cmd_operate_object(door[0])]
                 self._last_goal = mem.down_stairs
                 # If stepping next to a forbidden trigger, target down_stairs directly so Move stays legal
                 if any(max(abs(nxt[0] - fx), abs(nxt[1] - fy)) <= 1 for fx, fy in mem.forbidden_tiles):
-                    return [cmd_move(mem.down_stairs[0], mem.down_stairs[1])]
-                return [cmd_move(nxt[0], nxt[1])]
+                    return self._emit_cmd(cmd_move(mem.down_stairs[0], mem.down_stairs[1]))
+                return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         # 10. Explore unseen frontier or open blocking door
         if frontier is not None:
             if door_idx is not None:
-                if max(abs(frontier[0] - cur_pos[0]), abs(frontier[1] - cur_pos[1])) <= 2:
+                open_range = 3 if self.config.move_step_stride > 1 else 2
+                if max(abs(frontier[0] - cur_pos[0]), abs(frontier[1] - cur_pos[1])) <= open_range:
                     return [cmd_operate_object(door_idx)]
-                path = self.mapper.astar_path(
-                    mem, cur_pos, frontier, monster_positions=monster_positions, allow_closed_doors=True
+                nxt = self.mapper.next_step_cached(
+                    mem,
+                    cur_pos,
+                    frontier,
+                    monster_positions=monster_positions,
+                    allow_closed_doors=True,
+                    max_stride=self.config.move_step_stride,
                 )
-                if path is not None and len(path) >= 2:
+                if nxt is not None:
+                    door_at_nxt = mem.doors.get(nxt)
+                    if door_at_nxt is not None and door_at_nxt[1] == 0:
+                        return [cmd_operate_object(door_at_nxt[0])]
                     self._last_goal = frontier
-                    return [cmd_move(path[1][0], path[1][1])]
-            path = self.mapper.astar_path(mem, cur_pos, frontier, monster_positions=monster_positions)
-            if path is not None and len(path) >= 2:
+                    return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
+            nxt = self.mapper.next_step_cached(
+                mem,
+                cur_pos,
+                frontier,
+                monster_positions=monster_positions,
+                max_stride=self.config.move_step_stride,
+            )
+            if nxt is not None:
                 self._last_goal = frontier
-                return [cmd_move(path[1][0], path[1][1])]
+                return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         # Fallback: move toward down stairs if known even if path had a closed door
         if mem.down_stairs is not None:
-            path = self.mapper.astar_path(
-                mem, cur_pos, mem.down_stairs, monster_positions=monster_positions, allow_closed_doors=True
+            if cur_pos == mem.down_stairs:
+                self._stalled_ticks = 0
+                return []
+            nxt = self.mapper.next_step_cached(
+                mem,
+                cur_pos,
+                mem.down_stairs,
+                monster_positions=monster_positions,
+                allow_closed_doors=True,
+                max_stride=self.config.move_step_stride,
             )
-            if path is not None and len(path) >= 2:
-                nxt = path[1]
+            if nxt is not None:
                 door = mem.doors.get(nxt)
                 if door is not None and door[1] == 0:
                     return [cmd_operate_object(door[0])]
-                return [cmd_move(nxt[0], nxt[1])]
+                self._last_goal = mem.down_stairs
+                return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         return []

@@ -14,13 +14,17 @@ git checkout dapiintegration  # PR #7983 (commit 7371ff67d55ab8724acffe4ccc17fd0
 # Install system build dependencies (Ubuntu 24.04)
 sudo apt-get update && sudo apt-get install -y \
   cmake ninja-build g++ libsdl2-dev libsodium-dev libpng-dev \
-  libfmt-dev libprotobuf-dev protobuf-compiler libsfml-dev
+  libfmt-dev libprotobuf-dev protobuf-compiler libsfml-dev \
+  libabsl-dev libbz2-dev gettext
 
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+# On commit 7371ff67, update the stale control.h include if compiling against merged master:
+sed -i 's|#include "control.h"|#include "control/control.hpp"|' Source/dapi/*.h Source/dapi/*.cpp
+
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DDAPI_SERVER=ON
 cmake --build build -j"$(nproc)"
 ```
 
-*(Note: Refer to upstream `NiteKat/devilutionX` `CMakeLists.txt` / `vcpkg.json` if building with vcpkg or headless SDL video dummy driver `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`.)*
+*(Note: Refer to upstream `NiteKat/devilutionX` `CMakeLists.txt` / `vcpkg.json` if building with vcpkg or running under `Xvfb` / headless SDL audio dummy driver `SDL_AUDIODRIVER=dummy`.)*
 
 ---
 
@@ -38,12 +42,12 @@ Start a **Multiplayer** game with a brand-new Level 1 Warrior, Rogue, or Sorcere
 
 ## 3. Attach the DAIT Ironman Evaluator Proxy
 
-Start `dait proxy` pointing either at DevilutionX's TCP port (or `--engine-port 0` to auto-discover via DAPI UDP broadcast on port `1024`):
+Start `dait proxy` with `--engine-port 0` to auto-discover DevilutionX's DAPI port via UDP port `1024` (required by `DAPIProtoClient::checkForConnection()` before it accepts TCP on `1025`):
 
 ```bash
 dait proxy \
   --engine-host 127.0.0.1 \
-  --engine-port 1025 \
+  --engine-port 0 \
   --listen-host 127.0.0.1 \
   --listen-port 1026 \
   --ledger runs/official/ledger.sqlite \
@@ -52,4 +56,4 @@ dait proxy \
   --mode official
 ```
 
-Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame will be validated against Rules #1-#11, sanitized for strict Fog-of-War compliance, and logged to `telemetry.jsonl` + `autopsy.html`.
+Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame will be validated against Rules #1-#11, sanitized for strict Fog-of-War compliance, and logged to `telemetry.jsonl`, `autopsy.html`, and `replay.dait.gz`.

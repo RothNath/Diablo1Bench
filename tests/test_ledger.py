@@ -151,3 +151,66 @@ def test_leaderboard_by_class_crowns_and_crown_tamper_detection(tmp_path: Path) 
     ok_tamper, errs_tamper = store.verify_chain()
     assert not ok_tamper
     assert len(errs_tamper) >= 1 and "tamper detected" in errs_tamper[0].lower()
+
+
+def test_official_leaderboard_excludes_simulator_and_non_devilutionx_runs(tmp_path: Path) -> None:
+    db = tmp_path / "filter.sqlite"
+    store = LedgerStore(db)
+
+    sim_rec = store.commit_run_start(
+        agent_id="sim-hero",
+        hero_class="Warrior",
+        engine_version="DAIT-Simulator",
+        mode="simulator",
+    )
+    store.finalize_run(
+        run_id=sim_rec.run_id,
+        status="VICTORY",
+        max_depth=48,
+        final_xp=40_000_000,
+        ironman_clear=True,
+        difficulties_beaten=3,
+        autopsy_report=_dummy_autopsy(sim_rec.run_id, "sim-hero", 48, 40_000_000, True, "VICTORY", "Warrior"),
+    )
+
+    # Even a spoofed row with mode="official" + engine_version="DAIT-Simulator" MUST NOT appear in official results
+    spoof_rec = store.commit_run_start(
+        agent_id="spoofed-sim",
+        hero_class="Warrior",
+        engine_version="DAIT-Simulator",
+        mode="official",
+    )
+    store.finalize_run(
+        run_id=spoof_rec.run_id,
+        status="VICTORY",
+        max_depth=48,
+        final_xp=50_000_000,
+        ironman_clear=True,
+        difficulties_beaten=3,
+        autopsy_report=_dummy_autopsy(spoof_rec.run_id, "spoofed-sim", 48, 50_000_000, True, "VICTORY", "Warrior"),
+    )
+
+    real_rec = store.commit_run_start(
+        agent_id="real-dx-warrior",
+        hero_class="Warrior",
+        engine_version="DevilutionX",
+        mode="official",
+    )
+    store.finalize_run(
+        run_id=real_rec.run_id,
+        status="GATE_BLOCKED",
+        max_depth=16,
+        final_xp=450_000,
+        ironman_clear=False,
+        difficulties_beaten=1,
+        autopsy_report=_dummy_autopsy(real_rec.run_id, "real-dx-warrior", 16, 450_000, False, "GATE_BLOCKED", "Warrior"),
+    )
+
+    ok, errs = store.verify_chain()
+    assert ok and errs == []
+
+    assert [e.agent_id for e in store.get_leaderboard(mode="official")] == ["real-dx-warrior"]
+    assert [r.agent_id for r in store.list_runs(mode="official")] == ["real-dx-warrior"]
+    assert [e.agent_id for e in store.get_leaderboard(mode="simulator")] == ["sim-hero"]
+    assert len(store.get_leaderboard(mode=None)) == 3
+

@@ -45,6 +45,8 @@ class RunReceipt(RunRecord):
     strategic_drift_score: float
     telemetry_path: str | None = None
     telemetry_sha256: str = ""
+    replay_path: str | None = None
+    replay_sha256: str = ""
     autopsy_json: str = "{}"
     prev_receipt_hash: str
     receipt_sha256: str
@@ -107,6 +109,8 @@ class LedgerStore:
                     strategic_drift_score REAL NOT NULL DEFAULT 0.0,
                     telemetry_path TEXT,
                     telemetry_sha256 TEXT NOT NULL DEFAULT '',
+                    replay_path TEXT,
+                    replay_sha256 TEXT NOT NULL DEFAULT '',
                     autopsy_json TEXT NOT NULL DEFAULT '{}',
                     receipt_seq INTEGER,
                     prev_receipt_hash TEXT,
@@ -128,6 +132,10 @@ class LedgerStore:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
             if "difficulties_beaten" not in cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN difficulties_beaten INTEGER NOT NULL DEFAULT 0")
+            if "replay_path" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN replay_path TEXT")
+            if "replay_sha256" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN replay_sha256 TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _now_iso() -> str:
@@ -174,8 +182,9 @@ class LedgerStore:
         strategic_drift_score: float,
         telemetry_sha256: str,
         autopsy_json: str,
+        replay_sha256: str = "",
     ) -> dict:
-        return {
+        payload = {
             "agent_id": agent_id,
             "agent_version": agent_version,
             "autopsy_json": autopsy_json,
@@ -197,6 +206,9 @@ class LedgerStore:
             "strategic_drift_score": round(float(strategic_drift_score), 6),
             "telemetry_sha256": telemetry_sha256,
         }
+        if replay_sha256:
+            payload["replay_sha256"] = replay_sha256
+        return payload
 
     def commit_run_start(
         self,
@@ -265,6 +277,7 @@ class LedgerStore:
         difficulties_beaten: int = 0,
         autopsy_report: AutopsyReport | None = None,
         telemetry_path: str | Path | None = None,
+        replay_path: str | Path | None = None,
         hero_class: str | None = None,
     ) -> RunReceipt:
         """Finalize a committed run and seal its hash-chained cryptographic receipt."""
@@ -279,6 +292,8 @@ class LedgerStore:
         )
         tpath_str = str(telemetry_path) if telemetry_path is not None else None
         t_sha = self._file_sha256(telemetry_path)
+        rpath_str = str(replay_path) if replay_path is not None else None
+        r_sha = self._file_sha256(replay_path)
 
         effective_crowns = max(
             int(difficulties_beaten),
@@ -321,6 +336,7 @@ class LedgerStore:
                 credit_assignment_horizon=cah,
                 strategic_drift_score=drift,
                 telemetry_sha256=t_sha,
+                replay_sha256=r_sha,
                 autopsy_json=autopsy_json,
             )
             receipt_hash = self._compute_receipt_hash(payload)
@@ -340,6 +356,8 @@ class LedgerStore:
                     strategic_drift_score = ?,
                     telemetry_path = ?,
                     telemetry_sha256 = ?,
+                    replay_path = ?,
+                    replay_sha256 = ?,
                     autopsy_json = ?,
                     receipt_seq = ?,
                     prev_receipt_hash = ?,
@@ -359,6 +377,8 @@ class LedgerStore:
                     round(float(drift), 6),
                     tpath_str,
                     t_sha,
+                    rpath_str,
+                    r_sha,
                     autopsy_json,
                     receipt_seq,
                     prev_hash,
@@ -395,6 +415,8 @@ class LedgerStore:
                 strategic_drift_score=round(float(drift), 6),
                 telemetry_path=tpath_str,
                 telemetry_sha256=t_sha,
+                replay_path=rpath_str,
+                replay_sha256=r_sha,
                 autopsy_json=autopsy_json,
                 receipt_seq=receipt_seq,
                 prev_receipt_hash=prev_hash,
@@ -426,6 +448,7 @@ class LedgerStore:
                 errors.append(
                     f"Run {rid}: prev_receipt_hash mismatch (expected {expected_prev[:12]}, got {str(row['prev_receipt_hash'])[:12]})"
                 )
+            r_sha = str(row["replay_sha256"] or "")
             payload = self._payload_from_values(
                 run_id=rid,
                 receipt_seq=int(row["receipt_seq"]),
@@ -446,6 +469,7 @@ class LedgerStore:
                 credit_assignment_horizon=int(row["credit_assignment_horizon"]),
                 strategic_drift_score=float(row["strategic_drift_score"]),
                 telemetry_sha256=row["telemetry_sha256"],
+                replay_sha256=r_sha,
                 autopsy_json=row["autopsy_json"],
             )
             recomputed = self._compute_receipt_hash(payload)
@@ -458,6 +482,15 @@ class LedgerStore:
                 disk_sha = self._file_sha256(tpath)
                 if disk_sha != row["telemetry_sha256"]:
                     errors.append(f"Run {rid}: telemetry file {tpath} SHA-256 mismatch")
+
+            rpath = row["replay_path"]
+            if r_sha:
+                if not rpath or not Path(rpath).exists():
+                    errors.append(f"Run {rid}: replay file {rpath} missing on disk (tamper detected)")
+                else:
+                    disk_r_sha = self._file_sha256(rpath)
+                    if disk_r_sha != r_sha:
+                        errors.append(f"Run {rid}: replay file {rpath} SHA-256 mismatch (tamper detected)")
 
             expected_seq += 1
             expected_prev = str(row["receipt_sha256"])
@@ -492,6 +525,11 @@ class LedgerStore:
         if mode is not None:
             query += " AND mode = ?"
             params.append(mode)
+            if mode == "official":
+                query += (
+                    " AND LOWER(engine_version) LIKE '%devilutionx%'"
+                    " AND LOWER(engine_version) NOT LIKE '%simulator%'"
+                )
         query += " ORDER BY receipt_seq DESC LIMIT ?"
         params.append(limit)
         with self._connect() as conn:
@@ -519,6 +557,8 @@ class LedgerStore:
             strategic_drift_score=float(row["strategic_drift_score"]),
             telemetry_path=row["telemetry_path"],
             telemetry_sha256=row["telemetry_sha256"],
+            replay_path=row["replay_path"],
+            replay_sha256=row["replay_sha256"] or "",
             autopsy_json=row["autopsy_json"],
             receipt_seq=int(row["receipt_seq"]),
             prev_receipt_hash=row["prev_receipt_hash"],
@@ -537,6 +577,11 @@ class LedgerStore:
         if mode is not None:
             clauses.append("mode = ?")
             params.append(mode)
+            if mode == "official":
+                clauses.append(
+                    "LOWER(engine_version) LIKE '%devilutionx%'"
+                    " AND LOWER(engine_version) NOT LIKE '%simulator%'"
+                )
         if hero_class is not None and hero_class.lower() != "all":
             clauses.append("LOWER(hero_class) = LOWER(?)")
             params.append(hero_class)

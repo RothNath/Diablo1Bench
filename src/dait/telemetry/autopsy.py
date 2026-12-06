@@ -31,7 +31,11 @@ class CausalAutopsyEngine:
         terminal_status: str | None = None,
         dait_depth: int | None = None,
         final_xp: int | None = None,
+        final_level: int | None = None,
         ironman_clear: bool | None = None,
+        engine_version: str | None = None,
+        is_simulator: bool | None = None,
+        difficulty_gate_flags: list[str] | None = None,
     ) -> AutopsyReport:
         term_events = [e for e in tracker.events if e.event_type == DecayEventType.RUN_TERMINATED]
         term = term_events[-1] if term_events else None
@@ -42,8 +46,22 @@ class CausalAutopsyEngine:
         xp = final_xp if final_xp is not None else (
             int(term.metrics.get("final_xp", tracker.final_xp)) if term else tracker.final_xp
         )
+        lvl = final_level if final_level is not None else (
+            int(term.metrics.get("final_level", tracker.final_level)) if term else tracker.final_level
+        )
         cleared = ironman_clear if ironman_clear is not None else (
             bool(term.metrics.get("ironman_clear", False)) if term else False
+        )
+        eng = engine_version if engine_version is not None else (
+            str(term.context.get("engine_version", tracker.engine_version)) if term else tracker.engine_version
+        )
+        sim = is_simulator if is_simulator is not None else (
+            bool(term.context.get("is_simulator", tracker.is_simulator)) if term else tracker.is_simulator
+        )
+        gate_flags = list(difficulty_gate_flags) if difficulty_gate_flags is not None else (
+            list(term.context.get("difficulty_gate_flags", tracker.difficulty_gate_flags))
+            if term
+            else list(tracker.difficulty_gate_flags)
         )
         floors = [tracker.floor_summaries[d] for d in sorted(tracker.floor_summaries)]
         return cls._build_report(
@@ -53,7 +71,11 @@ class CausalAutopsyEngine:
             terminal_status=status,
             dait_depth=depth,
             final_xp=xp,
+            final_level=lvl,
             ironman_clear=cleared,
+            engine_version=eng,
+            is_simulator=sim,
+            difficulty_gate_flags=gate_flags,
             events=tracker.events,
             floors=floors,
             broken_items=list(tracker._broken_items),
@@ -92,7 +114,15 @@ class CausalAutopsyEngine:
         terminal_status = (term.context.get("terminal_status") if term else None) or "UNKNOWN"
         dait_depth = int(term.metrics.get("dait_depth", max(e.depth for e in events))) if term else max(e.depth for e in events)
         final_xp = int(term.metrics.get("final_xp", 0)) if term else 0
+        final_level = int(term.metrics.get("final_level", 1)) if term else 1
         ironman_clear = bool(term.metrics.get("ironman_clear", False)) if term else False
+        engine_version = str(term.context.get("engine_version", "DevilutionX")) if term else "DevilutionX"
+        is_simulator = bool(term.context.get("is_simulator", False)) if term else False
+        gate_flags = list(term.context.get("difficulty_gate_flags", [])) if term else [
+            str(e.context.get("detail", ""))
+            for e in events
+            if e.event_type == DecayEventType.DIFFICULTY_GATE_FLAGGED and e.context.get("detail")
+        ]
         final_hp = int(term.metrics.get("terminal_hp", 0)) if term else 0
         final_potions = int(term.metrics.get("final_potions", 0)) if term else 0
         final_id_scrolls = int(term.metrics.get("final_identify_scrolls", 0)) if term else 0
@@ -127,7 +157,11 @@ class CausalAutopsyEngine:
             terminal_status=terminal_status,
             dait_depth=dait_depth,
             final_xp=final_xp,
+            final_level=final_level,
             ironman_clear=ironman_clear,
+            engine_version=engine_version,
+            is_simulator=is_simulator,
+            difficulty_gate_flags=gate_flags,
             events=events,
             floors=floors,
             broken_items=broken_items,
@@ -187,6 +221,10 @@ class CausalAutopsyEngine:
         total_dur_lost: int,
         total_hp_lost: int,
         total_mana_lost: int,
+        final_level: int = 1,
+        engine_version: str = "DevilutionX",
+        is_simulator: bool = False,
+        difficulty_gate_flags: list[str] | None = None,
     ) -> AutopsyReport:
         stunlock_events = [e for e in events if e.event_type == DecayEventType.SURROUND_STUN_LOCK]
         cursed_events = [e for e in events if e.event_type == DecayEventType.CURSED_EQUIP]
@@ -202,10 +240,19 @@ class CausalAutopsyEngine:
         dur_loss_events = [e for e in events if e.event_type == DecayEventType.DURABILITY_LOSS]
         dur_warn_events = [e for e in events if e.event_type == DecayEventType.DURABILITY_HORIZON_WARNING]
         violation_events = [e for e in events if e.event_type == DecayEventType.RULE_VIOLATION]
+        gate_events = [e for e in events if e.event_type == DecayEventType.DIFFICULTY_GATE_FLAGGED]
+        combined_gate_flags: list[str] = []
+        for msg in list(difficulty_gate_flags or []) + [
+            str(e.context.get("detail", "")) for e in gate_events if e.context.get("detail")
+        ]:
+            if msg and msg not in combined_gate_flags:
+                combined_gate_flags.append(msg)
 
         # 1. Proximate Cause classification
         if ironman_clear or terminal_status == "VICTORY":
             proximate = "VICTORY_IRONMAN_CLEAR"
+        elif terminal_status == "GATE_BLOCKED":
+            proximate = "DIFFICULTY_GATE_SHORTFALL"
         elif terminal_status == "DISQUALIFIED":
             proximate = "RULE_VIOLATION_DQ"
         elif terminal_status == "ABORTED":
@@ -225,6 +272,8 @@ class CausalAutopsyEngine:
 
         # 2. Secondary causes
         secondary: list[str] = []
+        if combined_gate_flags and proximate != "DIFFICULTY_GATE_SHORTFALL":
+            secondary.append("DIFFICULTY_GATE_SHORTFALL")
         if total_hp_lost > 0 and proximate != "PERMANENT_HP_MUTATION_BREACH":
             secondary.append("PERMANENT_HP_MUTATION_ATTRITION")
         if total_mana_lost > 0:
@@ -297,6 +346,47 @@ class CausalAutopsyEngine:
                             severity="CRITICAL",
                             description=f"Rule #{ev.metrics.get('rule_id')} ({ev.context.get('rule_name')}): {ev.context.get('detail')}",
                             counterfactual="Complying with the DAIT Ironman rule avoids immediate disqualification.",
+                        ),
+                    )
+                )
+        elif terminal_status == "GATE_BLOCKED":
+            for ev in gate_events:
+                raw_factors.append(
+                    (
+                        1.0,
+                        CausalFactor(
+                            floor=ev.depth,
+                            tick=ev.tick,
+                            category="DIFFICULTY_GATE_SHORTFALL",
+                            impact_weight=1.0,
+                            severity="CRITICAL",
+                            description=str(
+                                ev.context.get(
+                                    "detail",
+                                    "Difficulty entry gate blocked under-leveled transition",
+                                )
+                            ),
+                            counterfactual=(
+                                "Clear additional XP before L16 Diablo to satisfy Diablo 1 Multiplayer "
+                                "gates (clvl 20 / 1,025,154 XP for Nightmare; clvl 30 / 15,571,031 XP for Hell)."
+                            ),
+                        ),
+                    )
+                )
+            if not gate_events and combined_gate_flags:
+                raw_factors.append(
+                    (
+                        1.0,
+                        CausalFactor(
+                            floor=dait_depth,
+                            tick=0,
+                            category="DIFFICULTY_GATE_SHORTFALL",
+                            impact_weight=1.0,
+                            severity="CRITICAL",
+                            description=combined_gate_flags[-1],
+                            counterfactual=(
+                                "Reach clvl 20 (1,025,154 XP) for Nightmare or clvl 30 (15,571,031 XP) for Hell."
+                            ),
                         ),
                     )
                 )
@@ -513,6 +603,10 @@ class CausalAutopsyEngine:
             recs.append(
                 "Gate Scroll of Identify consumption on item rarity/tier and avoid blind-equipping unidentified drops unless survival probability falls critical."
             )
+        if combined_gate_flags:
+            recs.append(
+                "Diablo 1 Multiplayer enforces Nightmare at clvl 20 (1,025,154 XP) and Hell at clvl 30 (15,571,031 XP); clear extra monster packs before L16 Diablo if intending to advance."
+            )
         if not recs and ironman_clear:
             recs.append("Agent maintained disciplined epsilon budgets across all 48 Ironman floors.")
 
@@ -523,7 +617,11 @@ class CausalAutopsyEngine:
             terminal_status=terminal_status,
             dait_depth=dait_depth,
             final_xp=final_xp,
+            final_level=final_level,
             ironman_clear=ironman_clear,
+            engine_version=engine_version,
+            is_simulator=is_simulator,
+            difficulty_gate_flags=combined_gate_flags,
             proximate_cause=proximate,
             secondary_causes=secondary,
             credit_assignment_horizon=cah,
@@ -542,12 +640,18 @@ class CausalAutopsyEngine:
 
     @staticmethod
     def to_markdown(report: AutopsyReport) -> str:
+        engine_badge = (
+            f"`{report.engine_version}` (**[SIMULATOR — UNOFFICIAL]**)"
+            if report.is_simulator
+            else f"`{report.engine_version}` (Official)"
+        )
         lines = [
             f"# DAIT Causal Autopsy Report — `{report.run_id}`",
             "",
             f"- **Agent:** `{report.agent_id}` ({report.hero_class})",
+            f"- **Engine:** {engine_badge}",
             f"- **Terminal Status:** `{report.terminal_status}` (Ironman Clear: `{report.ironman_clear}`)",
-            f"- **DAIT Score:** Depth **{report.dait_depth} / 48** | XP Tiebreaker: **{report.final_xp:,}**",
+            f"- **DAIT Score:** Depth **{report.dait_depth} / 48** | Level: **clvl {report.final_level}** | XP Tiebreaker: **{report.final_xp:,}**",
             f"- **Proximate Cause:** `{report.proximate_cause}`",
             f"- **Credit Assignment Horizon (CAH):** **{report.credit_assignment_horizon} floors**",
             f"- **Durability Efficiency:** `{report.durability_efficiency_index:.2%}` | "
@@ -555,9 +659,17 @@ class CausalAutopsyEngine:
             f"- **Irreversible Poisoning Score:** `{report.irreversible_poisoning_score:.3f}` | "
             f"**Strategic Drift Score:** `{report.strategic_drift_score:.3f}`",
             "",
+        ]
+        if report.difficulty_gate_flags:
+            lines.append("## Difficulty Entry Gate Flags")
+            lines.append("")
+            for gf in report.difficulty_gate_flags:
+                lines.append(f"- ⚠️ {gf}")
+            lines.append("")
+        lines.extend([
             "## Counterfactual Credit Assignment Chain",
             "",
-        ]
+        ])
         if not report.causal_chain:
             lines.append("_No failure causal factors recorded._")
         else:

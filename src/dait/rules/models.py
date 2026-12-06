@@ -46,13 +46,14 @@ class IronmanPhase(str, Enum):
 
 class EnforcementMode(str, Enum):
     OFFICIAL = "official"
+    SIMULATOR = "simulator"
     LOCAL_DEV = "local_dev"
 
 
 class RuleViolation(BaseModel):
     rule_id: int
     rule_name: str
-    severity: Literal["BLOCK", "DISQUALIFY"]
+    severity: Literal["WARNING", "BLOCK", "DISQUALIFY"]
     frame_index: int
     depth: int
     detail: str
@@ -97,6 +98,7 @@ class FrameValidationResult(BaseModel):
     violations: list[RuleViolation] = Field(default_factory=list)
     terminal: bool = False
     ironman_clear: bool = False
+    difficulty_gate_flags: list[str] = Field(default_factory=list)
 
 
 class CommandGateResult(BaseModel):

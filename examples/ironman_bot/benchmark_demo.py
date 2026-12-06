@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Head-to-head paired benchmark runner exercising DAIT via CLI subprocesses.
+"""Standalone Example Bot benchmark runner exercising DAIT via CLI subprocesses.
 
-Runs `disciplined` vs `greedy_baseline` profiles across identical procedural seeds
-by spawning `dait sim-server` and `dait proxy --single-run` over live TCP sockets,
-then verifying the committed SHA-256 ledger and exporting a comparative HTML
-Leaderboard (`dait leaderboard --verify --html`).
+Runs the single standalone `example-bot` across Warrior/Rogue/Sorcerer and procedural
+seeds by spawning `dait sim-server` and `dait proxy --single-run` over live TCP sockets,
+then verifying the committed SHA-256 ledger and exporting an HTML Class Leaderboard
+(`dait leaderboard --verify --html`).
 
 Contains ZERO internal imports of `dait.rules`, `dait.telemetry`, `dait.ledger`,
 `dait.proxy`, or `dait.simulator`.
@@ -22,7 +22,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Literal
 
 import click
 
@@ -33,7 +32,6 @@ if str(_REPO_ROOT) not in sys.path:
 from examples.ironman_bot.run_bot import run_bot_async
 
 VALID_CLASSES = ("warrior", "rogue", "sorcerer")
-VALID_PROFILES = ("disciplined", "greedy_baseline")
 
 
 def _reserve_free_port() -> int:
@@ -42,10 +40,9 @@ def _reserve_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _run_paired_match(
+def _run_match(
     *,
     seed: int,
-    profile: Literal["disciplined", "greedy_baseline"],
     hero_class: str,
     max_ticks: int,
     out_path: Path,
@@ -85,7 +82,6 @@ def _run_paired_match(
         sim_port = int(m.group(1))
 
         proxy_port = _reserve_free_port()
-        agent_id = f"example-bot-{profile}"
         proxy_proc = subprocess.Popen(
             [
                 sys.executable,
@@ -105,11 +101,10 @@ def _run_paired_match(
                 "--out",
                 str(runs_dir),
                 "--agent-id",
-                agent_id,
+                "example-bot",
                 "--agent-version",
-                "0.1",
-                "--mode",
-                "official",
+                "0.2",
+                "--simulator",
                 "--single-run",
             ],
             stdout=subprocess.PIPE,
@@ -123,7 +118,6 @@ def _run_paired_match(
             run_bot_async(
                 host="127.0.0.1",
                 port=proxy_port,
-                profile=profile,
                 max_ticks=max_ticks,
                 connect_retries=60,
             )
@@ -135,23 +129,27 @@ def _run_paired_match(
 
         # Parse run_id and artifacts directory from proxy output
         rm = re.search(
-            r"Run (run-[a-f0-9]+) finished: status=(\w+) depth=(\d+)/48 xp=(\d+) CAH=(\d+) cause=(\S+) artifacts=(.+)",
+            r"Run (run-[a-f0-9]+) finished(?: \[SIMULATOR [^\]]+\])?: "
+            r"engine=(\S+) status=(\w+) depth=(\d+)/48 clvl=(\d+) xp=([\d,]+) "
+            r"CAH=(\d+) cause=(\S+) artifacts=(.+)",
             stdout_p,
         )
         if not rm:
             raise RuntimeError(f"Unexpected proxy output: {stdout_p!r}")
-        run_id, status, depth, xp, cah, cause, art_dir = rm.groups()
+        run_id, engine_name, status, depth, clvl, xp_str, cah, cause, art_dir = rm.groups()
         autopsy_data = json.loads((Path(art_dir.strip()) / "autopsy.json").read_text(encoding="utf-8"))
         ticks = int(bot_summary.get("ticks", 0))
         tps = ticks / elapsed_s
         return {
             "hero_class": hero_class,
             "seed": seed,
-            "profile": profile,
             "run_id": run_id,
+            "engine_name": engine_name,
+            "is_simulator": bool(autopsy_data.get("is_simulator", True)),
             "status": status,
             "depth": int(depth),
-            "xp": int(xp),
+            "clvl": int(clvl),
+            "xp": int(xp_str.replace(",", "")),
             "cah": int(cah),
             "cause": cause,
             "ticks": ticks,
@@ -162,6 +160,7 @@ def _run_paired_match(
             "durability_eff": autopsy_data["durability_efficiency_index"],
             "poison_score": autopsy_data["irreversible_poisoning_score"],
             "drift": autopsy_data["strategic_drift_score"],
+            "gate_flags": autopsy_data.get("difficulty_gate_flags", []),
         }
     finally:
         if proxy_proc is not None and proxy_proc.poll() is None:
@@ -173,10 +172,12 @@ def _run_paired_match(
 
 
 def _format_run_line(res: dict) -> str:
+    sim_tag = "[SIMULATOR — UNOFFICIAL] " if res.get("is_simulator", True) else ""
     return (
-        f"[{res['hero_class']:<8} seed={res['seed']} {res['profile']:<15}] "
-        f"status={res['status']:<7} depth={res['depth']:>2}/48 xp={res['xp']:>6} "
-        f"ticks={res['ticks']:>4} time={res['elapsed_s']:.2f}s "
+        f"{sim_tag}[{res['hero_class']:<8} seed={res['seed']}] "
+        f"engine={res.get('engine_name', 'DAIT-Simulator')} status={res['status']:<12} "
+        f"depth={res['depth']:>2}/48 clvl={res.get('clvl', 1):>2} xp={res['xp']:>10,} "
+        f"ticks={res['ticks']:>5} time={res['elapsed_s']:.2f}s "
         f"({res['tps']:.1f} TPS / {res['realtime_x']:.1f}x) "
         f"pot_eff={res['potion_eff']:.2%} dur_eff={res['durability_eff']:.2%} "
         f"poison={res['poison_score']:.3f} CAH={res['cah']} cause={res['cause']}"
@@ -185,23 +186,18 @@ def _format_run_line(res: dict) -> str:
 
 @click.command()
 @click.option("--classes", default="warrior,rogue,sorcerer", show_default=True, help="Comma-separated hero classes.")
-@click.option("--seeds", default="101,202", show_default=True, help="Comma-separated procedural dungeon seeds.")
-@click.option("--profiles", default="disciplined,greedy_baseline", show_default=True, help="Comma-separated bot profiles.")
+@click.option("--seeds", default="101,202,303", show_default=True, help="Comma-separated procedural dungeon seeds.")
 @click.option("--workers", default=max(1, os.cpu_count() or 2), type=int, show_default=True, help="Parallel match worker threads.")
 @click.option("--max-ticks", default=12000, type=int, show_default=True)
 @click.option("--out", "out_dir", default="/tmp/dait_bot_bench", show_default=True)
-def main(classes: str, seeds: str, profiles: str, workers: int, max_ticks: int, out_dir: str) -> None:
-    """Run paired head-to-head evaluation comparing profiles across classes & seeds."""
+def main(classes: str, seeds: str, workers: int, max_ticks: int, out_dir: str) -> None:
+    """Evaluate the standalone `example-bot` across hero classes & procedural seeds (Simulator Practice)."""
     class_list = [c.strip().lower() for c in classes.split(",") if c.strip()]
     for c in class_list:
         if c not in VALID_CLASSES:
             raise click.BadParameter(f"Unsupported class {c!r}; choose from {VALID_CLASSES}", param_hint="--classes")
 
     seed_list = [int(s.strip()) for s in seeds.split(",") if s.strip()]
-    profile_list = [p.strip().lower() for p in profiles.split(",") if p.strip()]
-    for p in profile_list:
-        if p not in VALID_PROFILES:
-            raise click.BadParameter(f"Unsupported profile {p!r}; choose from {VALID_PROFILES}", param_hint="--profiles")
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -209,21 +205,15 @@ def main(classes: str, seeds: str, profiles: str, workers: int, max_ticks: int, 
     if ledger_path.exists():
         ledger_path.unlink()
 
-    tasks = [
-        (hero_class, seed, profile)
-        for hero_class in class_list
-        for seed in seed_list
-        for profile in profile_list
-    ]
+    tasks = [(hero_class, seed) for hero_class in class_list for seed in seed_list]
     worker_count = max(1, min(workers, len(tasks) or 1))
 
     results: list[dict] = []
     wall_t0 = time.perf_counter()
     if worker_count == 1:
-        for hero_class, seed, profile in tasks:
-            res = _run_paired_match(
+        for hero_class, seed in tasks:
+            res = _run_match(
                 seed=seed,
-                profile=profile,  # type: ignore[arg-type]
                 hero_class=hero_class,
                 max_ticks=max_ticks,
                 out_path=out_path,
@@ -234,14 +224,13 @@ def main(classes: str, seeds: str, profiles: str, workers: int, max_ticks: int, 
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             futures = {
                 pool.submit(
-                    _run_paired_match,
+                    _run_match,
                     seed=seed,
-                    profile=profile,  # type: ignore[arg-type]
                     hero_class=hero_class,
                     max_ticks=max_ticks,
                     out_path=out_path,
-                ): (hero_class, seed, profile)
-                for hero_class, seed, profile in tasks
+                ): (hero_class, seed)
+                for hero_class, seed in tasks
             }
             for fut in as_completed(futures):
                 res = fut.result()
@@ -254,13 +243,29 @@ def main(classes: str, seeds: str, profiles: str, workers: int, max_ticks: int, 
     agg_tps = total_ticks / wall_elapsed
     mean_run_tps = total_ticks / max(1e-6, sum_run_time)
     click.echo(
-        f"\nCompleted {len(results)} runs ({total_ticks} ticks, workers={worker_count}) in {wall_elapsed:.2f}s wall "
+        f"\n[SIMULATOR — UNOFFICIAL] Completed {len(results)} runs ({total_ticks} ticks, workers={worker_count}) in {wall_elapsed:.2f}s wall "
         f"-> aggregate {agg_tps:.1f} TPS ({agg_tps / 20.0:.1f}x realtime) | "
         f"per-run avg {mean_run_tps:.1f} TPS ({mean_run_tps / 20.0:.1f}x realtime)"
     )
 
     lb_html = out_path / "leaderboard.html"
-    lb_out = subprocess.check_output(
+    sim_lb_out = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "dait.cli",
+            "leaderboard",
+            "--db",
+            str(ledger_path),
+            "--mode",
+            "simulator",
+            "--verify",
+            "--html",
+            str(lb_html),
+        ],
+        text=True,
+    )
+    official_lb_out = subprocess.check_output(
         [
             sys.executable,
             "-m",
@@ -271,12 +276,12 @@ def main(classes: str, seeds: str, profiles: str, workers: int, max_ticks: int, 
             "--mode",
             "official",
             "--verify",
-            "--html",
-            str(lb_html),
         ],
         text=True,
     )
-    click.echo("\n" + lb_out.strip())
+    click.echo("\n" + sim_lb_out.strip())
+    click.echo("\nOfficial DevilutionX Standings Verification (must exclude simulator runs):")
+    click.echo(official_lb_out.strip())
 
 
 if __name__ == "__main__":
