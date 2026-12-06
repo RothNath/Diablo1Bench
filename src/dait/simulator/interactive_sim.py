@@ -770,6 +770,11 @@ class InteractiveDAPIServer:
                 old = self.inv_list[slot]
                 self.inv_list[slot] = self.hold_item
                 self.hold_item = old
+            elif EquipSlot.BELT1 <= target <= EquipSlot.BELT8:
+                slot = target - EquipSlot.BELT1
+                old = self.spd_list[slot]
+                self.spd_list[slot] = self.hold_item
+                self.hold_item = old
             return
 
         if cname == "dropCursorItem" and self.hold_item >= 0:

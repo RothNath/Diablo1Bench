@@ -418,6 +418,14 @@ HEALING_POTION_MISC_IDS: frozenset[int] = frozenset(
 SCROLL_MISC_IDS: frozenset[int] = frozenset(
     {ItemMiscId.IMISC_SCROLL, ItemMiscId.IMISC_SCROLLT}
 )
+ELIXIR_MISC_IDS: frozenset[int] = frozenset(
+    {
+        ItemMiscId.IMISC_ELIXSTR,
+        ItemMiscId.IMISC_ELIXMAG,
+        ItemMiscId.IMISC_ELIXDEX,
+        ItemMiscId.IMISC_ELIXVIT,
+    }
+)
 
 
 class ItemQuality(IntEnum):
@@ -492,16 +500,35 @@ class ObjectId(IntEnum):
 
     OBJ_L1LDOOR = 1
     OBJ_L1RDOOR = 2
+    OBJ_CHEST1 = 5
+    OBJ_CHEST2 = 6
+    OBJ_CHEST3 = 7
+    OBJ_CRUX1 = 20
+    OBJ_CRUX2 = 21
+    OBJ_CRUX3 = 22
     OBJ_L2LDOOR = 42
     OBJ_L2RDOOR = 43
+    OBJ_SARC = 48
+    OBJ_WEAPRACK = 56
     OBJ_BARREL = 57
     OBJ_BARRELEX = 58
     OBJ_SHRINEL = 59
     OBJ_SHRINER = 60
+    OBJ_TCHEST1 = 68
+    OBJ_TCHEST2 = 69
+    OBJ_TCHEST3 = 70
     OBJ_L3LDOOR = 74
     OBJ_L3RDOOR = 75
+    OBJ_ARMORSTAND = 77
+    OBJ_ARMORSTANDN = 78
     OBJ_GOATSHRINE = 79
     OBJ_CAULDRON = 80
+    OBJ_WEAPONRACK = 92
+    OBJ_WEAPONRACKN = 93
+    OBJ_POD = 99
+    OBJ_PODEX = 100
+    OBJ_URN = 101
+    OBJ_URNEX = 102
     OBJ_L5LDOOR = 105
     OBJ_L5RDOOR = 106
 
@@ -512,6 +539,20 @@ SHRINE_OBJECT_IDS: frozenset[int] = frozenset(
         ObjectId.OBJ_SHRINER,
         ObjectId.OBJ_GOATSHRINE,
         ObjectId.OBJ_CAULDRON,
+    }
+)
+LOOT_CONTAINER_OBJECT_IDS: frozenset[int] = frozenset(
+    {
+        ObjectId.OBJ_CHEST1,
+        ObjectId.OBJ_CHEST2,
+        ObjectId.OBJ_CHEST3,
+        ObjectId.OBJ_SARC,
+        ObjectId.OBJ_BARREL,
+        ObjectId.OBJ_POD,
+        ObjectId.OBJ_URN,
+        ObjectId.OBJ_ARMORSTAND,
+        ObjectId.OBJ_WEAPONRACK,
+        ObjectId.OBJ_WEAPRACK,
     }
 )
 DOOR_OBJECT_IDS: frozenset[int] = frozenset(

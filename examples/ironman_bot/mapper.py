@@ -11,7 +11,13 @@ from collections import deque
 import heapq
 from dataclasses import dataclass, field
 
-from dait.constants import DOOR_OBJECT_IDS, SHRINE_OBJECT_IDS, TriggerType
+from dait.constants import (
+    DOOR_OBJECT_IDS,
+    LOOT_CONTAINER_OBJECT_IDS,
+    ObjectId,
+    SHRINE_OBJECT_IDS,
+    TriggerType,
+)
 from dait.proto import game_pb2
 
 FORBIDDEN_TRIGGER_TYPES: frozenset[int] = frozenset(
@@ -35,12 +41,15 @@ class FloorMemory:
     solid_objects: set[tuple[int, int]] = field(default_factory=set)
     shrines: dict[tuple[int, int], tuple[int, int, int]] = field(default_factory=dict)  # (x,y)->(index, otype, shrine_type)
     visited_shrines: set[tuple[int, int]] = field(default_factory=set)
+    containers: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)  # (x,y)->(index, otype)
+    opened_containers: set[tuple[int, int]] = field(default_factory=set)
     down_stairs: tuple[int, int] | None = None
     forbidden_tiles: set[tuple[int, int]] = field(default_factory=set)
     forbidden_adjacent: set[tuple[int, int]] = field(default_factory=set)
     frontier_candidates: set[tuple[int, int]] = field(default_factory=set)
     choke_cache: dict[tuple[int, int], bool] = field(default_factory=dict)
     true_doorway_cache: dict[tuple[int, int], bool] = field(default_factory=dict)
+    open8_cache: dict[tuple[int, int], int] = field(default_factory=dict)
     cached_path_goal: tuple[int, int] | None = None
     cached_path: list[tuple[int, int]] = field(default_factory=list)
     last_dpiece_key: tuple[int, int, bool] | None = None
@@ -135,6 +144,7 @@ class FogOfWarMapper:
         if changed_tiles:
             mem.choke_cache.clear()
             mem.true_doorway_cache.clear()
+            mem.open8_cache.clear()
             if solid_flipped:
                 mem.cached_path_goal = None
                 mem.cached_path = []
@@ -173,6 +183,12 @@ class FogOfWarMapper:
                     mem.shrines[pos] = (int(obj.index), int(obj.type), int(obj.shrineType))
                     if not obj.selectable:
                         mem.visited_shrines.add(pos)
+                elif obj.type in LOOT_CONTAINER_OBJECT_IDS:
+                    if obj.selectable and pos not in mem.opened_containers:
+                        mem.containers[pos] = (int(obj.index), int(obj.type))
+                    else:
+                        mem.opened_containers.add(pos)
+                        mem.containers.pop(pos, None)
                 if obj.solid and pos != mem.down_stairs:
                     mem.solid_objects.add(pos)
                 else:
@@ -189,27 +205,47 @@ class FogOfWarMapper:
             return False
         return True
 
+    def open_neighbor_count(self, mem: FloorMemory, px: int, py: int) -> int:
+        """Count non-solid neighbors in the 8 surrounding tiles (lower = tighter funnel)."""
+        key = (px, py)
+        cached = mem.open8_cache.get(key)
+        if cached is not None:
+            return cached
+        solid = mem.solid
+        solid_objs = mem.solid_objects
+        res = sum(
+            1
+            for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+            if (px + ox, py + oy) not in solid and (px + ox, py + oy) not in solid_objs
+        )
+        mem.open8_cache[key] = res
+        return res
+
     def is_true_doorway(self, mem: FloorMemory, px: int, py: int) -> bool:
-        """True if standing between two opposing walls (true 1-tile funnel doorway)."""
+        """True if standing in an actual 1-tile doorway funnel (<= 3 open 8-neighbors)."""
         key = (px, py)
         cached = mem.true_doorway_cache.get(key)
         if cached is not None:
             return cached
         if key not in mem.seen:
             return False
-        res = ((px - 1, py) in mem.solid and (px + 1, py) in mem.solid) or (
+        opposite_walls = ((px - 1, py) in mem.solid and (px + 1, py) in mem.solid) or (
             (px, py - 1) in mem.solid and (px, py + 1) in mem.solid
         )
+        res = opposite_walls and self.open_neighbor_count(mem, px, py) <= 3
         mem.true_doorway_cache[key] = res
         return res
 
     def is_doorway_choke(self, mem: FloorMemory, px: int, py: int) -> bool:
-        """True if standing at (px, py) benefits from a 1-tile doorway or wall choke."""
+        """True if standing at (px, py) provides genuine corner/doorway surround protection."""
         key = (px, py)
         cached = mem.choke_cache.get(key)
         if cached is not None:
             return cached
         if key not in mem.seen:
+            return False
+        if self.open_neighbor_count(mem, px, py) > 4:
+            mem.choke_cache[key] = False
             return False
         left_solid = (px - 1, py) in mem.solid
         right_solid = (px + 1, py) in mem.solid
@@ -433,7 +469,9 @@ class FogOfWarMapper:
         py: int,
         monster_positions: set[tuple[int, int]],
     ) -> tuple[int, int] | None:
-        """Find best nearby doorway choke tile to funnel monsters and prevent surround."""
+        """Find nearby genuine doorway/corner choke tile strictly safer than current exposure."""
+        cur_open8 = self.open_neighbor_count(mem, px, py)
+        cur_adj = sum(1 for mx, my in monster_positions if max(abs(mx - px), abs(my - py)) <= 1)
         best_score = -1e9
         best_tile: tuple[int, int] | None = None
         for pos in mem.walkable:
@@ -444,26 +482,77 @@ class FogOfWarMapper:
                 continue
             if not self.is_doorway_choke(mem, cx, cy):
                 continue
+            cand_open8 = self.open_neighbor_count(mem, cx, cy)
             adj_monsters = sum(1 for mx, my in monster_positions if max(abs(mx - cx), abs(my - cy)) <= 1)
+            if cand_open8 >= cur_open8 and adj_monsters >= cur_adj:
+                continue
             min_enemy_dist = min((max(abs(mx - cx), abs(my - cy)) for mx, my in monster_positions), default=5)
             dist = max(abs(cx - px), abs(cy - py))
             path = self.astar_path(mem, (px, py), pos, monster_positions=monster_positions)
-            if path is None:
+            if path is None or len(path) < 2 or len(path) > 8:
                 continue
-            doorway_bonus = 10.0 if self.is_true_doorway(mem, cx, cy) else 0.0
-            # Strongly prefer true opposite-wall doorways close to player and away from multi-enemy flanks
+            step1 = path[1]
+            step1_adj = sum(
+                1 for mx, my in monster_positions if max(abs(mx - step1[0]), abs(my - step1[1])) <= 1
+            )
+            if step1_adj > max(1, cur_adj):
+                continue
+            doorway_bonus = 12.0 if self.is_true_doorway(mem, cx, cy) else 0.0
             score = (
-                20.0
+                25.0
                 + doorway_bonus
-                + min(4, min_enemy_dist) * 0.8
-                - len(path) * 1.4
-                - max(0, adj_monsters - 1) * 14.0
+                - cand_open8 * 6.0
+                + min(4, min_enemy_dist) * 1.0
+                - len(path) * 1.5
+                - max(0, adj_monsters - 1) * 16.0
                 - dist * 0.15
             )
             if score > best_score:
                 best_score = score
                 best_tile = pos
         return best_tile
+
+    def find_nearest_container(
+        self,
+        mem: FloorMemory,
+        px: int,
+        py: int,
+        monster_positions: set[tuple[int, int]],
+        *,
+        max_dist: int = 8,
+    ) -> tuple[tuple[int, int], int] | None:
+        """Find nearest reachable safe loot container (chests/racks/sarcophagi/barrels)."""
+        if not mem.containers:
+            return None
+        high_prio = {
+            ObjectId.OBJ_CHEST1,
+            ObjectId.OBJ_CHEST2,
+            ObjectId.OBJ_CHEST3,
+            ObjectId.OBJ_ARMORSTAND,
+            ObjectId.OBJ_WEAPONRACK,
+            ObjectId.OBJ_WEAPRACK,
+        }
+        candidates: list[tuple[int, int, tuple[int, int], int]] = []
+        for pos, (oidx, otype) in mem.containers.items():
+            if pos in mem.opened_containers or pos in self.blacklisted_targets or pos in mem.forbidden_adjacent:
+                continue
+            dist = max(abs(pos[0] - px), abs(pos[1] - py))
+            if dist > max_dist:
+                continue
+            prio = 0 if otype in high_prio else (1 if otype == ObjectId.OBJ_SARC else 2)
+            candidates.append((prio, dist, pos, oidx))
+        candidates.sort()
+        for _, dist, pos, oidx in candidates:
+            if dist <= 2:
+                return pos, oidx
+            # Route to a safe walkable tile adjacent to the container (since chests/barrels are solid)
+            cx, cy = pos
+            for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                adj = (cx + ox, cy + oy)
+                if adj not in monster_positions and self.is_safe_walkable(mem, adj):
+                    if self.astar_path(mem, (px, py), adj, monster_positions=monster_positions) is not None:
+                        return pos, oidx
+        return None
 
     def find_exploration_frontier(
         self,

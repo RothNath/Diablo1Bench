@@ -24,6 +24,17 @@ from examples.ironman_bot.config import BotConfig
 from examples.ironman_bot.mapper import FloorMemory, FogOfWarMapper
 
 
+HIGH_PRIORITY_MOB_SUBSTRS: tuple[str, ...] = (
+    "shaman",
+    "spitter",
+    "archer",
+    "succub",
+    "advocate",
+    "mage",
+    "witch",
+)
+
+
 class TacticalCombatController:
     """Micro-positioning & threat prioritization linked to macro Ironman survival."""
 
@@ -35,6 +46,13 @@ class TacticalCombatController:
         self._retreat_streak: int = 0
         self._bd_kite_cooldown: int = 0
         self.holding_choke: bool = False
+        self._active_choke_goal: tuple[int, int] | None = None
+        self._choke_commit_ticks: int = 0
+        self._retreat_cooldown: int = 0
+        self._chase_target_index: int | None = None
+        self._chase_best_dist: int = 999
+        self._chase_stall_ticks: int = 0
+        self._ignored_monsters: dict[int, int] = {}
 
     def _local_player(self, frame: game_pb2.FrameUpdate):
         for p in frame.playerData:
@@ -62,6 +80,19 @@ class TacticalCombatController:
         has_firebolt = bool(p._pMemSpells & (1 << (SpellID.FIREBOLT - 1))) and mana >= 6
         return has_bow, has_firebolt
 
+    def _reset_combat_timers(self) -> None:
+        self._choke_hold_ticks = 0
+        self._last_choke_min_dist = None
+        self._choke_stall_ticks = 0
+        self._retreat_streak = 0
+        self._bd_kite_cooldown = 0
+        self._last_target_index = None
+        self._active_choke_goal = None
+        self._choke_commit_ticks = 0
+        self._chase_target_index = None
+        self._chase_best_dist = 999
+        self._chase_stall_ticks = 0
+
     def decide_combat(
         self,
         frame: game_pb2.FrameUpdate,
@@ -73,6 +104,13 @@ class TacticalCombatController:
         active_monsters: list | None = None,
     ) -> command_pb2.Command | None:
         self.holding_choke = False
+        for mid in list(self._ignored_monsters):
+            if self._ignored_monsters[mid] <= 1:
+                self._ignored_monsters.pop(mid, None)
+            else:
+                self._ignored_monsters[mid] -= 1
+        self._retreat_cooldown = max(0, self._retreat_cooldown - 1)
+
         p = self._local_player(frame)
         if p is None:
             return None
@@ -80,57 +118,139 @@ class TacticalCombatController:
         if active_monsters is None:
             active_monsters = [m for m in frame.monsterData if m.mode != MonsterMode.DEATH]
         if not active_monsters:
-            self._choke_hold_ticks = 0
-            self._last_choke_min_dist = None
-            self._choke_stall_ticks = 0
-            self._retreat_streak = 0
-            self._bd_kite_cooldown = 0
-            self._last_target_index = None
+            self._reset_combat_timers()
+            self._retreat_cooldown = 0
+            return None
+
+        # Always engage adjacent monsters even if previously ignored for chase stalling
+        candidate_monsters = [
+            m
+            for m in active_monsters
+            if m.index not in self._ignored_monsters or max(abs(m.x - px), abs(m.y - py)) <= 1
+        ]
+        if not candidate_monsters:
+            self._reset_combat_timers()
             return None
 
         has_bow, can_cast_firebolt = self._has_ranged_option(frame, p, items_by_id=items_by_id)
         has_ranged = has_bow or can_cast_firebolt
 
-        adjacent_monsters = [m for m in active_monsters if max(abs(m.x - px), abs(m.y - py)) <= 1]
-        aggro_monsters = [m for m in active_monsters if max(abs(m.x - px), abs(m.y - py)) <= 7]
+        adjacent_monsters = [m for m in candidate_monsters if max(abs(m.x - px), abs(m.y - py)) <= 1]
+        aggro_monsters = [m for m in candidate_monsters if max(abs(m.x - px), abs(m.y - py)) <= 7]
         in_choke = mapper.is_doorway_choke(mem, px, py)
 
-        # Fast-path single adjacent melee engagement when holding choke or in isolated 1v1
+        # Fast-path single adjacent melee engagement when holding choke or isolated 1v1
         if not has_ranged and len(adjacent_monsters) == 1 and (in_choke or len(aggro_monsters) == 1):
-            self._choke_hold_ticks = 0
-            self._last_choke_min_dist = None
-            self._choke_stall_ticks = 0
-            self._retreat_streak = 0
-            self._bd_kite_cooldown = 0
+            self._reset_combat_timers()
             self._last_target_index = adjacent_monsters[0].index
             return cmd_attack_monster(adjacent_monsters[0].index)
 
         monster_positions = {(int(m.x), int(m.y)) for m in active_monsters}
         hp_pct = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
 
-        nearby = [m for m in active_monsters if max(abs(m.x - px), abs(m.y - py)) <= 2]
-        bd_monsters = [m for m in active_monsters if BLACK_DEATH_SUBSTR in m.name.lower()]
-        adj_bd = [m for m in bd_monsters if max(abs(m.x - px), abs(m.y - py)) <= 1]
-        bd_aggro = [m for m in bd_monsters if max(abs(m.x - px), abs(m.y - py)) <= 5]
+        # Path-aware reachability filtering so wall-occluded mobs do not trigger oscillation
+        open_path_len: dict[int, int] = {}
+        for m in aggro_monsters:
+            dist = max(abs(int(m.x) - px), abs(int(m.y) - py))
+            if dist <= 1:
+                open_path_len[m.index] = 1
+            else:
+                p_open = mapper.astar_path(
+                    mem,
+                    (px, py),
+                    (int(m.x), int(m.y)),
+                    monster_positions=monster_positions - {(int(m.x), int(m.y))},
+                    allow_closed_doors=False,
+                )
+                if p_open is not None:
+                    open_path_len[m.index] = len(p_open) - 1
 
-        # 1. Proactive Doorway Kiting & Black Death Pack Funnel (skip single healthy stragglers)
+        reachable_aggro = [
+            m for m in aggro_monsters if m.index in open_path_len and open_path_len[m.index] <= 10
+        ]
+        reachable_nearby = [
+            m for m in aggro_monsters if m.index in open_path_len and open_path_len[m.index] <= 4
+        ]
+
+        # If nearby mobs exist only behind walls/closed doors, open adjacent door or let explore route around
+        if aggro_monsters and not reachable_aggro and not adjacent_monsters:
+            for m in sorted(aggro_monsters, key=lambda mm: max(abs(mm.x - px), abs(mm.y - py))):
+                if max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 6:
+                    p_door = mapper.astar_path(
+                        mem,
+                        (px, py),
+                        (int(m.x), int(m.y)),
+                        monster_positions=monster_positions - {(int(m.x), int(m.y))},
+                        allow_closed_doors=True,
+                    )
+                    if p_door is not None and len(p_door) <= 9:
+                        door = mem.doors.get(p_door[1])
+                        if door is not None and door[1] == 0:
+                            return cmd_operate_object(door[0])
+            self._active_choke_goal = None
+            return None
+
+        bd_monsters = [m for m in candidate_monsters if BLACK_DEATH_SUBSTR in m.name.lower()]
+        adj_bd = [m for m in bd_monsters if max(abs(m.x - px), abs(m.y - py)) <= 1]
+        bd_aggro = [m for m in bd_monsters if m.index in open_path_len and open_path_len[m.index] <= 6]
+
+        # Committed choke retreat hysteresis: follow committed choke tile to completion
+        if self._active_choke_goal is not None:
+            if (
+                (px, py) == self._active_choke_goal
+                or self._choke_commit_ticks <= 0
+                or in_choke
+                or not reachable_aggro
+                or self._active_choke_goal in monster_positions
+            ):
+                self._active_choke_goal = None
+                self._choke_commit_ticks = 0
+                self._retreat_cooldown = 12
+            else:
+                path_commit = mapper.astar_path(
+                    mem, (px, py), self._active_choke_goal, monster_positions=monster_positions
+                )
+                if path_commit is not None and 2 <= len(path_commit) <= 8:
+                    nxt = mapper.pick_move_target(
+                        mem,
+                        path_commit,
+                        max_stride=min(2, config.move_step_stride),
+                        monster_positions=monster_positions,
+                    )
+                    if nxt is not None and nxt not in mem.forbidden_adjacent:
+                        nxt_adj = sum(
+                            1 for mx, my in monster_positions if max(abs(mx - nxt[0]), abs(my - nxt[1])) <= 1
+                        )
+                        if nxt_adj <= max(1, len(adjacent_monsters)):
+                            self._choke_commit_ticks -= 1
+                            self._retreat_streak += 1
+                            return cmd_move(nxt[0], nxt[1])
+                self._active_choke_goal = None
+                self._choke_commit_ticks = 0
+                self._retreat_cooldown = 12
+
+        # 1. Proactive Doorway Kiting & Black Death Pack Funnel (path-reachable aggro only)
         single_healthy_straggler = len(active_monsters) == 1 and not adj_bd and hp_pct > 0.50
+        can_retreat_now = (
+            self._retreat_cooldown == 0 or hp_pct < 0.40 or len(adjacent_monsters) >= 3
+        )
         should_pull_to_choke = (
             config.use_doorway_kiting
             and not in_choke
             and not single_healthy_straggler
+            and can_retreat_now
             and self._retreat_streak < 5
             and (
                 (
                     not has_ranged
                     and (
-                        len(nearby) >= 2
+                        len(reachable_nearby) >= 2
                         or p._pmode == PlayerMode.PM_GOTHIT
-                        or len(aggro_monsters) >= 2
-                        or (config.avoid_black_death_melee and len(bd_aggro) >= 1 and len(aggro_monsters) >= 2)
+                        or len(reachable_aggro) >= 2
+                        or (config.avoid_black_death_melee and len(bd_aggro) >= 1 and len(reachable_aggro) >= 2)
                     )
                 )
-                or (has_ranged and len(nearby) >= 3)
+                or (has_ranged and len(reachable_nearby) >= 3)
             )
         )
         if should_pull_to_choke:
@@ -138,9 +258,30 @@ class TacticalCombatController:
             if choke_tile is not None and choke_tile != (px, py):
                 path = mapper.astar_path(mem, (px, py), choke_tile, monster_positions=monster_positions)
                 if path is not None and 2 <= len(path) <= 7 and path[1] not in mem.forbidden_adjacent:
+                    self._active_choke_goal = choke_tile
+                    self._choke_commit_ticks = 12
                     self._retreat_streak += 1
-                    return cmd_move(path[1][0], path[1][1])
+                    nxt = mapper.pick_move_target(
+                        mem,
+                        path,
+                        max_stride=min(2, config.move_step_stride),
+                        monster_positions=monster_positions,
+                    )
+                    step = nxt if nxt is not None else path[1]
+                    return cmd_move(step[0], step[1])
         self._retreat_streak = 0
+
+        # Active surround escape when cornered by >=3 enemies in the open (not in a funnel)
+        if (
+            not has_ranged
+            and len(adjacent_monsters) >= 3
+            and mapper.open_neighbor_count(mem, px, py) >= 4
+        ):
+            escape_step = self._find_surround_escape_step(
+                mem, px, py, monster_positions, current_adj=len(adjacent_monsters)
+            )
+            if escape_step is not None:
+                return cmd_move(escape_step[0], escape_step[1])
 
         # Hold an already-occupied doorway choke while monsters visibly close in
         if (
@@ -148,33 +289,21 @@ class TacticalCombatController:
             and not has_ranged
             and in_choke
             and not adjacent_monsters
-            and len(aggro_monsters) >= 2
+            and len(reachable_aggro) >= 2
             and self._choke_hold_ticks < 6
         ):
-            reachable_aggro = any(
-                mapper.astar_path(
-                    mem,
-                    (px, py),
-                    (int(m.x), int(m.y)),
-                    monster_positions=monster_positions - {(int(m.x), int(m.y))},
-                    allow_closed_doors=False,
-                )
-                is not None
-                for m in aggro_monsters
-            )
-            if reachable_aggro:
-                cur_min_dist = min(max(abs(int(m.x) - px), abs(int(m.y) - py)) for m in aggro_monsters)
-                if self._last_choke_min_dist is not None and cur_min_dist >= self._last_choke_min_dist:
-                    self._choke_stall_ticks += 1
-                else:
-                    self._choke_stall_ticks = 0
-                self._last_choke_min_dist = cur_min_dist
-                if self._choke_stall_ticks >= 2:
-                    self._choke_hold_ticks = 99
-                else:
-                    self._choke_hold_ticks += 1
-                    self.holding_choke = True
-                    return None
+            cur_min_dist = min(max(abs(int(m.x) - px), abs(int(m.y) - py)) for m in reachable_aggro)
+            if self._last_choke_min_dist is not None and cur_min_dist >= self._last_choke_min_dist:
+                self._choke_stall_ticks += 1
+            else:
+                self._choke_stall_ticks = 0
+            self._last_choke_min_dist = cur_min_dist
+            if self._choke_stall_ticks >= 2:
+                self._choke_hold_ticks = 99
+            else:
+                self._choke_hold_ticks += 1
+                self.holding_choke = True
+                return None
 
         if adjacent_monsters:
             self._choke_hold_ticks = 0
@@ -203,21 +332,28 @@ class TacticalCombatController:
                 self._bd_kite_cooldown = 2
                 return cmd_move(best_kite[0], best_kite[1])
 
-        # 3. Focus-fire Black Death at dist<=7 when ranged (or <=2 melee) -> Boss unique -> focus-fire
-        is_boss_fight = (frame.currlevel == 16) or any(m.unique for m in active_monsters)
+        # 3. Priority Targeting: Black Death -> Boss unique -> Fallen Shaman/Ranged casters -> focus-fire
+        is_boss_fight = (frame.currlevel == 16) or any(m.unique for m in candidate_monsters)
+        target_pool = reachable_aggro if reachable_aggro else candidate_monsters
 
-        def threat_key(m) -> tuple[int, int, int, int, int]:
+        def _is_high_priority_caster(m) -> bool:
+            lname = m.name.lower()
+            return any(sub in lname for sub in HIGH_PRIORITY_MOB_SUBSTRS)
+
+        def threat_key(m) -> tuple[int, int, int, int, int, int]:
             dist = max(abs(m.x - px), abs(m.y - py))
+            eff_dist = open_path_len.get(m.index, dist + 2)
             if config.avoid_black_death_melee and BLACK_DEATH_SUBSTR in m.name.lower():
                 if has_ranged:
                     bd_prio = 0 if dist <= 7 else 2
                 else:
-                    bd_prio = 0 if dist <= 2 else (1 if dist <= 5 else 2)
+                    bd_prio = 0 if eff_dist <= 2 else (1 if eff_dist <= 5 else 2)
             else:
                 bd_prio = 2
             boss_prio = 0 if (is_boss_fight and m.unique) else 1
+            caster_prio = 0 if (_is_high_priority_caster(m) and eff_dist <= 5) else 1
             focus_prio = 0 if m.index == self._last_target_index else 1
-            return (bd_prio, boss_prio, dist, focus_prio, m.index)
+            return (bd_prio, boss_prio, caster_prio, eff_dist, focus_prio, m.index)
 
         if not has_ranged and adjacent_monsters:
             target = min(
@@ -225,13 +361,42 @@ class TacticalCombatController:
                 key=lambda m: (
                     0 if (config.avoid_black_death_melee and BLACK_DEATH_SUBSTR in m.name.lower()) else 1,
                     0 if m.index == self._last_target_index else 1,
+                    0 if _is_high_priority_caster(m) else 1,
                     0 if m.unique else 1,
                     m.index,
                 ),
             )
         else:
-            target = min(active_monsters, key=threat_key)
+            target = min(target_pool, key=threat_key)
         tdist = max(abs(target.x - px), abs(target.y - py))
+
+        # Chase-stall blacklist so unreachable or fleeing monsters never lock movement
+        if tdist > 1:
+            if target.index == self._chase_target_index:
+                if tdist < self._chase_best_dist:
+                    self._chase_best_dist = tdist
+                    self._chase_stall_ticks = 0
+                else:
+                    self._chase_stall_ticks += 1
+            else:
+                self._chase_target_index = target.index
+                self._chase_best_dist = tdist
+                self._chase_stall_ticks = 0
+            stall_limit = 25 if config.wait_while_busy else 10
+            if self._chase_stall_ticks >= stall_limit:
+                self._ignored_monsters[target.index] = 60
+                self._chase_target_index = None
+                self._chase_best_dist = 999
+                self._chase_stall_ticks = 0
+                alt_pool = [m for m in target_pool if m.index != target.index]
+                if not alt_pool:
+                    return None
+                target = min(alt_pool, key=threat_key)
+                tdist = max(abs(target.x - px), abs(target.y - py))
+        else:
+            self._chase_target_index = None
+            self._chase_best_dist = 999
+            self._chase_stall_ticks = 0
 
         # Strict ranged discipline: cast Firebolt or fire Bow rather than melee swinging
         if can_cast_firebolt and not has_bow and tdist <= 7:
@@ -265,7 +430,7 @@ class TacticalCombatController:
             if door is not None and door[1] == 0:
                 return cmd_operate_object(door[0])
             if first in monster_positions:
-                m_block = next((m for m in active_monsters if (m.x, m.y) == first), None)
+                m_block = next((m for m in candidate_monsters if (m.x, m.y) == first), None)
                 if m_block is not None:
                     self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
                     self._last_target_index = m_block.index
@@ -274,6 +439,20 @@ class TacticalCombatController:
                             return cmd_set_spell(SpellID.FIREBOLT, SpellType.SPELL)
                         return cmd_cast_monster(m_block.index)
                     return cmd_attack_monster(m_block.index)
+            # Direct melee approach in open line-of-sight prevents walk-stop lag next to monsters
+            if (
+                not has_ranged
+                and tdist <= config.direct_melee_approach_dist
+                and len(path) <= config.direct_melee_approach_dist + 2
+                and all(
+                    step not in mem.forbidden_adjacent
+                    and (mem.doors.get(step) is None or mem.doors[step][1] != 0)
+                    for step in path[1:-1]
+                )
+            ):
+                self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
+                self._last_target_index = target.index
+                return cmd_attack_monster(target.index)
             nxt = mapper.pick_move_target(
                 mem,
                 path,
@@ -283,6 +462,10 @@ class TacticalCombatController:
             if nxt is not None:
                 return cmd_move(nxt[0], nxt[1])
 
+        if not has_ranged and path is None and tdist > 2:
+            self._ignored_monsters[target.index] = 45
+            return None
+
         self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
         self._last_target_index = target.index
         if can_cast_firebolt and not has_bow:
@@ -290,6 +473,33 @@ class TacticalCombatController:
                 return cmd_set_spell(SpellID.FIREBOLT, SpellType.SPELL)
             return cmd_cast_monster(target.index)
         return cmd_attack_monster(target.index)
+
+    def _find_surround_escape_step(
+        self,
+        mem: FloorMemory,
+        px: int,
+        py: int,
+        monster_positions: set[tuple[int, int]],
+        *,
+        current_adj: int,
+    ) -> tuple[int, int] | None:
+        best_step: tuple[int, int] | None = None
+        best_key: tuple[int, int, int] | None = None
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            cand = (px + dx, py + dy)
+            if cand in monster_positions or not mem_is_walkable_step(mem, cand):
+                continue
+            adj_cand = sum(
+                1 for mx, my in monster_positions if max(abs(mx - cand[0]), abs(my - cand[1])) <= 1
+            )
+            if adj_cand >= current_adj:
+                continue
+            open8 = self_open8 = mem_open8_fallback(mem, cand[0], cand[1])
+            key = (adj_cand, open8, 0 if dx == 0 or dy == 0 else 1)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_step = cand
+        return best_step
 
     def _find_kite_step(
         self,
@@ -336,3 +546,18 @@ class TacticalCombatController:
                 best_score = score
                 best_tile = cand
         return best_tile
+
+
+def mem_is_walkable_step(mem: FloorMemory, pos: tuple[int, int]) -> bool:
+    if pos not in mem.walkable or pos in mem.forbidden_adjacent or pos in mem.solid_objects:
+        return False
+    door = mem.doors.get(pos)
+    return door is None or door[1] != 0
+
+
+def mem_open8_fallback(mem: FloorMemory, px: int, py: int) -> int:
+    return sum(
+        1
+        for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        if (px + ox, py + oy) not in mem.solid and (px + ox, py + oy) not in mem.solid_objects
+    )

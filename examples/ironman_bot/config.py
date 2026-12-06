@@ -32,6 +32,12 @@ class BotConfig:
     quick_descend_ticks: int = 95
     wait_while_busy: bool = False
     use_cursor_skill_protocol: bool = False
+    normal_town_pot_cap: int = 3
+    restock_belt_from_inventory: bool = False
+    open_loot_containers: bool = True
+    min_clear_level_buffer: int = 0
+    potion_drink_cooldown_ticks: int = 0
+    direct_melee_approach_dist: int = 1
 
     @classmethod
     def default(cls) -> BotConfig:
@@ -40,10 +46,16 @@ class BotConfig:
     @classmethod
     def for_devilutionx(cls) -> BotConfig:
         return cls(
-            max_ticks_per_floor=4800,
-            quick_descend_ticks=2400,
-            stall_blacklist_ticks=30,
+            max_ticks_per_floor=6500,
+            quick_descend_ticks=4000,
+            stall_blacklist_ticks=25,
             move_step_stride=4,
             wait_while_busy=True,
             use_cursor_skill_protocol=True,
+            normal_town_pot_cap=4,
+            restock_belt_from_inventory=True,
+            open_loot_containers=True,
+            min_clear_level_buffer=1,
+            potion_drink_cooldown_ticks=6,
+            direct_melee_approach_dist=4,
         )

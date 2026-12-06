@@ -171,7 +171,7 @@ class TownWindowController:
 
         # Preserve finite gold in Normal Town (0g wasted on unneeded pots); spend safely later
         diff = int(frame.gnDifficulty)
-        pot_cap = 3 if diff == 0 else min(8, config.town_target_potions)
+        pot_cap = config.normal_town_pot_cap if diff == 0 else min(8, config.town_target_potions)
         hell_reserve = 30 if diff == 1 else 0
         cain_reserve = 80 if want_cain else 0
         repair_reserve = 30 if (body_damaged and not self.repaired_done) else 0
@@ -185,7 +185,7 @@ class TownWindowController:
         can_buy_pot = (
             heal_pots < pot_cap
             and has_pot_space
-            and avail_gold_for_pepin >= 60
+            and avail_gold_for_pepin >= 50
         ) or need_id_scroll
 
         # Handle active NPC store menu first
@@ -243,10 +243,10 @@ class TownWindowController:
                             for sid in frame.storeItems
                             if sid in items_by_id
                             and items_by_id[sid]._iMiscId in HEALING_POTION_MISC_IDS
-                            and avail_gold_for_pepin >= max(1, items_by_id[sid]._iValue)
+                            and avail_gold_for_pepin >= (items_by_id[sid]._iValue if items_by_id[sid]._iValue > 0 else 50)
                         ]
                         if pot_choices:
-                            if (max_hp >= 220 or p._pClass == HeroClass.SORCERER) and rejuv_pots < 3 and avail_gold_for_pepin >= 160:
+                            if diff > 0 and (max_hp >= 220 or p._pClass == HeroClass.SORCERER) and rejuv_pots < 3 and avail_gold_for_pepin >= 160:
                                 pot_choices.sort(
                                     key=lambda it: (
                                         0 if it._iMiscId in {ItemMiscId.IMISC_FULLREJUV, ItemMiscId.IMISC_REJUV} else 1,
@@ -256,7 +256,7 @@ class TownWindowController:
                             else:
                                 pot_choices.sort(
                                     key=lambda it: (
-                                        0 if it._iMiscId in {ItemMiscId.IMISC_HEAL, ItemMiscId.IMISC_FULLHEAL} else 1,
+                                        0 if it._iMiscId == ItemMiscId.IMISC_HEAL else (1 if it._iMiscId == ItemMiscId.IMISC_FULLHEAL else 2),
                                         it._iValue,
                                     )
                                 )
@@ -283,6 +283,9 @@ class TownWindowController:
 
             if StoreOption.EXIT in opts:
                 return cmd_select_store_option(StoreOption.EXIT)
+
+        cur_pos = (int(p._px), int(p._py))
+        towner_positions = {(int(tw._tx), int(tw._ty)) for tw in frame.townerData if tw._tx >= 0}
 
         if config.use_town_services:
             towners_list = [tw for tw in frame.townerData if tw._tx >= 0 and tw._tName]
@@ -311,6 +314,30 @@ class TownWindowController:
                     return cmd_talk(pepin_tw._tx, pepin_tw._ty)
                 return cmd_move(pepin_tw._tx, pepin_tw._ty)
 
+            # Walk toward Pepin in Tristram (55, 79) at game start if we still want extra starting potions
+            if (
+                diff == 0
+                and config.normal_town_pot_cap > 3
+                and 0 < heal_pots < pot_cap
+                and avail_gold_for_pepin >= 50
+                and not self.pepin_done
+                and mem.ticks_on_floor < 350
+            ):
+                pepin_goal = mapper.find_directed_frontier(
+                    mem, cur_pos, (55, 79), monster_positions=towner_positions
+                )
+                if pepin_goal is not None:
+                    path = mapper.astar_path(mem, cur_pos, pepin_goal, monster_positions=towner_positions)
+                    if path is not None and len(path) >= 2:
+                        nxt = mapper.pick_move_target(
+                            mem,
+                            path,
+                            max_stride=config.move_step_stride,
+                            monster_positions=towner_positions,
+                        )
+                        if nxt is not None:
+                            return cmd_move(nxt[0], nxt[1])
+
         # 4. Walk into Cathedral Level 1 entrance (never WM_DIABTOWNWARP!)
         cathedral_pos = mem.down_stairs
         if cathedral_pos is None:
@@ -318,8 +345,6 @@ class TownWindowController:
                 if trig.type == TriggerType.WM_DIABNEXTLVL:
                     cathedral_pos = (int(trig.x), int(trig.y))
                     break
-        cur_pos = (int(p._px), int(p._py))
-        towner_positions = {(int(tw._tx), int(tw._ty)) for tw in frame.townerData if tw._tx >= 0}
         if cathedral_pos is not None:
             if cur_pos == cathedral_pos:
                 return None

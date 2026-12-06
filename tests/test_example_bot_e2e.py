@@ -29,13 +29,19 @@ from dait.constants import (
     display_to_raw_hp,
     min_xp_for_level,
 )
-from dait.dashboard import render_leaderboard_html
+from dait.dashboard import render_autopsy_html, render_leaderboard_html
 from dait.ledger import LedgerStore
 from dait.proto import data_pb2, game_pb2
 from dait.proxy import IronmanEvaluatorProxy
 from dait.rules import EnforcementMode
 from dait.simulator import InteractiveDAPIServer
-from dait.telemetry import CausalAutopsyEngine, DecayEventType, DecayTelemetryTracker
+from dait.telemetry import (
+    AutopsyReport,
+    CausalAutopsyEngine,
+    DecayEventType,
+    DecayTelemetryTracker,
+    TimeseriesPoint,
+)
 from examples.ironman_bot.bot import IronmanExampleBot
 from examples.ironman_bot.combat import TacticalCombatController
 from examples.ironman_bot.config import BotConfig
@@ -583,4 +589,163 @@ def test_real_devilutionx_frame0_conventions_navigation_and_cursor_repair() -> N
     f_rep.cursor = CursorId.CURSOR_HAND
     c6 = rep_bot.decide(f_rep)
     assert c6 and c6[0].WhichOneof("command") == "toggleInventory"
+
+
+def test_bot_14_improvements_wall_occlusion_pillar_choke_containers_and_upgrades() -> None:
+    cfg = BotConfig.for_devilutionx()
+    mapper = FogOfWarMapper()
+    combat = TacticalCombatController()
+
+    # 1. Wall-occluded monsters do NOT trigger combat/choke retreat oscillation
+    f_wall = _make_bot_frame(currlevel=2, px=10, py=10)
+    for x in range(7, 15):
+        for y in range(7, 14):
+            solid = x == 12
+            f_wall.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_wall.monsterData.add(index=10, name="Skeleton", x=14, y=10)
+    f_wall.monsterData.add(index=11, name="Skeleton", x=14, y=11)
+    mem_wall = mapper.update(f_wall)
+    assert combat.decide_combat(f_wall, mapper, mem_wall, cfg) is None
+
+    # 2. Pillar tile with open_8 == 6 returns False for is_true_doorway/choke; recessed doorway (open_8 == 2) returns True
+    f_pillar = _make_bot_frame(currlevel=2, px=20, py=10)
+    for x in range(17, 26):
+        for y in range(8, 13):
+            # Pillars above/below (20, 10) at (20, 9) and (20, 11), plus recessed doorway at x=22..24, y=10
+            solid = (x == 20 and y in {9, 11}) or (x in {22, 23, 24} and y != 10)
+            f_pillar.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    mem_pillar = mapper.update(f_pillar)
+    assert mapper.open_neighbor_count(mem_pillar, 20, 10) == 6
+    assert mapper.is_true_doorway(mem_pillar, 20, 10) is False
+    assert mapper.is_doorway_choke(mem_pillar, 20, 10) is False
+    assert mapper.open_neighbor_count(mem_pillar, 23, 10) == 2
+    assert mapper.is_true_doorway(mem_pillar, 23, 10) is True
+    assert mapper.is_doorway_choke(mem_pillar, 23, 10) is True
+
+    # 3. Falchion (4-8) upgrades Short Sword (2-6), low-AC Cap skips out-of-combat repair, SkillRepair has cooldown
+    rm = EpsilonResourceManager()
+    f_upg = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    f_upg.playerData[0].InvGrid[:] = [0] + [-1] * 39
+    f_upg.playerData[0]._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    f_upg.itemData.append(
+        data_pb2.ItemData(ID=0, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iMinDam=2, _iMaxDam=6)
+    )
+    f_upg.itemData.append(
+        data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=18, _iMaxDur=20, _iMinDam=4, _iMaxDam=8)
+    )
+    f_upg.itemData.append(
+        data_pb2.ItemData(ID=2, _itype=ItemType.HELM, _iAC=1, _iDurability=4, _iMaxDur=9)
+    )
+    f_upg.playerData[0].InvBody[EquipSlot.LEFTHAND] = 0
+    f_upg.playerData[0].InvBody[EquipSlot.HEAD] = 2
+    f_upg.playerData[0].InvList[0] = 1
+    cmd_sw = rm.maybe_maintain_equipment(f_upg, cfg, in_combat=False)
+    assert cmd_sw is not None and cmd_sw.WhichOneof("command") == "toggleInventory"
+    assert any(c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 1 for c in rm.pending_actions)
+    rm.pending_actions.clear()
+
+    # After equipping Falchion, 1-AC Cap at dur 4/9 is NOT proactively repaired
+    f_upg.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_upg.playerData[0].InvList[0] = -1
+    assert rm.maybe_maintain_equipment(f_upg, cfg, in_combat=False) is None
+
+    # SkillRepair cast cooldown blocks consecutive double castXY
+    f_upg.itemData[1]._iDurability = 3
+    f_upg.playerData[0]._pRSpell = SpellID.ITEM_REPAIR
+    f_upg.playerData[0]._pRsplType = SpellType.SKILL
+    cast1 = rm.maybe_maintain_equipment(f_upg, cfg, in_combat=False)
+    assert cast1 is not None and cast1.WhichOneof("command") == "castXY"
+    assert rm.maybe_maintain_equipment(f_upg, cfg, in_combat=False) is None
+
+    # 4. Elixir drinking, belt restocking, and higher-AC white armor pickup
+    rm2 = EpsilonResourceManager()
+    f_elix = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    f_elix.playerData[0].InvGrid[:] = [0] + [-1] * 39
+    f_elix.itemData.append(data_pb2.ItemData(ID=10, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_ELIXSTR))
+    f_elix.playerData[0].InvList[0] = 10
+    elix_cmd = rm2.maybe_maintain_equipment(f_elix, cfg, in_combat=False)
+    assert elix_cmd is not None and elix_cmd.WhichOneof("command") == "useItem" and elix_cmd.useItem.ID == 10
+
+    f_belt = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    f_belt.playerData[0].InvGrid[:] = [0] + [-1] * 39
+    f_belt.itemData.append(data_pb2.ItemData(ID=11, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL))
+    f_belt.playerData[0].InvList[0] = 11
+    belt_cmd = rm2.maybe_maintain_equipment(f_belt, cfg, in_combat=False)
+    assert belt_cmd is not None and belt_cmd.WhichOneof("command") == "toggleInventory"
+    assert any(
+        c.WhichOneof("command") == "putCursorItem" and c.putCursorItem.target == EquipSlot.BELT1
+        for c in rm2.pending_actions
+    )
+
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    km = KnapsackManager()
+    f_arm = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    for x in range(18, 23):
+        for y in range(8, 13):
+            f_arm.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_arm.playerData[0].InvGrid[:] = [-1] * 40
+    f_arm.itemData.append(data_pb2.ItemData(ID=20, _itype=ItemType.LIGHT_ARMOR, _iAC=4))
+    f_arm.itemData.append(data_pb2.ItemData(ID=21, _itype=ItemType.LIGHT_ARMOR, _iAC=9, _ix=21, _iy=10))
+    f_arm.playerData[0].InvBody[EquipSlot.BODY] = 20
+    f_arm.groundItemID.append(21)
+    mem_arm = mapper.update(f_arm)
+    loot_arm = km.maybe_pickup_loot(f_arm, mapper, mem_arm, cfg)
+    assert loot_arm is not None and loot_arm.WhichOneof("command") == "getItem" and loot_arm.getItem.ID == 21
+
+    # 5. find_nearest_container picks safe chest/barrel/sarcophagus and skips explosive/trapped containers
+    m_cont = FogOfWarMapper()
+    f_cont = _make_bot_frame(currlevel=2, px=10, py=10)
+    for x in range(8, 16):
+        for y in range(8, 13):
+            f_cont.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_cont.objectData.add(index=1, type=ObjectId.OBJ_BARRELEX, x=11, y=10, solid=True, selectable=True)
+    f_cont.objectData.add(index=2, type=ObjectId.OBJ_TCHEST1, x=12, y=10, solid=True, selectable=True)
+    f_cont.objectData.add(index=3, type=ObjectId.OBJ_CHEST1, x=13, y=10, solid=True, selectable=True)
+    mem_cont = m_cont.update(f_cont)
+    picked_cont = m_cont.find_nearest_container(mem_cont, 10, 10, set(), max_dist=8)
+    assert picked_cont == ((13, 10), 3)
+
+    # 6. min_clear_level_buffer=1 prevents premature L1 descent at clvl 1 while frontier remains
+    bot_early = IronmanExampleBot(cfg)
+    f_l1 = _make_bot_frame(currlevel=1, px=10, py=10, hero_class=HeroClass.WARRIOR)
+    f_l1.playerData[0]._pLevel = 1
+    f_l1.playerData[0].InvGrid[:] = [-1] * 40
+    for x in range(8, 13):
+        for y in range(8, 13):
+            f_l1.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_l1.triggerData.add(lvl=2, x=10, y=11, type=TriggerType.WM_DIABNEXTLVL)
+    c_early = bot_early.decide(f_l1)
+    assert c_early and c_early[0].WhichOneof("command") == "move"
+    assert (c_early[0].move.targetX, c_early[0].move.targetY) != (10, 11)
+
+    # 7. SVG downsampling keeps 7,000-tick render_autopsy_html fast & compact (< 60 KB)
+    ts = [
+        TimeseriesPoint(
+            tick=i,
+            depth=1 if i < 3500 else 2,
+            hp_pct=0.8,
+            max_hp=70,
+            max_mana=15,
+            durability_pct=0.9,
+            potions_remaining=4,
+            identify_scrolls=1,
+            knapsack_fill_ratio=0.2,
+        )
+        for i in range(7000)
+    ]
+    report = AutopsyReport(
+        run_id="run-compact",
+        agent_id="example-bot",
+        hero_class="Warrior",
+        terminal_status="DEATH",
+        dait_depth=2,
+        final_xp=1000,
+        final_level=1,
+        ironman_clear=False,
+        proximate_cause="TEST",
+    )
+    html_compact = render_autopsy_html(report, ts)
+    assert len(html_compact) < 60_000
+
 
