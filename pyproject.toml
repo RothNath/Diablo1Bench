@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dait"
+version = "0.1.0"
+description = "DAIT — The Diablo 1 Ironman Benchmark & Evaluator ('DAPI for Safety') for long-horizon credit assignment, state-space decay, and stochastic planning under extreme scarcity."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [
+  { name = "Nathan Roth" },
+]
+keywords = [
+  "diablo",
+  "devilutionx",
+  "dapi",
+  "benchmark",
+  "reinforcement-learning",
+  "ai-safety",
+  "credit-assignment",
+  "evaluation",
+]
+dependencies = [
+  "protobuf>=5.27",
+  "pydantic>=2.7",
+  "click>=8.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "grpcio-tools>=1.64",
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+]
+
+[project.scripts]
+dait = "dait.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]
