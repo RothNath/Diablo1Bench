@@ -1,0 +1,339 @@
+"""Comprehensive unit tests for all 11 DAIT Ironman Rules & Fog-of-War Sanitizer."""
+
+from __future__ import annotations
+
+from dait.constants import (
+    DUR_INDESTRUCTIBLE,
+    Difficulty,
+    EquipSlot,
+    HeroClass,
+    ItemMiscId,
+    ItemQuality,
+    ItemType,
+    MonsterMode,
+    PlayerMode,
+    SpellID,
+    StoreOption,
+    TriggerType,
+    display_to_raw_hp,
+)
+from dait.proto import command_pb2, data_pb2, game_pb2
+from dait.rules import EnforcementMode, IronmanEnforcer, IronmanPhase, sanitize_frame
+
+
+def _make_valid_frame(
+    *,
+    diff: int = Difficulty.NORMAL,
+    currlevel: int = 0,
+    hero_class: int = HeroClass.WARRIOR,
+    level: int = 1,
+    xp: int = 0,
+    hp: int = 50,
+    max_hp: int = 50,
+    gold: int = 100,
+    game_mode: int = 1,
+    pause_mode: int = 0,
+    pmode: int = PlayerMode.PM_STAND,
+    setlevel: bool = False,
+) -> game_pb2.FrameUpdate:
+    f = game_pb2.FrameUpdate()
+    f.player = 0
+    f.gameMode = game_mode
+    f.pauseMode = pause_mode
+    f.gnDifficulty = diff
+    f.currlevel = currlevel
+    f.setlevel = setlevel
+    f.cursor = 1
+
+    p = f.playerData.add()
+    p.pnum = 0
+    p._pName = "Hero"
+    p._pClass = hero_class
+    p._pLevel = level
+    p._pExperience = xp
+    p._pmode = pmode
+    p.plrlevel = currlevel
+    p._px = 25
+    p._py = 25
+    p._pHitPoints = display_to_raw_hp(hp)
+    p._pMaxHP = display_to_raw_hp(max_hp)
+    p._pGold = gold
+    p._pRSpell = -1
+    p.HoldItem = -1
+    p.InvBody.extend([-1] * 7)
+    p.InvList.extend([-1] * 40)
+    p.InvGrid.extend([0] * 40)
+    p.SpdList.extend([-1] * 8)
+    return f
+
+
+def test_rule1_fresh_character_validation() -> None:
+    # Illegal Hellfire class (Monk = 3)
+    enf = IronmanEnforcer()
+    res = enf.validate_frame(_make_valid_frame(hero_class=HeroClass.MONK), 0)
+    assert not res.valid and res.terminal and res.phase == IronmanPhase.DISQUALIFIED
+    assert res.violations[0].rule_id == 1
+
+    # Non-zero starting XP
+    enf2 = IronmanEnforcer()
+    res2 = enf2.validate_frame(_make_valid_frame(xp=500), 0)
+    assert not res2.valid and res2.violations[0].rule_id == 1
+
+    # Starting in dungeon level > 0
+    enf3 = IronmanEnforcer()
+    res3 = enf3.validate_frame(_make_valid_frame(currlevel=1), 0)
+    assert not res3.valid and res3.violations[0].rule_id == 1
+
+
+def test_rule2_and_rule5_town_services_and_town_portal() -> None:
+    enf = IronmanEnforcer()
+    f0 = _make_valid_frame(currlevel=0)
+    assert enf.validate_frame(f0, 0).valid
+
+    # Town services ALLOWED in PRE_NORMAL_TOWN
+    talk_cmd = command_pb2.Command()
+    talk_cmd.talk.targetX = 26
+    talk_cmd.talk.targetY = 25
+    assert enf.gate_command(talk_cmd, f0, 0).allowed
+
+    # Descend to Level 1
+    f1 = _make_valid_frame(currlevel=1)
+    assert enf.validate_frame(f1, 1).phase == IronmanPhase.NORMAL_DESCENT
+
+    # Town services BLOCKED mid-descent (Rule #2)
+    buy_cmd = command_pb2.Command()
+    buy_cmd.buyItem.ID = 1
+    gate_buy = enf.gate_command(buy_cmd, f1, 1)
+    assert not gate_buy.allowed and gate_buy.violation.rule_id == 2
+
+    # Town Portal spell, scroll, cast, and portal movement BLOCKED mid-descent (Rule #5)
+    tp_spell = command_pb2.Command()
+    tp_spell.setSpell.spellID = SpellID.TOWN_PORTAL
+    assert enf.gate_command(tp_spell, f1, 1).violation.rule_id == 5
+
+    scroll = data_pb2.ItemData(ID=99, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.TOWN_PORTAL)
+    f1.itemData.append(scroll)
+    f1.playerData[0].SpdList[0] = 99
+    use_tp = command_pb2.Command()
+    use_tp.useBeltItem.slot = 0
+    assert enf.gate_command(use_tp, f1, 1).violation.rule_id == 5
+
+    f1.playerData[0]._pRSpell = SpellID.WARP
+    cast_tp = command_pb2.Command()
+    cast_tp.castXY.x = 26
+    cast_tp.castXY.y = 26
+    assert enf.gate_command(cast_tp, f1, 1).violation.rule_id == 5
+
+    pt = f1.portalData.add(x=28, y=28, player=0)
+    move_tp = command_pb2.Command()
+    move_tp.move.targetX = pt.x
+    move_tp.move.targetY = pt.y
+    assert enf.gate_command(move_tp, f1, 1).violation.rule_id == 5
+
+    # Returning to town mid-descent -> hard Rule #5 DQ
+    f_town = _make_valid_frame(currlevel=0)
+    res_dq = enf.validate_frame(f_town, 2)
+    assert res_dq.terminal and res_dq.phase == IronmanPhase.DISQUALIFIED
+    assert res_dq.violations[0].rule_id == 5
+
+
+def test_rule3_permadeath_and_overkill_wrap() -> None:
+    enf = IronmanEnforcer()
+    assert enf.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    assert enf.validate_frame(_make_valid_frame(currlevel=1), 1).valid
+
+    # Negative overkill HP wraps uint32 on wire (-5 * 64)
+    f_dead = _make_valid_frame(currlevel=1, hp=-5, pmode=PlayerMode.PM_STAND)
+    res = enf.validate_frame(f_dead, 2)
+    assert res.valid and res.terminal and res.phase == IronmanPhase.TERMINATED_DEATH
+
+
+def test_rule4_no_backtracking_town_shortcuts_and_setlevel() -> None:
+    enf = IronmanEnforcer()
+    f0 = _make_valid_frame(currlevel=0)
+    t_shortcut = f0.triggerData.add(lvl=5, x=30, y=30, type=TriggerType.WM_DIABTOWNWARP)
+    assert enf.validate_frame(f0, 0).valid
+
+    move_short = command_pb2.Command()
+    move_short.move.targetX = t_shortcut.x
+    move_short.move.targetY = t_shortcut.y
+    assert enf.gate_command(move_short, f0, 0).violation.rule_id == 4
+
+    # Jumping directly from Town to L5 -> DQ Rule #4
+    enf_jump = IronmanEnforcer()
+    assert enf_jump.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    res_jump = enf_jump.validate_frame(_make_valid_frame(currlevel=5), 1)
+    assert res_jump.phase == IronmanPhase.DISQUALIFIED and res_jump.violations[0].rule_id == 4
+
+    # Legal descent L1 -> L2 -> L3 -> setlevel (Skeleton King) -> L3 -> L2 backtrack DQ
+    assert enf.validate_frame(_make_valid_frame(currlevel=1), 1).valid
+    assert enf.validate_frame(_make_valid_frame(currlevel=2), 2).valid
+    assert enf.validate_frame(_make_valid_frame(currlevel=3), 3).valid
+    assert enf.validate_frame(_make_valid_frame(currlevel=1, setlevel=True), 4).valid
+    assert enf.validate_frame(_make_valid_frame(currlevel=3, setlevel=False), 5).valid
+
+    # Ascending stair trigger blocked on L3
+    f3 = _make_valid_frame(currlevel=3)
+    f3.triggerData.add(lvl=2, x=22, y=22, type=TriggerType.WM_DIABPREVLVL)
+    move_up = command_pb2.Command()
+    move_up.move.targetX = 22
+    move_up.move.targetY = 22
+    assert enf.gate_command(move_up, f3, 5).violation.rule_id == 4
+
+    # Backtracking state transition L3 -> L2 -> Rule #4 DQ
+    res_back = enf.validate_frame(_make_valid_frame(currlevel=2), 6)
+    assert res_back.phase == IronmanPhase.DISQUALIFIED and res_back.violations[0].rule_id == 4
+
+
+def test_rule6_and_3_difficulty_full_48_floor_progression() -> None:
+    enf = IronmanEnforcer()
+    assert enf.validate_frame(_make_valid_frame(diff=0, currlevel=0), 0).valid
+    for lvl in range(1, 17):
+        f = _make_valid_frame(diff=0, currlevel=lvl, xp=lvl * 100)
+        if lvl == 16:
+            f.monsterData.add(index=1, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
+        res = enf.validate_frame(f, lvl)
+        assert res.valid and not res.terminal
+
+    # Enter Nightmare Town (diff=1, currlevel=0) legally after killing Normal Diablo
+    res_nm_town = enf.validate_frame(_make_valid_frame(diff=1, currlevel=0, xp=1600), 17)
+    assert res_nm_town.valid and res_nm_town.phase == IronmanPhase.POST_NORMAL_TOWN
+
+    for lvl in range(1, 17):
+        f = _make_valid_frame(diff=1, currlevel=lvl, xp=1600 + lvl * 200)
+        if lvl == 16:
+            f.monsterData.add(index=2, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
+        res = enf.validate_frame(f, 17 + lvl)
+        assert res.valid and not res.terminal and res.depth == 16 + lvl
+
+    # Enter Hell Town (diff=2, currlevel=0) legally after killing Nightmare Diablo
+    res_hell_town = enf.validate_frame(_make_valid_frame(diff=2, currlevel=0, xp=4800), 34)
+    assert res_hell_town.valid and res_hell_town.phase == IronmanPhase.POST_NIGHTMARE_TOWN
+
+    for lvl in range(1, 17):
+        f = _make_valid_frame(diff=2, currlevel=lvl, xp=4800 + lvl * 300)
+        if lvl == 16:
+            f.monsterData.add(index=3, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
+        res = enf.validate_frame(f, 34 + lvl)
+        assert res.valid
+        if lvl == 16:
+            assert res.terminal and res.ironman_clear and res.depth == 48
+            assert res.phase == IronmanPhase.VICTORY
+
+
+def test_rule7_zero_exploit_duping_and_stash() -> None:
+    enf = IronmanEnforcer()
+    f0 = _make_valid_frame(currlevel=0)
+    assert enf.validate_frame(f0, 0).valid
+
+    # SaveGame and Stash commands blocked
+    save_cmd = command_pb2.Command()
+    save_cmd.saveGame.SetInParent()
+    assert enf.gate_command(save_cmd, f0, 0).violation.rule_id == 7
+
+    stash_opt = command_pb2.Command()
+    stash_opt.option.option = StoreOption.ACCESSSTORAGE
+    assert enf.gate_command(stash_opt, f0, 0).violation.rule_id == 7
+
+    put_stash = command_pb2.Command()
+    put_stash.putCursorItem.target = EquipSlot.STASH1
+    assert enf.gate_command(put_stash, f0, 0).violation.rule_id == 7
+
+    # Duplicate item ID across two slots -> DQ Rule #7
+    f_dup = _make_valid_frame(currlevel=1)
+    f_dup.itemData.append(data_pb2.ItemData(ID=77, _iName="King's Sword", _iDurability=40, _iMaxDur=40))
+    f_dup.playerData[0].InvBody[EquipSlot.LEFTHAND] = 77
+    f_dup.playerData[0].InvList[0] = 77
+    res_dup = enf.validate_frame(f_dup, 1)
+    assert res_dup.phase == IronmanPhase.DISQUALIFIED and res_dup.violations[0].rule_id == 7
+
+    # Duplicate unique item held simultaneously -> DQ Rule #7
+    enf2 = IronmanEnforcer()
+    assert enf2.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    f_u = _make_valid_frame(currlevel=1)
+    f_u.itemData.append(data_pb2.ItemData(ID=10, _itype=ItemType.HELM, _iMagical=ItemQuality.UNIQUE, _iIdentified=True, _iName="Cap", _iIName="Harlequin Crest", _iDurability=15, _iMaxDur=15))
+    f_u.itemData.append(data_pb2.ItemData(ID=11, _itype=ItemType.HELM, _iMagical=ItemQuality.UNIQUE, _iIdentified=True, _iName="Cap", _iIName="Harlequin Crest", _iDurability=15, _iMaxDur=15))
+    f_u.playerData[0].InvBody[EquipSlot.HEAD] = 10
+    f_u.playerData[0].InvList[0] = 11
+    res_u = enf2.validate_frame(f_u, 1)
+    assert res_u.phase == IronmanPhase.DISQUALIFIED and res_u.violations[0].rule_id == 7
+
+    # Indestructible (255) item must NOT trigger durability tamper
+    enf3 = IronmanEnforcer()
+    assert enf3.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    f_ind = _make_valid_frame(currlevel=1)
+    f_ind.itemData.append(data_pb2.ItemData(ID=12, _itype=ItemType.SWORD, _iDurability=DUR_INDESTRUCTIBLE, _iMaxDur=DUR_INDESTRUCTIBLE))
+    f_ind.playerData[0].InvBody[EquipSlot.LEFTHAND] = 12
+    assert enf3.validate_frame(f_ind, 1).valid
+
+
+def test_rule8_fog_of_war_sanitizer_strips_upstream_leaks() -> None:
+    raw = _make_valid_frame(currlevel=3)
+    # Visible items & monsters
+    raw.itemData.append(data_pb2.ItemData(ID=1, _iName="Sword", _ix=25, _iy=25))
+    raw.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    raw.itemData.append(data_pb2.ItemData(ID=2, _iName="Near Potion", _ix=26, _iy=25))
+    raw.groundItemID.append(2)
+    raw.monsterData.add(index=1, name="Near Skeleton", x=27, y=25)
+    raw.triggerData.add(lvl=4, x=26, y=26, type=TriggerType.WM_DIABNEXTLVL)
+
+    # Leaked off-screen quest trigger (Server.cpp line 360), offscreen ground item, offscreen monster, stash, remote player leak
+    raw.stashItems.extend([501, 502])
+    raw.stashGold = 9999
+    raw.storeOption.extend([StoreOption.BUYBASIC, StoreOption.ACCESSSTORAGE])
+    raw.triggerData.add(lvl=1, x=90, y=90, type=TriggerType.WM_DIABSETLVL)
+    raw.itemData.append(data_pb2.ItemData(ID=3, _iName="Leaked Floor Item", _ix=90, _iy=90))
+    raw.groundItemID.append(3)
+    raw.monsterData.add(index=2, name="Offscreen Diablo", x=90, y=90)
+    raw.objectData.add(index=5, x=90, y=90, type=59)
+    raw.portalData.add(x=90, y=90, player=0)
+    remote = raw.playerData.add(pnum=1, _pStrength=100, _pGold=5000)
+
+    san, rep = sanitize_frame(raw)
+    assert rep.stripped_stash_items == 2
+    assert rep.cleared_stash_gold is True
+    assert rep.stripped_store_options == 1
+    assert rep.stripped_triggers == 1
+    assert rep.stripped_ground_items == 1
+    assert rep.stripped_item_data == 1
+    assert rep.stripped_monsters == 1
+    assert rep.stripped_objects == 1
+    assert rep.stripped_portals == 1
+    assert rep.masked_remote_players == 1
+
+    assert len(san.stashItems) == 0 and san.stashGold == 0
+    assert list(san.storeOption) == [StoreOption.BUYBASIC]
+    assert [t.type for t in san.triggerData] == [TriggerType.WM_DIABNEXTLVL]
+    assert list(san.groundItemID) == [2]
+    assert {it.ID for it in san.itemData} == {1, 2}
+    assert [m.name for m in san.monsterData] == ["Near Skeleton"]
+    assert san.playerData[1]._pStrength == 0xFFFFFFFF
+    # Ensure original raw frame was NOT mutated
+    assert len(raw.stashItems) == 2 and len(raw.triggerData) == 2
+
+
+def test_rule10_and_rule11_multiplayer_pause_and_engine() -> None:
+    # Single player gameMode=0 rejected (Rule #10)
+    enf_sp = IronmanEnforcer()
+    res_sp = enf_sp.validate_frame(_make_valid_frame(game_mode=0), 0)
+    assert res_sp.phase == IronmanPhase.DISQUALIFIED and res_sp.violations[0].rule_id == 10
+
+    # Paused gameMode rejected (Rule #10)
+    enf_pause = IronmanEnforcer()
+    res_p = enf_pause.validate_frame(_make_valid_frame(pause_mode=1), 0)
+    assert res_p.phase == IronmanPhase.DISQUALIFIED and res_p.violations[0].rule_id == 10
+
+    # SetFPS & ToggleMenu blocked in Official mode, allowed in LOCAL_DEV
+    f0 = _make_valid_frame()
+    enf_off = IronmanEnforcer(mode=EnforcementMode.OFFICIAL)
+    fps_cmd = command_pb2.Command()
+    fps_cmd.setFPS.FPS = 200
+    assert not enf_off.gate_command(fps_cmd, f0, 0).allowed
+
+    enf_dev = IronmanEnforcer(mode=EnforcementMode.LOCAL_DEV)
+    assert enf_dev.gate_command(fps_cmd, f0, 0).allowed
+
+    # Non-DevilutionX engine rejected (Rule #11)
+    enf_eng = IronmanEnforcer(engine_name="CustomHackEngine")
+    res_eng = enf_eng.validate_frame(f0, 0)
+    assert res_eng.phase == IronmanPhase.DISQUALIFIED and res_eng.violations[0].rule_id == 11

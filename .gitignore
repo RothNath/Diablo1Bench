@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.venv/
+venv/
+
+# DAIT runtime outputs & ledgers
+*.sqlite
+*.sqlite3
+*.db
+*.jsonl
+runs/
+artifacts/
+output.csv
+
+# Proprietary Diablo assets (NEVER commit MPQs or character saves)
+*.mpq
+*.MPQ
+*.sv
+*.hsv
+diablo.ini
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

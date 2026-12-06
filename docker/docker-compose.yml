@@ -1,0 +1,50 @@
+# Strict Process Isolation Topology for Official DAIT Benchmark Evaluation
+#
+# - `engine_net` is marked `internal: true` so the untrusted agent container has
+#   zero network access to the DevilutionX + DAPI process or its memory/save dir.
+# - Only `dait-evaluator` bridges `engine_net` and `agent_net`.
+
+services:
+  devilutionx:
+    # Build from NiteKat/devilutionX PR #7983 and mount your legally owned DIABDAT.MPQ
+    image: devilutionx-dapi:pr7983
+    environment:
+      - SDL_VIDEODRIVER=dummy
+      - SDL_AUDIODRIVER=dummy
+    volumes:
+      - ./mpq:/data/mpq:ro
+    networks:
+      - engine_net
+
+  dait-evaluator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.evaluator
+    depends_on:
+      - devilutionx
+    volumes:
+      - dait_ledger:/data
+    networks:
+      - engine_net
+      - agent_net
+    ports:
+      - "1026:1026"
+
+  agent:
+    image: python:3.12-slim
+    depends_on:
+      - dait-evaluator
+    environment:
+      - DAPI_HOST=dait-evaluator
+      - DAPI_PORT=1026
+    networks:
+      - agent_net
+    # Override with your competing agent entrypoint
+
+networks:
+  engine_net:
+    internal: true
+  agent_net:
+
+volumes:
+  dait_ledger:

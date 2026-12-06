@@ -1,0 +1,15 @@
+FROM python:3.12-slim
+
+WORKDIR /opt/dait
+
+COPY pyproject.toml LICENSE README.md ./
+COPY proto/ ./proto/
+COPY scripts/ ./scripts/
+COPY src/ ./src/
+
+RUN pip install --no-cache-dir -e ".[dev]" && python3 scripts/compile_protos.py
+
+EXPOSE 1026
+
+ENTRYPOINT ["dait", "proxy"]
+CMD ["--engine-host", "devilutionx", "--engine-port", "1025", "--listen-host", "0.0.0.0", "--listen-port", "1026", "--ledger", "/data/ledger.sqlite", "--out", "/data/runs"]
