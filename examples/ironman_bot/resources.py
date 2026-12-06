@@ -6,6 +6,7 @@ from collections import deque
 
 from dait.constants import (
     DUR_INDESTRUCTIBLE,
+    ELIXIR_MISC_IDS,
     HEALING_POTION_MISC_IDS,
     INV_GRID_CELLS,
     LEVELS_PER_DIFFICULTY,
@@ -55,6 +56,8 @@ class EpsilonResourceManager:
         self._active_identify_item_id: int | None = None
         self._hold_clear_attempts: int = 0
         self._last_hold_id: int = -1
+        self._pot_cooldown: int = 0
+        self._repair_cast_cooldown: int = 0
 
     def _local_player(self, frame: game_pb2.FrameUpdate):
         for p in frame.playerData:
@@ -81,6 +84,7 @@ class EpsilonResourceManager:
         items_by_id: dict[int, data_pb2.ItemData] | None = None,
         active_monsters: list | None = None,
     ) -> command_pb2.Command | None:
+        self._pot_cooldown = max(0, self._pot_cooldown - 1)
         p = self._local_player(frame)
         if p is None:
             return None
@@ -91,9 +95,13 @@ class EpsilonResourceManager:
         hp_pct = hp / float(max_hp)
         mana_pct = mana / float(max_mana)
 
+        if self._pot_cooldown > 0 and hp_pct > 0.22:
+            return None
+
         if items_by_id is None:
             items_by_id = {it.ID: it for it in frame.itemData}
-        standard_heals: list[tuple[str, int]] = []
+        small_heals: list[tuple[str, int]] = []
+        full_heals: list[tuple[str, int]] = []
         rejuvs: list[tuple[str, int]] = []
         mana_pots: list[tuple[str, int]] = []
 
@@ -101,8 +109,10 @@ class EpsilonResourceManager:
             if iid < 0 or iid not in items_by_id:
                 continue
             mid = items_by_id[iid]._iMiscId
-            if mid in {ItemMiscId.IMISC_HEAL, ItemMiscId.IMISC_FULLHEAL}:
-                standard_heals.append(("belt", slot))
+            if mid == ItemMiscId.IMISC_HEAL:
+                small_heals.append(("belt", slot))
+            elif mid == ItemMiscId.IMISC_FULLHEAL:
+                full_heals.append(("belt", slot))
             elif mid in {ItemMiscId.IMISC_REJUV, ItemMiscId.IMISC_FULLREJUV}:
                 rejuvs.append(("belt", slot))
             elif mid in {ItemMiscId.IMISC_MANA, ItemMiscId.IMISC_FULLMANA}:
@@ -112,13 +122,16 @@ class EpsilonResourceManager:
             if iid < 0 or iid not in items_by_id:
                 continue
             mid = items_by_id[iid]._iMiscId
-            if mid in {ItemMiscId.IMISC_HEAL, ItemMiscId.IMISC_FULLHEAL}:
-                standard_heals.append(("inv", iid))
+            if mid == ItemMiscId.IMISC_HEAL:
+                small_heals.append(("inv", iid))
+            elif mid == ItemMiscId.IMISC_FULLHEAL:
+                full_heals.append(("inv", iid))
             elif mid in {ItemMiscId.IMISC_REJUV, ItemMiscId.IMISC_FULLREJUV}:
                 rejuvs.append(("inv", iid))
             elif mid in {ItemMiscId.IMISC_MANA, ItemMiscId.IMISC_FULLMANA}:
                 mana_pots.append(("inv", iid))
 
+        standard_heals = small_heals + full_heals
         total_heals = len(standard_heals) + len(rejuvs)
         floor_key = (int(frame.gnDifficulty), int(frame.currlevel))
         if self._budget_floor_key != floor_key:
@@ -150,11 +163,11 @@ class EpsilonResourceManager:
             sustainable_budget = max(1.0, (max(1, self._floor_start_pots) / float(remaining_floors)) * 1.5)
             over_floor_budget = (self._floor_pots_burned + 1) > sustainable_budget
             if visible_enemies == 0:
-                effective_thresh = 0.25
+                effective_thresh = 0.22
             elif adj_enemies <= 1:
-                effective_thresh = 0.32 if total_heals <= remaining_floors else 0.36
+                effective_thresh = 0.30 if total_heals <= remaining_floors else 0.34
             else:
-                effective_thresh = min(effective_thresh, 0.45 if total_heals <= remaining_floors else 0.48)
+                effective_thresh = min(effective_thresh, 0.38 if total_heals <= remaining_floors else 0.42)
             if is_boss_fight and visible_enemies > 0:
                 effective_thresh = max(effective_thresh, 0.48)
 
@@ -163,16 +176,29 @@ class EpsilonResourceManager:
             and any(obj.selectable and obj.shrineType == ShrineType.DIVINE for obj in frame.objectData)
         )
 
-        def emit_pot(choice: tuple[str, int]) -> command_pb2.Command:
+        def emit_pot(choice: tuple[str, int], *, set_heal_cd: bool = True) -> command_pb2.Command:
+            if set_heal_cd:
+                self._pot_cooldown = config.potion_drink_cooldown_ticks
             kind, val = choice
             return cmd_use_belt_item(val) if kind == "belt" else cmd_use_item(val)
 
-        inv_heals = [c for c in standard_heals if c[0] == "inv"]
-        chosen_heal = inv_heals[0] if (inv_heals and hp_pct > 0.28) else (standard_heals[0] if standard_heals else None)
+        # Save Full Healing potions for emergencies when regular small potions are still available
+        small_inv = [c for c in small_heals if c[0] == "inv"]
+        if hp_pct > 0.28:
+            chosen_heal = (
+                small_inv[0]
+                if small_inv
+                else (small_heals[0] if small_heals else ([c for c in full_heals if c[0] == "inv"][0] if any(c[0] == "inv" for c in full_heals) else None))
+            )
+        else:
+            inv_heals = [c for c in standard_heals if c[0] == "inv"]
+            chosen_heal = inv_heals[0] if inv_heals else (standard_heals[0] if standard_heals else None)
 
         if hp_pct <= rejuv_thresh:
             if rejuvs:
                 return emit_pot(rejuvs[0])
+            if full_heals:
+                return emit_pot(full_heals[0])
             if standard_heals:
                 return emit_pot(standard_heals[0])
 
@@ -180,17 +206,19 @@ class EpsilonResourceManager:
             if not over_floor_budget or hp_pct <= 0.26:
                 if chosen_heal is not None:
                     return emit_pot(chosen_heal)
-                if rejuvs and hp_pct <= 0.45:
+                if full_heals and hp_pct <= 0.30:
+                    return emit_pot(full_heals[0])
+                if rejuvs and hp_pct <= 0.40:
                     return emit_pot(rejuvs[0])
 
         if p._pClass == HeroClass.SORCERER:
             if visible_enemies > 0 and mana < 6:
                 if mana_pots:
-                    return emit_pot(mana_pots[0])
+                    return emit_pot(mana_pots[0], set_heal_cd=False)
                 if rejuvs and hp_pct <= 0.75 and (not over_floor_budget or hp_pct <= 0.40):
                     return emit_pot(rejuvs[0])
             if (mana_pct <= config.mana_drink_threshold or (visible_enemies > 0 and mana <= 12 and mana_pct <= 0.30)) and mana_pots:
-                return emit_pot(mana_pots[0])
+                return emit_pot(mana_pots[0], set_heal_cd=False)
         return None
 
     def maybe_maintain_equipment(
@@ -204,11 +232,21 @@ class EpsilonResourceManager:
         if self.pending_actions:
             return self.pending_actions.popleft()
 
+        self._repair_cast_cooldown = max(0, self._repair_cast_cooldown - 1)
         p = self._local_player(frame)
         if p is None:
             return None
         if items_by_id is None:
             items_by_id = {it.ID: it for it in frame.itemData}
+
+        # Consume permanent stat Elixirs immediately when safe out of combat
+        if not in_combat and p.HoldItem < 0:
+            for slot, iid in enumerate(p.SpdList):
+                if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in ELIXIR_MISC_IDS:
+                    return cmd_use_belt_item(slot)
+            for iid in p.InvList:
+                if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in ELIXIR_MISC_IDS:
+                    return cmd_use_item(iid)
 
         # Clear dangling cursor item safely before fighting
         if p.HoldItem >= 0:
@@ -264,10 +302,13 @@ class EpsilonResourceManager:
                     continue
                 dur = int(eq._iDurability)
                 pct = dur / float(max(1, eq._iMaxDur))
-                if dur <= 3:
+                # Don't waste max durability repairing low-AC starter Caps outside emergencies
+                low_ac_head = slot == EquipSlot.HEAD and int(eq._iAC) <= 2
+                emerg_thresh = 2 if low_ac_head else 3
+                if dur <= emerg_thresh:
                     if emergency_repair is None or dur < emergency_repair[0]:
                         emergency_repair = (dur, eq.ID)
-                elif not in_combat and (dur <= out_combat_dur_thresh or pct <= config.proactive_repair_pct):
+                elif not in_combat and not low_ac_head and (dur <= out_combat_dur_thresh or pct <= config.proactive_repair_pct):
                     key = (pct, dur, eq.ID)
                     if proactive_repair is None or key < proactive_repair:
                         proactive_repair = key
@@ -281,6 +322,7 @@ class EpsilonResourceManager:
                     return cmd_skill_repair(repair_target_id)
                 self._active_repair_item_id = repair_target_id
                 if frame.cursor == CursorId.CURSOR_REPAIR:
+                    self._repair_cast_cooldown = 0
                     if not frame.invflag:
                         return cmd_toggle_inventory()
                     self._active_repair_item_id = None
@@ -293,13 +335,17 @@ class EpsilonResourceManager:
                     return cmd_clear_cursor()
                 if p._pRSpell != SpellID.ITEM_REPAIR or p._pRsplType != SpellType.SKILL:
                     return cmd_set_spell(SpellID.ITEM_REPAIR, SpellType.SKILL)
+                if self._repair_cast_cooldown > 0:
+                    return None
+                self._repair_cast_cooldown = 15
                 return cmd_cast_xy(int(p._px), int(p._py))
 
         if config.use_cursor_skill_protocol and frame.cursor == CursorId.CURSOR_REPAIR:
             self._active_repair_item_id = None
+            self._repair_cast_cooldown = 0
             return cmd_clear_cursor()
 
-        # 2. Primary weapon maintenance & AC/damage/durability-aware swap
+        # 2. Primary weapon maintenance & DPS/AC/shield-aware swap
         weapon_id = p.InvBody[EquipSlot.LEFTHAND] if len(p.InvBody) > EquipSlot.LEFTHAND else -1
         weapon = items_by_id.get(weapon_id)
         weapon_broken = weapon is None or (
@@ -328,15 +374,26 @@ class EpsilonResourceManager:
                 and (it._iDurability / float(it._iMaxDur)) > config.durability_swap_pct
             )
 
+        shield_id = p.InvBody[EquipSlot.RIGHTHAND] if len(p.InvBody) > EquipSlot.RIGHTHAND else -1
+        shield_it = items_by_id.get(shield_id)
+        shield_ac = int(shield_it._iAC) + max(0, int(shield_it._iPLAC)) if shield_it is not None else 0
+
         def _weapon_score(it: data_pb2.ItemData) -> float:
             s = (
-                (it._iMinDam + it._iMaxDam) / 2.0
-                + max(0, it._iPLToHit) * 0.25
-                + max(0, it._iPLAC) * 0.6
-                + min(30, max(0, it._iDurability)) * 0.1
+                ((it._iMinDam + it._iMaxDam) / 2.0) * 1.5
+                + max(0, it._iPLDam) * 0.08
+                + max(0, it._iPLToHit) * 0.20
+                + max(0, it._iPLAC) * 0.45
+                + min(20, max(0, it._iDurability)) * 0.03
             )
             if it._itype == ItemType.BOW and p._pClass == HeroClass.ROGUE:
                 s += 8.0
+            if (
+                p._pClass == HeroClass.WARRIOR
+                and shield_it is not None
+                and it._itype in {ItemType.AXE, ItemType.BOW, ItemType.STAFF}
+            ):
+                s -= shield_ac * 0.8 + 3.0
             return s
 
         best_backup: data_pb2.ItemData | None = None
@@ -377,7 +434,7 @@ class EpsilonResourceManager:
                 and not needs_swap
                 and _is_known_safe(best_backup)
                 and cand_healthy
-                and best_score > cur_score + 2.5
+                and best_score > cur_score + 1.2
             ):
                 self._queue_equip_swap(frame, best_backup.ID, EquipSlot.LEFTHAND, p.InvList, p.InvGrid)
                 return self.pending_actions.popleft()
@@ -477,13 +534,38 @@ class EpsilonResourceManager:
             self._queue_equip_swap(frame, best_def_upgrade[1], best_def_upgrade[2], p.InvList, p.InvGrid)
             return self.pending_actions.popleft()
 
+        # 3b. Restock empty belt slots from inventory potions (prevents empty-belt stun-lock)
+        if config.restock_belt_from_inventory:
+            free_belt = next((i for i, v in enumerate(p.SpdList) if v < 0), None)
+            if free_belt is not None:
+                pot_prio = {
+                    ItemMiscId.IMISC_FULLREJUV: 0,
+                    ItemMiscId.IMISC_REJUV: 1,
+                    ItemMiscId.IMISC_FULLHEAL: 2,
+                    ItemMiscId.IMISC_HEAL: 3,
+                }
+                inv_pots = [
+                    items_by_id[iid]
+                    for iid in p.InvList
+                    if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in pot_prio
+                ]
+                if inv_pots:
+                    inv_pots.sort(key=lambda it: (pot_prio[it._iMiscId], it.ID))
+                    chosen_pot = inv_pots[0]
+                    if not frame.invflag:
+                        self.pending_actions.append(cmd_toggle_inventory())
+                    self.pending_actions.append(cmd_put_in_cursor(chosen_pot.ID))
+                    self.pending_actions.append(cmd_put_cursor_item(EquipSlot.BELT1 + free_belt))
+                    self.pending_actions.append(cmd_toggle_inventory())
+                    return self.pending_actions.popleft()
+
         # 4. Purge confirmed cursed gear and strictly dominated excess weapons
         if any(cell < 0 for cell in p.InvGrid):
             occupied = sum(1 for cell in p.InvGrid if cell >= 0)
         else:
             occupied = sum(1 for cell in p.InvGrid if cell != 0)
         free_inv_slots = sum(1 for v in p.InvList if v == -1)
-        if occupied / float(INV_GRID_CELLS) >= 0.65 or free_inv_slots < 8:
+        if occupied / float(INV_GRID_CELLS) >= 0.55 or free_inv_slots < 8:
             for iid in p.InvList:
                 if iid >= 0 and iid in items_by_id and _is_cursed(items_by_id[iid]):
                     self._queue_drop_inv_item(frame, iid)

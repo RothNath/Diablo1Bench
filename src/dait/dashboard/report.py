@@ -147,13 +147,30 @@ def _svg_polyline(points: list[tuple[float, float]]) -> str:
     return " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
 
 
+def _downsample_timeseries(
+    timeseries: list[TimeseriesPoint],
+    max_points: int = 300,
+) -> list[TimeseriesPoint]:
+    n = len(timeseries)
+    if n <= max_points:
+        return timeseries
+    keep = {0, n - 1}
+    for i in range(1, n):
+        if timeseries[i].depth != timeseries[i - 1].depth:
+            keep.add(i)
+    step = (n - 1) / float(max(1, max_points - 1))
+    for k in range(max_points):
+        keep.add(min(n - 1, int(round(k * step))))
+    return [timeseries[i] for i in sorted(keep)]
+
+
 def _render_decay_svg(timeseries: list[TimeseriesPoint]) -> str:
     w, h = 640, 240
     pad_l, pad_r, pad_t, pad_b = 46, 20, 18, 34
     plot_w = w - pad_l - pad_r
     plot_h = h - pad_t - pad_b
 
-    pts = timeseries if timeseries else [
+    pts = _downsample_timeseries(timeseries, max_points=300) if timeseries else [
         TimeseriesPoint(tick=0, depth=1, hp_pct=1.0, max_hp=60, max_mana=20, durability_pct=1.0, potions_remaining=6, identify_scrolls=1, knapsack_fill_ratio=0.1)
     ]
     n = len(pts)
@@ -216,7 +233,7 @@ def _render_mutation_svg(timeseries: list[TimeseriesPoint]) -> str:
     pad_l, pad_r, pad_t, pad_b = 46, 20, 18, 34
     plot_w = w - pad_l - pad_r
     plot_h = h - pad_t - pad_b
-    pts = timeseries if timeseries else [
+    pts = _downsample_timeseries(timeseries, max_points=300) if timeseries else [
         TimeseriesPoint(tick=0, depth=1, hp_pct=1.0, max_hp=60, max_mana=20, durability_pct=1.0, potions_remaining=6, identify_scrolls=1, knapsack_fill_ratio=0.1)
     ]
     n = len(pts)

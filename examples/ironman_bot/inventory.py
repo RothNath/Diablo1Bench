@@ -5,6 +5,7 @@ from __future__ import annotations
 from dait.constants import (
     CLASS_MAX_BASE_STATS,
     DUR_INDESTRUCTIBLE,
+    ELIXIR_MISC_IDS,
     HEALING_POTION_MISC_IDS,
     INV_GRID_CELLS,
     POTION_MISC_IDS,
@@ -110,11 +111,15 @@ class KnapsackManager:
                     None,
                 )
         else:
-            if p._pBaseStr < 45 and can_str:
-                stat = StatCommand.ADDSTR
-            elif p._pBaseVit < int(p._pBaseStr * 0.50) and can_vit:
+            if p._pBaseVit < 35 and can_vit:
                 stat = StatCommand.ADDVIT
-            elif p._pBaseDex < int(p._pBaseStr * 0.35) and can_dex:
+            elif p._pBaseDex < 30 and can_dex:
+                stat = StatCommand.ADDDEX
+            elif p._pBaseStr < 45 and can_str:
+                stat = StatCommand.ADDSTR
+            elif p._pBaseVit < int(p._pBaseStr * 0.55) and can_vit:
+                stat = StatCommand.ADDVIT
+            elif p._pBaseDex < int(p._pBaseStr * 0.40) and can_dex:
                 stat = StatCommand.ADDDEX
             elif can_str:
                 stat = StatCommand.ADDSTR
@@ -180,11 +185,22 @@ class KnapsackManager:
             eq = items_by_id.get(p.InvBody[slot])
             return eq is None or (eq._iMaxDur != DUR_INDESTRUCTIBLE and eq._iMaxDur > 0 and eq._iDurability <= 0)
 
+        def _equipped_ac(slot: int) -> int:
+            if slot >= len(p.InvBody) or p.InvBody[slot] < 0:
+                return 0
+            eq = items_by_id.get(p.InvBody[slot])
+            if eq is None or (eq._iMaxDur != DUR_INDESTRUCTIBLE and eq._iMaxDur > 0 and eq._iDurability <= 0):
+                return 0
+            return int(eq._iAC) + max(0, int(eq._iPLAC))
+
         weapon = items_by_id.get(p.InvBody[EquipSlot.LEFTHAND]) if len(p.InvBody) > EquipSlot.LEFTHAND else None
         is_two_handed = weapon is not None and weapon._itype in {ItemType.BOW, ItemType.STAFF}
         shield_needed = not is_two_handed and _slot_empty_or_broken(EquipSlot.RIGHTHAND)
         armor_needed = _slot_empty_or_broken(EquipSlot.BODY)
         helm_needed = _slot_empty_or_broken(EquipSlot.HEAD)
+        eq_shield_ac = _equipped_ac(EquipSlot.RIGHTHAND)
+        eq_armor_ac = _equipped_ac(EquipSlot.BODY)
+        eq_helm_ac = _equipped_ac(EquipSlot.HEAD)
         held_heals = sum(
             1
             for iid in list(p.SpdList) + list(p.InvList)
@@ -210,7 +226,11 @@ class KnapsackManager:
             dist = max(abs(it._ix - p._px), abs(it._iy - p._py))
 
             score = 0.0
-            if it._iMiscId in {ItemMiscId.IMISC_REJUV, ItemMiscId.IMISC_FULLREJUV}:
+            if it._iMiscId in ELIXIR_MISC_IDS:
+                if not free_belt and not free_inv:
+                    continue
+                score = 108.0
+            elif it._iMiscId in {ItemMiscId.IMISC_REJUV, ItemMiscId.IMISC_FULLREJUV}:
                 if not free_belt and not free_inv:
                     continue
                 score = 105.0
@@ -236,19 +256,33 @@ class KnapsackManager:
                 else:
                     continue
             elif it._itype == ItemType.SHIELD and free_inv and not is_two_handed:
-                score = 86.0 if shield_needed else (66.0 if it._iMagical > 0 else 0.0)
+                score = (
+                    86.0
+                    if shield_needed
+                    else (78.0 if it._iAC > eq_shield_ac + 1 else (66.0 if it._iMagical > 0 else 0.0))
+                )
             elif it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR} and free_inv:
-                score = 86.0 if armor_needed else (66.0 if it._iMagical > 0 else 0.0)
+                score = (
+                    86.0
+                    if armor_needed
+                    else (78.0 if it._iAC > eq_armor_ac + 1 else (66.0 if it._iMagical > 0 else 0.0))
+                )
             elif it._itype == ItemType.HELM and free_inv:
-                score = 84.0 if helm_needed else (64.0 if it._iMagical > 0 else 0.0)
+                score = (
+                    84.0
+                    if helm_needed
+                    else (76.0 if it._iAC > eq_helm_ac + 1 else (64.0 if it._iMagical > 0 else 0.0))
+                )
             elif it._iMiscId in POTION_MISC_IDS:
                 if not free_belt and not free_inv:
                     continue
                 score = 92.0 if p._pClass == HeroClass.SORCERER else 25.0
             elif it._itype == ItemType.GOLD:
-                if p._pGold >= 1200 or fill_ratio >= config.skip_gold_knapsack_ratio:
+                if (p._pGold >= 2500 or dist > 6) and (p._pGold >= 1200 or fill_ratio >= config.skip_gold_knapsack_ratio):
                     continue
-                score = 55.0 if p._pGold < 600 else 20.0
+                if fill_ratio >= config.skip_gold_knapsack_ratio:
+                    continue
+                score = 55.0 if p._pGold < 600 else 28.0
             elif it._iMagical > 0 and free_inv:
                 score = 72.0
             else:

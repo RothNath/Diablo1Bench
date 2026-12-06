@@ -51,9 +51,34 @@ class IronmanExampleBot:
         self._no_progress_ticks: int = 0
         self._last_xp_seen: int = 0
         self._last_level_seen: int = -1
+        self._last_action_sig: tuple | None = None
+        self._last_action_tick: int = -100
+
+    def _cmd_signature(self, cmd: command_pb2.Command) -> tuple | None:
+        kind = cmd.WhichOneof("command")
+        if kind == "move":
+            return ("move", int(cmd.move.targetX), int(cmd.move.targetY))
+        if kind == "attackMonster":
+            return ("attackMonster", int(cmd.attackMonster.index))
+        if kind == "operateObject":
+            return ("operateObject", int(cmd.operateObject.index))
+        if kind == "getItem":
+            return ("getItem", int(cmd.getItem.ID))
+        return None
 
     def _emit_cmd(self, cmd: command_pb2.Command) -> list[command_pb2.Command]:
-        if cmd.WhichOneof("command") == "move":
+        kind = cmd.WhichOneof("command")
+        sig = self._cmd_signature(cmd)
+        if (
+            self.config.wait_while_busy
+            and sig is not None
+            and sig == self._last_action_sig
+            and (self._tick - self._last_action_tick) < 3
+        ):
+            return []
+        self._last_action_sig = sig
+        self._last_action_tick = self._tick
+        if kind == "move":
             self._last_move_tick = self._tick
         return [cmd]
 
@@ -85,7 +110,7 @@ class IronmanExampleBot:
         # 1. Drain multi-tick action sequences (e.g., cursor weapon swaps / drops)
         if self.resources.pending_actions:
             self._stalled_ticks = 0
-            return self._emit_cmd(self.resources.pending_actions.popleft())
+            return [self.resources.pending_actions.popleft()]
 
         # 2. Clear blocking NPC dialogue text
         if frame.qtextflag:
@@ -99,6 +124,7 @@ class IronmanExampleBot:
             self._last_level_seen = cur_lvl
             self._recent_positions.clear()
             self._no_progress_ticks = 0
+            self._last_action_sig = None
         xp_now = int(p._pExperience)
         if (
             cur_pos not in self._recent_positions
@@ -158,13 +184,26 @@ class IronmanExampleBot:
                 self._stalled_ticks = 0
                 return [cmd_toggle_inventory()]
 
-        # 3c. Respect real-time DevilutionX action/walk animations while keeping combat responsive
+        adj_mob_count = sum(
+            1
+            for m in active_monsters
+            if max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 1
+        )
+
+        # 3c. Respect real-time DevilutionX action/walk animations while allowing surround escape
         if self.config.wait_while_busy and frame.stextflag == 0:
-            if p._pmode in {
+            if p._pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK}:
+                allow_escape = (
+                    frame.currlevel > 0
+                    and adj_mob_count >= 2
+                    and not self.mapper.is_doorway_choke(mem, cur_pos[0], cur_pos[1])
+                )
+                if not allow_escape:
+                    self._stalled_ticks = 0
+                    return []
+            elif p._pmode in {
                 PlayerMode.PM_ATTACK,
                 PlayerMode.PM_RATTACK,
-                PlayerMode.PM_BLOCK,
-                PlayerMode.PM_GOTHIT,
                 PlayerMode.PM_SPELL,
             }:
                 self._stalled_ticks = 0
@@ -176,7 +215,7 @@ class IronmanExampleBot:
             }:
                 self._stalled_ticks = 0
                 combat_interrupt = frame.currlevel > 0 and any(
-                    max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 5
+                    max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 2
                     for m in active_monsters
                 )
                 if not combat_interrupt and (self._tick - self._last_move_tick) < 6:
@@ -308,6 +347,11 @@ class IronmanExampleBot:
             and max(abs(int(items_by_id[gid]._ix) - cur_pos[0]), abs(int(items_by_id[gid]._iy) - cur_pos[1])) <= 6
             for gid in frame.groundItemID
         )
+        underleveled_early_floor = (
+            self.config.min_clear_level_buffer > 0
+            and 1 <= frame.currlevel <= 4
+            and p._pLevel < frame.currlevel + self.config.min_clear_level_buffer
+        )
         should_descend = (
             mem.down_stairs is not None
             and (
@@ -316,6 +360,7 @@ class IronmanExampleBot:
                 or (
                     not active_monsters
                     and not has_close_loot
+                    and not underleveled_early_floor
                     and (
                         len(mem.frontier_candidates) <= 3
                         or mem.ticks_on_floor >= self.config.quick_descend_ticks
@@ -375,6 +420,36 @@ class IronmanExampleBot:
                 elif loot_cmd.WhichOneof("command") == "move":
                     self._last_goal = (int(loot_cmd.move.targetX), int(loot_cmd.move.targetY))
                 return self._emit_cmd(loot_cmd)
+
+        # 8b. Open safe nearby loot containers (chests/barrels/racks/sarcophagi) when floor is clear
+        if (
+            self.config.open_loot_containers
+            and not active_monsters
+            and hp_pct >= 0.45
+            and (not should_descend or underleveled_early_floor)
+        ):
+            cont = self.mapper.find_nearest_container(
+                mem, cur_pos[0], cur_pos[1], monster_positions, max_dist=8
+            )
+            if cont is not None:
+                cpos, cidx = cont
+                if max(abs(cpos[0] - cur_pos[0]), abs(cpos[1] - cur_pos[1])) <= 2:
+                    mem.opened_containers.add(cpos)
+                    return self._emit_cmd(cmd_operate_object(cidx))
+                cx, cy = cpos
+                for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    adj = (cx + ox, cy + oy)
+                    if adj not in monster_positions and self.mapper.is_safe_walkable(mem, adj):
+                        nxt = self.mapper.next_step_cached(
+                            mem,
+                            cur_pos,
+                            adj,
+                            monster_positions=monster_positions,
+                            max_stride=self.config.move_step_stride,
+                        )
+                        if nxt is not None:
+                            self._last_goal = cpos
+                            return self._emit_cmd(cmd_move(nxt[0], nxt[1]))
 
         # 9. Controlled descent onto down-stairs (when frontier cleared or floor tick budget reached)
         if should_descend and mem.down_stairs is not None:
