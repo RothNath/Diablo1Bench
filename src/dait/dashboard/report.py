@@ -435,34 +435,61 @@ def render_leaderboard_html(
     chain_valid: bool,
     recent_runs: list[RunReceipt] | None = None,
 ) -> str:
-    """Render a self-contained HTML DAIT Tournament Leaderboard (Rule #9)."""
+    """Render a simplified self-contained HTML DAIT Class Leaderboard with Difficulty Crowns."""
+    from dait.ledger.store import format_crowns
+
     chain_badge = (
         '<span class="badge badge-valid">SHA-256 Ledger Chain: VALID</span>'
         if chain_valid
         else '<span class="badge badge-death">SHA-256 Ledger Chain: TAMPER DETECTED</span>'
     )
 
+    # Top leader per class (Warrior, Rogue, Sorcerer)
+    podium_cards: list[str] = []
+    for cls_name in ("Warrior", "Rogue", "Sorcerer"):
+        cls_entries = [e for e in entries if e.hero_class.lower() == cls_name.lower()]
+        if cls_entries:
+            top = cls_entries[0]
+            crowns_str = format_crowns(top.crowns)
+            diff_labels = [
+                f'<span style="color:{"var(--emerald)" if top.crowns >= i else "var(--border)"}">{name}</span>'
+                for i, name in ((1, "Normal"), (2, "Nightmare"), (3, "Hell"))
+            ]
+            podium_cards.append(
+                '<div class="kpi">'
+                f'<div class="kpi-label">{cls_name} Leader</div>'
+                f'<div class="kpi-value">L{top.best_depth} <span style="font-size:14px;color:var(--muted)">/ 48</span> '
+                f'<span style="font-size:20px" title="{top.crowns} difficulties beaten">{crowns_str if top.crowns > 0 else ""}</span></div>'
+                f'<div class="kpi-sub"><code>{html.escape(top.agent_id)}</code> · {top.best_xp:,} XP</div>'
+                f'<div class="kpi-sub" style="margin-top:4px;font-size:11px">{" · ".join(diff_labels)}</div>'
+                "</div>"
+            )
+        else:
+            podium_cards.append(
+                '<div class="kpi">'
+                f'<div class="kpi-label">{cls_name} Leader</div>'
+                '<div class="kpi-value" style="color:var(--muted)">—</div>'
+                '<div class="kpi-sub">No committed runs yet</div>'
+                "</div>"
+            )
+
     lb_rows = []
     for e in entries:
+        crowns_display = format_crowns(e.crowns)
         lb_rows.append(
             "<tr>"
             f"<td><strong>#{e.rank}</strong></td>"
             f"<td><code>{html.escape(e.agent_id)}</code></td>"
-            f"<td>{html.escape(e.agent_version)}</td>"
+            f"<td><strong>{html.escape(e.hero_class)}</strong></td>"
+            f"<td><strong style='color:var(--accent);font-size:15px'>L{e.best_depth}</strong> <span style='color:var(--muted)'>/ 48</span></td>"
+            f"<td style='font-size:16px' title='{e.crowns} difficulty clear(s)'>{crowns_display}</td>"
+            f"<td>{e.best_xp:,}</td>"
             f"<td>{e.total_runs}</td>"
-            f"<td><strong style='color:var(--accent);font-size:15px'>{e.cumulative_depth}</strong></td>"
-            f"<td>{e.cumulative_xp:,}</td>"
-            f"<td>{e.avg_depth:.2f}</td>"
-            f"<td>L{e.best_depth}</td>"
-            f"<td>{e.clears}</td>"
-            f"<td>{e.disqualifications}</td>"
-            f"<td>{e.aborted_runs}</td>"
-            f"<td>{e.avg_cah:.1f} floors</td>"
-            f"<td>{e.avg_strategic_drift:.3f}</td>"
+            f"<td>{e.cumulative_depth}</td>"
             "</tr>"
         )
     if not lb_rows:
-        lb_rows.append('<tr><td colspan="13" class="subtitle">No committed runs found in ledger.</td></tr>')
+        lb_rows.append('<tr><td colspan="8" class="subtitle">No committed runs found in ledger.</td></tr>')
 
     run_rows = []
     for r in recent_runs or []:
@@ -474,9 +501,8 @@ def render_leaderboard_html(
             f"<td>{html.escape(r.hero_class)}</td>"
             f"<td><code>{html.escape(r.status)}</code></td>"
             f"<td><strong>L{r.max_depth}</strong></td>"
+            f"<td>{format_crowns(r.difficulties_beaten)}</td>"
             f"<td>{r.final_xp:,}</td>"
-            f"<td><code>{html.escape(r.proximate_cause)}</code></td>"
-            f"<td>{r.credit_assignment_horizon} floors</td>"
             f"<td><code>{html.escape(r.receipt_sha256[:12])}…</code></td>"
             "</tr>"
         )
@@ -486,28 +512,31 @@ def render_leaderboard_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DAIT Tournament Leaderboard</title>
+  <title>DAIT Class Leaderboard</title>
   <style>{_BASE_CSS}</style>
 </head>
 <body>
 <div class="container">
   <header>
     <div>
-      <div class="eyebrow">Diablo AI Tournament (DAIT) · Official Benchmark Standings</div>
-      <h1>Ironman Tournament Leaderboard (Rule #9 Cumulative Depth)</h1>
-      <div class="subtitle">All initiated runs are committed prior to Frame 0. Ties broken by cumulative XP (Rule #6).</div>
+      <div class="eyebrow">Diablo AI Tournament (DAIT) · Ironman Standings by Class</div>
+      <h1>DAIT Class Leaderboard — Depth &amp; Difficulty Crowns</h1>
+      <div class="subtitle">1 crown (👑) awarded per difficulty beaten (Normal L16 · Nightmare L32 · Hell L48). Ties broken by XP.</div>
     </div>
     {chain_badge}
   </header>
 
+  <section class="kpi-grid">
+    {''.join(podium_cards)}
+  </section>
+
   <section class="panel">
-    <h2>Agent Standings</h2>
+    <h2>Standings by Class</h2>
     <table>
       <thead>
         <tr>
-          <th>Rank</th><th>Agent</th><th>Version</th><th>Committed Runs</th>
-          <th>Cumulative Depth</th><th>Cumulative XP</th><th>Avg Depth</th><th>Best</th>
-          <th>Clears</th><th>DQs</th><th>Aborted</th><th>Avg CAH</th><th>Avg Drift</th>
+          <th>Rank</th><th>Agent</th><th>Class</th><th>Best Depth</th>
+          <th>Crowns</th><th>Best XP</th><th>Runs</th><th>Cumulative Depth</th>
         </tr>
       </thead>
       <tbody>{''.join(lb_rows)}</tbody>
@@ -520,10 +549,10 @@ def render_leaderboard_html(
       <thead>
         <tr>
           <th>Seq</th><th>Run ID</th><th>Agent</th><th>Class</th><th>Status</th>
-          <th>Depth</th><th>XP</th><th>Proximate Cause</th><th>CAH</th><th>Receipt SHA-256</th>
+          <th>Depth</th><th>Crowns</th><th>XP</th><th>Receipt SHA-256</th>
         </tr>
       </thead>
-      <tbody>{''.join(run_rows) if run_rows else '<tr><td colspan="10" class="subtitle">No finalized receipts.</td></tr>'}</tbody>
+      <tbody>{''.join(run_rows) if run_rows else '<tr><td colspan="9" class="subtitle">No finalized receipts.</td></tr>'}</tbody>
     </table>
   </section>
 

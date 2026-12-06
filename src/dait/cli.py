@@ -183,22 +183,32 @@ def autopsy(
 @main.command()
 @click.option("--db", "db_path", default="dait_ledger.sqlite", show_default=True, help="SQLite ledger path.")
 @click.option("--mode", default="official", show_default=True, help="Evaluation mode filter (`all` for all).")
+@click.option(
+    "--hero-class",
+    default="all",
+    show_default=True,
+    help="Filter leaderboard by hero class (`all`, `warrior`, `rogue`, `sorcerer`).",
+)
 @click.option("--verify", is_flag=True, help="Verify cryptographic SHA-256 receipt hash chain.")
 @click.option("--html", "html_out", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Export leaderboard HTML.")
-def leaderboard(db_path: str, mode: str, verify: bool, html_out: Path | None) -> None:
-    """Display Rule #9 Cumulative Tournament Standings and verify ledger integrity."""
+def leaderboard(db_path: str, mode: str, hero_class: str, verify: bool, html_out: Path | None) -> None:
+    """Display simplified Depth-by-Class standings with Difficulty Crowns."""
+    from dait.ledger.store import format_crowns
+
     store = LedgerStore(db_path)
     mode_filter = None if mode == "all" else mode
-    entries = store.get_leaderboard(mode=mode_filter)
+    class_filter = None if hero_class.lower() == "all" else hero_class
+    entries = store.get_leaderboard(mode=mode_filter, hero_class=class_filter)
     chain_ok, errs = store.verify_chain()
 
-    click.echo("DAIT Tournament Leaderboard (Rule #9 Cumulative Depth | Rule #6 XP Tiebreaker)")
+    click.echo("DAIT Class Leaderboard (Best Depth Reached | Crowns per Difficulty Beaten | XP Tiebreaker)")
     click.echo("-" * 92)
-    click.echo(f"{'Rank':<5} {'Agent':<28} {'Runs':>4} {'Depth':>6} {'XP':>10} {'Avg':>6} {'Clears':>6} {'DQs':>4} {'AvgCAH':>7}")
+    click.echo(f"{'Rank':<5} {'Agent':<28} {'Class':<10} {'Depth':>7} {'Crowns':<8} {'Best XP':>10} {'Runs':>5}")
     for e in entries:
+        crowns = format_crowns(e.crowns)
         click.echo(
-            f"#{e.rank:<4} {e.agent_id:<28} {e.total_runs:>4} {e.cumulative_depth:>6} "
-            f"{e.cumulative_xp:>10,} {e.avg_depth:>6.2f} {e.clears:>6} {e.disqualifications:>4} {e.avg_cah:>7.1f}"
+            f"#{e.rank:<4} {e.agent_id:<28} {e.hero_class:<10} "
+            f"{f'L{e.best_depth}/48':>7} {crowns:<8} {e.best_xp:>10,} {e.total_runs:>5}"
         )
 
     if verify:

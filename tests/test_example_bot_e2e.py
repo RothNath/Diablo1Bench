@@ -25,6 +25,7 @@ from dait.constants import (
     TriggerType,
     display_to_raw_hp,
 )
+from dait.dashboard import render_leaderboard_html
 from dait.ledger import LedgerStore
 from dait.proto import data_pb2, game_pb2
 from dait.proxy import IronmanEvaluatorProxy
@@ -180,12 +181,13 @@ async def _run_interactive_match(
     profile: str,
     ledger_path: Path,
     runs_dir: Path,
+    hero_class: int = HeroClass.WARRIOR,
     max_ticks: int = 1600,
     inject_leaks: bool = False,
 ):
     async with InteractiveDAPIServer(
         seed=seed,
-        hero_class=HeroClass.WARRIOR,
+        hero_class=hero_class,
         host="127.0.0.1",
         port=0,
         max_ticks=max_ticks,
@@ -202,7 +204,7 @@ async def _run_interactive_match(
             agent_version="0.1",
             mode=EnforcementMode.OFFICIAL,
         )
-        proxy_task = asyncio.create_task(proxy.serve_one_run(timeout=30.0))
+        proxy_task = asyncio.create_task(proxy.serve_one_run(timeout=60.0))
         while proxy.bound_port == 0:
             await asyncio.sleep(0.01)
 
@@ -262,3 +264,56 @@ async def test_e2e_example_bot_disciplined_outperforms_greedy_and_passes_harness
     assert ok and errs == []
     lb = store.get_leaderboard(mode="official")
     assert lb[0].agent_id == "test-bot-disciplined"
+    assert lb[0].hero_class == "Warrior"
+    assert lb[0].best_depth == max(disc_depths)
+
+
+@pytest.mark.asyncio
+async def test_e2e_rogue_and_sorcerer_no_oscillation_and_class_leaderboard(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "class_ledger.sqlite"
+    runs_dir = tmp_path / "runs"
+
+    res_rogue = await _run_interactive_match(
+        seed=101,
+        profile="disciplined",
+        hero_class=HeroClass.ROGUE,
+        ledger_path=ledger_path,
+        runs_dir=runs_dir,
+        max_ticks=12000,
+    )
+    assert res_rogue.status in {"DEATH", "VICTORY"}
+    assert res_rogue.max_depth >= 16
+    assert res_rogue.difficulties_beaten >= 1
+    assert res_rogue.violations_count == 0
+    assert res_rogue.blocked_commands_count == 0
+
+    res_sorc = await _run_interactive_match(
+        seed=101,
+        profile="disciplined",
+        hero_class=HeroClass.SORCERER,
+        ledger_path=ledger_path,
+        runs_dir=runs_dir,
+        max_ticks=4000,
+    )
+    assert res_sorc.status in {"DEATH", "VICTORY"}
+    assert res_sorc.max_depth >= 3
+    assert res_sorc.violations_count == 0
+    assert res_sorc.blocked_commands_count == 0
+
+    store = LedgerStore(ledger_path)
+    ok, errs = store.verify_chain()
+    assert ok and errs == []
+
+    lb_all = store.get_leaderboard(mode="official")
+    assert {e.hero_class for e in lb_all} == {"Rogue", "Sorcerer"}
+
+    lb_rogue = store.get_leaderboard(mode="official", hero_class="Rogue")
+    assert len(lb_rogue) == 1
+    assert lb_rogue[0].hero_class == "Rogue"
+    assert lb_rogue[0].best_depth == res_rogue.max_depth
+    assert lb_rogue[0].crowns >= 1
+
+    html = render_leaderboard_html(lb_all, chain_valid=ok, recent_runs=store.list_runs())
+    assert "Warrior" in html and "Rogue" in html and "Sorcerer" in html
+    assert "Best Depth" in html and "Crowns" in html
+    assert "👑" in html

@@ -1,4 +1,4 @@
-"""Authoritative Committed-Run Ledger & Rule #9 Tournament Scorer."""
+"""Authoritative Committed-Run Ledger & Class-Based Tournament Scorer."""
 
 from dait.ledger.store import (
     GENESIS_HASH,
@@ -6,6 +6,7 @@ from dait.ledger.store import (
     LedgerStore,
     RunReceipt,
     RunRecord,
+    format_crowns,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "LedgerStore",
     "RunReceipt",
     "RunRecord",
+    "format_crowns",
 ]

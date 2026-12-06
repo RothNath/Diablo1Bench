@@ -109,7 +109,8 @@ async def write_message_batch(
     eoq.endOfQueue.SetInParent()
     buf.extend(pack_tcp_message(eoq))
     writer.write(bytes(buf))
-    await writer.drain()
+    if writer.transport.get_write_buffer_size() > 65536:
+        await writer.drain()
 
 
 def pack_udp_broadcast() -> bytes:

@@ -40,6 +40,7 @@ class ProxyRunResult:
     final_xp: int
     ironman_clear: bool
     autopsy_report: AutopsyReport
+    difficulties_beaten: int = 0
     sanitization_totals: dict[str, int] = field(default_factory=dict)
     violations_count: int = 0
     blocked_commands_count: int = 0
@@ -277,6 +278,14 @@ class IronmanEvaluatorProxy:
 
         try:
             engine_reader, engine_writer = await asyncio.open_connection(self.engine_host, target_port)
+            for wr in (engine_writer, agent_writer):
+                sock = wr.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        import socket as _sock
+                        sock.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
 
             while True:
                 engine_batch = await read_message_batch(engine_reader)
@@ -431,6 +440,7 @@ class IronmanEvaluatorProxy:
                 max_depth=enforcer.max_depth_overall,
                 final_xp=enforcer.final_xp,
                 ironman_clear=enforcer.ironman_clear,
+                difficulties_beaten=enforcer.difficulties_beaten,
                 autopsy_report=autopsy_report,
                 telemetry_path=telemetry_path,
                 hero_class=tracker.hero_class_name if tracker.hero_class_name != "Unknown" else "Warrior",
@@ -444,6 +454,7 @@ class IronmanEvaluatorProxy:
             final_xp=enforcer.final_xp,
             ironman_clear=enforcer.ironman_clear,
             autopsy_report=autopsy_report,
+            difficulties_beaten=enforcer.difficulties_beaten,
             sanitization_totals=sanitization_totals,
             violations_count=len(enforcer.violations),
             blocked_commands_count=blocked_commands_count,

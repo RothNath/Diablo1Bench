@@ -73,7 +73,7 @@ class TacticalCombatController:
             choke_tile = mapper.find_nearest_doorway_choke(mem, px, py, monster_positions)
             if choke_tile is not None and choke_tile != (px, py):
                 path = mapper.astar_path(mem, (px, py), choke_tile, monster_positions=monster_positions)
-                if path is not None and len(path) >= 2:
+                if path is not None and len(path) >= 2 and path[1] not in mem.forbidden_adjacent:
                     return cmd_move(path[1][0], path[1][1])
 
         # 2. Black Death Asymmetry: if ranged available & Black Death is adjacent, step back to kite!
@@ -125,7 +125,8 @@ class TacticalCombatController:
                 m_block = next((m for m in active_monsters if (m.x, m.y) == nxt), None)
                 if m_block is not None:
                     return cmd_attack_monster(m_block.index)
-            return cmd_move(nxt[0], nxt[1])
+            if nxt not in mem.forbidden_adjacent:
+                return cmd_move(nxt[0], nxt[1])
 
         return cmd_attack_monster(target.index)
 
@@ -142,7 +143,7 @@ class TacticalCombatController:
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
             cand = (px + dx, py + dy)
             if cand in monster_positions or not (
-                cand in mem.walkable and cand not in mem.forbidden_tiles
+                cand in mem.walkable and cand not in mem.forbidden_adjacent
             ):
                 continue
             door = mem.doors.get(cand)

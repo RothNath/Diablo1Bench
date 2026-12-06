@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 import random
+import socket
 from dataclasses import dataclass, field
 
 from dait.constants import (
@@ -42,6 +43,19 @@ from dait.protocol.adapter import is_tile_on_screen
 from dait.protocol.framing import read_message_batch, write_message_batch
 
 MAP_SIZE = 48
+
+_NORMAL_SCREEN_OFFSETS: tuple[tuple[int, int], ...] = tuple(
+    (ox, oy)
+    for ox in range(-12, 13)
+    for oy in range(-12, 13)
+    if is_tile_on_screen(0, 0, ox, oy, char_panel_open=False)
+)
+_CHAR_PANEL_SCREEN_OFFSETS: tuple[tuple[int, int], ...] = tuple(
+    (ox, oy)
+    for ox in range(-12, 13)
+    for oy in range(-12, 13)
+    if is_tile_on_screen(0, 0, ox, oy, char_panel_open=True)
+)
 
 
 @dataclass
@@ -185,6 +199,7 @@ class _FloorMap:
     ground_items: list[int] = field(default_factory=list)
     spawn_x: int = 25
     spawn_y: int = 25
+    dpiece_cache: dict[tuple[int, int, bool], list[data_pb2.TileData]] = field(default_factory=dict)
 
 
 class InteractiveDAPIServer:
@@ -209,9 +224,13 @@ class InteractiveDAPIServer:
         self.max_depth_cap = max_depth_cap
         self.inject_leaks = inject_leaks
 
-        self.rng = random.Random(seed)
         self.bound_port = port
         self._server: asyncio.AbstractServer | None = None
+        self._reset_world()
+
+    def _reset_world(self) -> None:
+        hero_class = self.hero_class
+        self.rng = random.Random(self.seed)
         self.received_commands: list[str] = []
 
         # World & player state
@@ -1051,17 +1070,31 @@ class InteractiveDAPIServer:
         p.InvGrid.extend(self._compute_inv_grid())
         p.SpdList.extend(self.spd_list)
 
-        # Visible tiles (`is_tile_on_screen`)
-        for x in range(max(0, self.px - 12), min(MAP_SIZE, self.px + 13)):
-            for y in range(max(0, self.py - 12), min(MAP_SIZE, self.py + 13)):
-                if is_tile_on_screen(self.px, self.py, x, y, char_panel_open=self.chrflag):
-                    td = f.dPiece.add()
-                    td.x = x
-                    td.y = y
-                    is_sol = (x, y) in fmap.solid
-                    td.type = 10 if is_sol else 1
-                    td.solid = is_sol
-                    td.stopMissile = is_sol
+        # Visible tiles (`is_tile_on_screen`), cached per (px, py, chrflag)
+        cache_key = (self.px, self.py, self.chrflag)
+        cached_tiles = fmap.dpiece_cache.get(cache_key)
+        if cached_tiles is None:
+            offsets = _CHAR_PANEL_SCREEN_OFFSETS if self.chrflag else _NORMAL_SCREEN_OFFSETS
+            solid = fmap.solid
+            px = self.px
+            py = self.py
+            cached_tiles = []
+            for ox, oy in offsets:
+                x = px + ox
+                y = py + oy
+                if 0 <= x < MAP_SIZE and 0 <= y < MAP_SIZE:
+                    is_sol = (x, y) in solid
+                    cached_tiles.append(
+                        data_pb2.TileData(
+                            x=x,
+                            y=y,
+                            type=10 if is_sol else 1,
+                            solid=is_sol,
+                            stopMissile=is_sol,
+                        )
+                    )
+            fmap.dpiece_cache[cache_key] = cached_tiles
+        f.dPiece.extend(cached_tiles)
 
         # Triggers
         for trig in fmap.triggers:
@@ -1177,6 +1210,13 @@ class InteractiveDAPIServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        self._reset_world()
         try:
             while self.tick < self.max_ticks:
                 frame = self.build_frame()

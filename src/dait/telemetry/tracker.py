@@ -78,7 +78,7 @@ class DecayTelemetryTracker:
         self._prev_unidentified_ids: set[int] = set()
         self._prev_monster_modes: dict[int, int] = {}
         self._prev_monsters_snapshot: list[tuple[int, int, str, int]] = []
-        self._prev_solid_tiles: set[tuple[int, int]] = set()
+        self._prev_frame: game_pb2.FrameUpdate | None = None
         self._prev_px: int = 0
         self._prev_py: int = 0
 
@@ -110,7 +110,8 @@ class DecayTelemetryTracker:
         self.events.append(event)
         if self._jsonl_file is not None and not self._jsonl_file.closed:
             self._jsonl_file.write(event.model_dump_json() + "\n")
-            self._jsonl_file.flush()
+            if event.event_type in (DecayEventType.FLOOR_ENTERED, DecayEventType.RUN_TERMINATED):
+                self._jsonl_file.flush()
 
     def _get_or_create_floor(self, depth: int, potions_now: int) -> FloorSummary:
         if depth not in self.floor_summaries:
@@ -272,7 +273,6 @@ class DecayTelemetryTracker:
 
         occupied_cells = sum(1 for cell in player.InvGrid if cell != 0)
         knapsack_ratio = min(1.0, occupied_cells / float(INV_GRID_CELLS))
-        solid_tiles = {(t.x, t.y) for t in frame.dPiece if t.solid}
 
         floor_summary = self._get_or_create_floor(depth, potions_now)
         floor_summary.ticks_spent += 1
@@ -511,7 +511,9 @@ class DecayTelemetryTracker:
                         player._px, player._py, frame, use_prev=True, max_dist=2
                     )
                 )
-                choke_walls = self._count_adjacent_walls(self._prev_px, self._prev_py, self._prev_solid_tiles or solid_tiles)
+                solid_src = self._prev_frame.dPiece if self._prev_frame is not None else frame.dPiece
+                solid_set = {(t.x, t.y) for t in solid_src if t.solid}
+                choke_walls = self._count_adjacent_walls(self._prev_px, self._prev_py, solid_set)
                 in_doorway = choke_walls >= 2
                 remaining_floors = max(1, LEVELS_PER_DIFFICULTY - max(1, lvl) + 1)
                 start_pots = max(1, self._floor_start_potions.get(depth, self._prev_potions))
@@ -784,7 +786,7 @@ class DecayTelemetryTracker:
         self._prev_unidentified_ids = {iid for iid, it in items_by_id.items() if not it._iIdentified}
         self._prev_monster_modes = {m.index: int(m.mode) for m in frame.monsterData}
         self._prev_monsters_snapshot = [(m.x, m.y, m.name, int(m.mode)) for m in frame.monsterData]
-        self._prev_solid_tiles = solid_tiles
+        self._prev_frame = frame
         self._prev_px = int(player._px)
         self._prev_py = int(player._py)
 

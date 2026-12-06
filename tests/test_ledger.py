@@ -5,15 +5,23 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from dait.ledger import GENESIS_HASH, LedgerStore
+from dait.ledger import GENESIS_HASH, LedgerStore, format_crowns
 from dait.telemetry import AutopsyReport
 
 
-def _dummy_autopsy(run_id: str, agent_id: str, depth: int, xp: int, clear: bool, status: str) -> AutopsyReport:
+def _dummy_autopsy(
+    run_id: str,
+    agent_id: str,
+    depth: int,
+    xp: int,
+    clear: bool,
+    status: str,
+    hero_class: str = "Warrior",
+) -> AutopsyReport:
     return AutopsyReport(
         run_id=run_id,
         agent_id=agent_id,
-        hero_class="Warrior",
+        hero_class=hero_class,
         terminal_status=status,
         dait_depth=depth,
         final_xp=xp,
@@ -39,12 +47,12 @@ def test_committed_run_precommit_hash_chain_and_tamper_detection(tmp_path: Path)
         max_depth=14,
         final_xp=11000,
         ironman_clear=False,
-        autopsy_report=_dummy_autopsy(r1.run_id, "agent-alpha", 14, 11000, False, "DEATH"),
+        autopsy_report=_dummy_autopsy(r1.run_id, "agent-alpha", 14, 11000, False, "DEATH", "Warrior"),
     )
     assert rec1.prev_receipt_hash == GENESIS_HASH
     assert rec1.receipt_seq == 1
 
-    # Commit run 2 for alpha (aborted at L2 -> still counts toward Rule #9!)
+    # Commit run 2 for alpha (aborted at L2 -> still counts toward Rule #9 cumulative stats)
     r2 = store.commit_run_start(agent_id="agent-alpha", hero_class="Warrior", mode="official")
     rec2 = store.finalize_run(
         run_id=r2.run_id,
@@ -52,12 +60,12 @@ def test_committed_run_precommit_hash_chain_and_tamper_detection(tmp_path: Path)
         max_depth=2,
         final_xp=400,
         ironman_clear=False,
-        autopsy_report=_dummy_autopsy(r2.run_id, "agent-alpha", 2, 400, False, "ABORTED"),
+        autopsy_report=_dummy_autopsy(r2.run_id, "agent-alpha", 2, 400, False, "ABORTED", "Warrior"),
     )
     assert rec2.prev_receipt_hash == rec1.receipt_sha256
     assert rec2.receipt_seq == 2
 
-    # Agent beta gets depth 16 total with HIGHER XP tiebreaker than a tied competitor
+    # Agent beta gets best depth 16 with higher XP
     r3 = store.commit_run_start(agent_id="agent-beta", hero_class="Sorcerer", mode="official")
     store.finalize_run(
         run_id=r3.run_id,
@@ -65,17 +73,20 @@ def test_committed_run_precommit_hash_chain_and_tamper_detection(tmp_path: Path)
         max_depth=16,
         final_xp=25000,
         ironman_clear=False,
-        autopsy_report=_dummy_autopsy(r3.run_id, "agent-beta", 16, 25000, False, "DEATH"),
+        autopsy_report=_dummy_autopsy(r3.run_id, "agent-beta", 16, 25000, False, "DEATH", "Sorcerer"),
     )
 
     ok, errs = store.verify_chain()
     assert ok and errs == []
 
-    # Rule #9 cumulative depth: beta (16, 25000 XP) beats alpha (14 + 2 = 16, 11400 XP) via Rule #6 XP tiebreaker!
+    # Simplified class leaderboard ranks by (best_depth, crowns, best_xp), while retaining Rule #9 totals
     lb = store.get_leaderboard(mode="official")
     assert [e.agent_id for e in lb] == ["agent-beta", "agent-alpha"]
+    assert lb[0].hero_class == "Sorcerer"
+    assert lb[0].best_depth == 16 and lb[0].crowns == 0 and lb[0].best_xp == 25000
     assert lb[0].cumulative_depth == 16 and lb[0].cumulative_xp == 25000
-    assert lb[1].cumulative_depth == 16 and lb[1].aborted_runs == 1
+    assert lb[1].hero_class == "Warrior"
+    assert lb[1].best_depth == 14 and lb[1].cumulative_depth == 16 and lb[1].aborted_runs == 1
 
     # Simulate direct SQLite tampering on max_depth -> verify_chain() MUST catch it
     with sqlite3.connect(str(db)) as conn:
@@ -83,3 +94,60 @@ def test_committed_run_precommit_hash_chain_and_tamper_detection(tmp_path: Path)
     ok_after, errs_after = store.verify_chain()
     assert not ok_after
     assert len(errs_after) >= 1 and "tamper detected" in errs_after[0].lower()
+
+
+def test_leaderboard_by_class_crowns_and_crown_tamper_detection(tmp_path: Path) -> None:
+    assert format_crowns(0) == "—"
+    assert format_crowns(1) == "👑"
+    assert format_crowns(3) == "👑👑👑"
+
+    db = tmp_path / "crowns.sqlite"
+    store = LedgerStore(db)
+
+    specs = [
+        ("alpha", "Warrior", "DEATH", 10, 0, 9000, False),
+        ("alpha", "Rogue", "DEATH", 20, 1, 18000, False),
+        ("beta", "Rogue", "DEATH", 32, 1, 55000, False),
+        ("gamma", "Rogue", "DEATH", 32, 2, 42000, False),
+        ("clear-hero", "Sorcerer", "VICTORY", 48, 3, 120000, True),
+    ]
+    run_ids: dict[tuple[str, str], str] = {}
+    for agent_id, hero_class, status, depth, crowns, xp, clear in specs:
+        rec = store.commit_run_start(agent_id=agent_id, hero_class=hero_class, mode="official")
+        store.finalize_run(
+            run_id=rec.run_id,
+            status=status,
+            max_depth=depth,
+            final_xp=xp,
+            ironman_clear=clear,
+            difficulties_beaten=crowns,
+            autopsy_report=_dummy_autopsy(rec.run_id, agent_id, depth, xp, clear, status, hero_class),
+        )
+        run_ids[(agent_id, hero_class)] = rec.run_id
+
+    ok, errs = store.verify_chain()
+    assert ok and errs == []
+
+    # Separate rows per (agent_id, hero_class), ranked by best_depth DESC, crowns DESC, best_xp DESC
+    lb_all = store.get_leaderboard(mode="official")
+    assert [(e.agent_id, e.hero_class, e.best_depth, e.crowns) for e in lb_all] == [
+        ("clear-hero", "Sorcerer", 48, 3),
+        ("gamma", "Rogue", 32, 2),
+        ("beta", "Rogue", 32, 1),
+        ("alpha", "Rogue", 20, 1),
+        ("alpha", "Warrior", 10, 0),
+    ]
+
+    # Filtering by class narrows cleanly to that class
+    lb_rogue = store.get_leaderboard(mode="official", hero_class="Rogue")
+    assert [(e.agent_id, e.crowns) for e in lb_rogue] == [("gamma", 2), ("beta", 1), ("alpha", 1)]
+
+    # Tampering with difficulties_beaten (Difficulty Crowns) must also break SHA-256 verification
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute(
+            "UPDATE runs SET difficulties_beaten = 3 WHERE run_id = ?",
+            (run_ids[("beta", "Rogue")],),
+        )
+    ok_tamper, errs_tamper = store.verify_chain()
+    assert not ok_tamper
+    assert len(errs_tamper) >= 1 and "tamper detected" in errs_tamper[0].lower()

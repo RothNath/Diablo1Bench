@@ -107,53 +107,56 @@ def sanitize_frame(raw_frame: game_pb2.FrameUpdate) -> tuple[game_pb2.FrameUpdat
     py = local_player._py
     char_open = bool(sanitized.chrflag)
 
-    def visible(tx: int, ty: int) -> bool:
-        return is_tile_on_screen(px, py, tx, ty, char_panel_open=char_open)
-
     # 2. Strip off-screen triggers (specifically catches Server.cpp quest trigger 1029 leak)
-    kept_triggers = [t for t in sanitized.triggerData if visible(t.x, t.y)]
-    if len(kept_triggers) != len(sanitized.triggerData):
-        report.stripped_triggers = len(sanitized.triggerData) - len(kept_triggers)
-        del sanitized.triggerData[:]
-        sanitized.triggerData.extend(kept_triggers)
+    if sanitized.triggerData:
+        kept_triggers = [t for t in sanitized.triggerData if is_tile_on_screen(px, py, t.x, t.y, char_panel_open=char_open)]
+        if len(kept_triggers) != len(sanitized.triggerData):
+            report.stripped_triggers = len(sanitized.triggerData) - len(kept_triggers)
+            del sanitized.triggerData[:]
+            sanitized.triggerData.extend(kept_triggers)
 
     # 3. Strip off-screen monsters, objects, missiles, portals
-    kept_monsters = [m for m in sanitized.monsterData if visible(m.x, m.y)]
-    if len(kept_monsters) != len(sanitized.monsterData):
-        report.stripped_monsters = len(sanitized.monsterData) - len(kept_monsters)
-        del sanitized.monsterData[:]
-        sanitized.monsterData.extend(kept_monsters)
+    if sanitized.monsterData:
+        kept_monsters = [m for m in sanitized.monsterData if is_tile_on_screen(px, py, m.x, m.y, char_panel_open=char_open)]
+        if len(kept_monsters) != len(sanitized.monsterData):
+            report.stripped_monsters = len(sanitized.monsterData) - len(kept_monsters)
+            del sanitized.monsterData[:]
+            sanitized.monsterData.extend(kept_monsters)
 
-    kept_objects = [o for o in sanitized.objectData if visible(o.x, o.y)]
-    if len(kept_objects) != len(sanitized.objectData):
-        report.stripped_objects = len(sanitized.objectData) - len(kept_objects)
-        del sanitized.objectData[:]
-        sanitized.objectData.extend(kept_objects)
+    if sanitized.objectData:
+        kept_objects = [o for o in sanitized.objectData if is_tile_on_screen(px, py, o.x, o.y, char_panel_open=char_open)]
+        if len(kept_objects) != len(sanitized.objectData):
+            report.stripped_objects = len(sanitized.objectData) - len(kept_objects)
+            del sanitized.objectData[:]
+            sanitized.objectData.extend(kept_objects)
 
-    kept_missiles = [ms for ms in sanitized.missileData if visible(ms.x, ms.y)]
-    if len(kept_missiles) != len(sanitized.missileData):
-        report.stripped_missiles = len(sanitized.missileData) - len(kept_missiles)
-        del sanitized.missileData[:]
-        sanitized.missileData.extend(kept_missiles)
+    if sanitized.missileData:
+        kept_missiles = [ms for ms in sanitized.missileData if is_tile_on_screen(px, py, ms.x, ms.y, char_panel_open=char_open)]
+        if len(kept_missiles) != len(sanitized.missileData):
+            report.stripped_missiles = len(sanitized.missileData) - len(kept_missiles)
+            del sanitized.missileData[:]
+            sanitized.missileData.extend(kept_missiles)
 
-    kept_portals = [pt for pt in sanitized.portalData if visible(pt.x, pt.y)]
-    if len(kept_portals) != len(sanitized.portalData):
-        report.stripped_portals = len(sanitized.portalData) - len(kept_portals)
-        del sanitized.portalData[:]
-        sanitized.portalData.extend(kept_portals)
+    if sanitized.portalData:
+        kept_portals = [pt for pt in sanitized.portalData if is_tile_on_screen(px, py, pt.x, pt.y, char_panel_open=char_open)]
+        if len(kept_portals) != len(sanitized.portalData):
+            report.stripped_portals = len(sanitized.portalData) - len(kept_portals)
+            del sanitized.portalData[:]
+            sanitized.portalData.extend(kept_portals)
 
     # 4. Strip off-screen ground items & unreferenced itemData (emptyFillItemInfo leak)
     items_by_id = {it.ID: it for it in sanitized.itemData}
     visible_ground_ids: list[int] = []
-    for gid in sanitized.groundItemID:
-        it = items_by_id.get(gid)
-        if it is not None and visible(it._ix, it._iy):
-            visible_ground_ids.append(gid)
-        else:
-            report.stripped_ground_items += 1
-    if report.stripped_ground_items > 0:
-        del sanitized.groundItemID[:]
-        sanitized.groundItemID.extend(visible_ground_ids)
+    if sanitized.groundItemID:
+        for gid in sanitized.groundItemID:
+            it = items_by_id.get(gid)
+            if it is not None and is_tile_on_screen(px, py, it._ix, it._iy, char_panel_open=char_open):
+                visible_ground_ids.append(gid)
+            else:
+                report.stripped_ground_items += 1
+        if report.stripped_ground_items > 0:
+            del sanitized.groundItemID[:]
+            sanitized.groundItemID.extend(visible_ground_ids)
 
     allowed_item_ids: set[int] = set(visible_ground_ids)
     allowed_item_ids.update(sanitized.storeItems)

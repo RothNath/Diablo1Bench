@@ -91,6 +91,10 @@ class IronmanEnforcer:
     def ironman_clear(self) -> bool:
         return self.phase == IronmanPhase.VICTORY
 
+    @property
+    def difficulties_beaten(self) -> int:
+        return len(self.diablo_killed_difficulties)
+
     def _dq(
         self,
         rule_id: int,

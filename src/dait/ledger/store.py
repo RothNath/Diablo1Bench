@@ -1,4 +1,4 @@
-"""SQLite append-only Committed-Run Ledger with SHA-256 hash chaining & Rule #9 scoring."""
+"""SQLite append-only Committed-Run Ledger with SHA-256 hash chaining & Class Crown Leaderboard."""
 
 from __future__ import annotations
 
@@ -16,6 +16,12 @@ from dait.telemetry.models import AutopsyReport
 GENESIS_HASH = "0" * 64
 
 
+def format_crowns(crowns: int) -> str:
+    """Format difficulty crowns (1 crown per difficulty beaten: Normal, Nightmare, Hell)."""
+    n = max(0, min(3, int(crowns)))
+    return "👑" * n if n > 0 else "—"
+
+
 class RunRecord(BaseModel):
     run_id: str
     agent_id: str
@@ -28,6 +34,7 @@ class RunRecord(BaseModel):
     max_depth: int = 0
     final_xp: int = 0
     ironman_clear: bool = False
+    difficulties_beaten: int = 0
 
 
 class RunReceipt(RunRecord):
@@ -47,20 +54,20 @@ class LeaderboardEntry(BaseModel):
     rank: int
     agent_id: str
     agent_version: str
+    hero_class: str
+    best_depth: int
+    crowns: int
+    best_xp: int
     total_runs: int
     cumulative_depth: int
     cumulative_xp: int
-    avg_depth: float
-    best_depth: int
     clears: int
     disqualifications: int
     aborted_runs: int
-    avg_cah: float
-    avg_strategic_drift: float
 
 
 class LedgerStore:
-    """Tamper-evident committed-run ledger enforcing Rules #6 and #9."""
+    """Tamper-evident committed-run ledger with class-based depth & crown rankings."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -68,13 +75,15 @@ class LedgerStore:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
         return conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS runs (
@@ -92,6 +101,7 @@ class LedgerStore:
                     max_depth INTEGER NOT NULL DEFAULT 0,
                     final_xp INTEGER NOT NULL DEFAULT 0,
                     ironman_clear INTEGER NOT NULL DEFAULT 0,
+                    difficulties_beaten INTEGER NOT NULL DEFAULT 0,
                     proximate_cause TEXT NOT NULL DEFAULT '',
                     credit_assignment_horizon INTEGER NOT NULL DEFAULT 0,
                     strategic_drift_score REAL NOT NULL DEFAULT 0.0,
@@ -115,6 +125,9 @@ class LedgerStore:
                 );
                 """
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "difficulties_beaten" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN difficulties_beaten INTEGER NOT NULL DEFAULT 0")
 
     @staticmethod
     def _now_iso() -> str:
@@ -155,6 +168,7 @@ class LedgerStore:
         max_depth: int,
         final_xp: int,
         ironman_clear: bool,
+        difficulties_beaten: int,
         proximate_cause: str,
         credit_assignment_horizon: int,
         strategic_drift_score: float,
@@ -166,6 +180,7 @@ class LedgerStore:
             "agent_version": agent_version,
             "autopsy_json": autopsy_json,
             "credit_assignment_horizon": int(credit_assignment_horizon),
+            "difficulties_beaten": int(difficulties_beaten),
             "engine_version": engine_version,
             "final_xp": int(final_xp),
             "finalized_at": finalized_at,
@@ -197,13 +212,16 @@ class LedgerStore:
         """Commit a run BEFORE Frame 0 is delivered to prevent seed cherry-picking."""
         rid = run_id or f"run-{uuid.uuid4().hex[:12]}"
         started_at = self._now_iso()
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO runs (
                     run_id, agent_id, agent_version, hero_class, engine_version,
-                    mode, seed_attestation, started_at, status, max_depth, final_xp, ironman_clear
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 0, 0, 0)
+                    mode, seed_attestation, started_at, status, max_depth, final_xp,
+                    ironman_clear, difficulties_beaten
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 0, 0, 0, 0)
                 """,
                 (rid, agent_id, agent_version, hero_class, engine_version, mode, seed_attestation, started_at),
             )
@@ -214,6 +232,13 @@ class LedgerStore:
                 """,
                 (rid, started_at),
             )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
         return RunRecord(
             run_id=rid,
             agent_id=agent_id,
@@ -226,6 +251,7 @@ class LedgerStore:
             max_depth=0,
             final_xp=0,
             ironman_clear=False,
+            difficulties_beaten=0,
         )
 
     def finalize_run(
@@ -236,6 +262,7 @@ class LedgerStore:
         max_depth: int,
         final_xp: int,
         ironman_clear: bool,
+        difficulties_beaten: int = 0,
         autopsy_report: AutopsyReport | None = None,
         telemetry_path: str | Path | None = None,
         hero_class: str | None = None,
@@ -253,7 +280,14 @@ class LedgerStore:
         tpath_str = str(telemetry_path) if telemetry_path is not None else None
         t_sha = self._file_sha256(telemetry_path)
 
-        with self._connect() as conn:
+        effective_crowns = max(
+            int(difficulties_beaten),
+            3 if ironman_clear else (2 if max_depth > 32 else (1 if max_depth > 16 else 0)),
+        )
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown run_id={run_id}")
@@ -282,6 +316,7 @@ class LedgerStore:
                 max_depth=max_depth,
                 final_xp=final_xp,
                 ironman_clear=ironman_clear,
+                difficulties_beaten=effective_crowns,
                 proximate_cause=proximate,
                 credit_assignment_horizon=cah,
                 strategic_drift_score=drift,
@@ -299,6 +334,7 @@ class LedgerStore:
                     max_depth = ?,
                     final_xp = ?,
                     ironman_clear = ?,
+                    difficulties_beaten = ?,
                     proximate_cause = ?,
                     credit_assignment_horizon = ?,
                     strategic_drift_score = ?,
@@ -317,6 +353,7 @@ class LedgerStore:
                     int(max_depth),
                     int(final_xp),
                     1 if ironman_clear else 0,
+                    effective_crowns,
                     proximate,
                     int(cah),
                     round(float(drift), 6),
@@ -337,6 +374,7 @@ class LedgerStore:
                 """,
                 (finalized_at, status, run_id),
             )
+            conn.execute("COMMIT")
 
             return RunReceipt(
                 run_id=run_id,
@@ -351,6 +389,7 @@ class LedgerStore:
                 max_depth=int(max_depth),
                 final_xp=int(final_xp),
                 ironman_clear=ironman_clear,
+                difficulties_beaten=effective_crowns,
                 proximate_cause=proximate,
                 credit_assignment_horizon=int(cah),
                 strategic_drift_score=round(float(drift), 6),
@@ -361,6 +400,11 @@ class LedgerStore:
                 prev_receipt_hash=prev_hash,
                 receipt_sha256=receipt_hash,
             )
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def verify_chain(self) -> tuple[bool, list[str]]:
         """Verify SHA-256 hash chain across all finalized run receipts."""
@@ -397,6 +441,7 @@ class LedgerStore:
                 max_depth=int(row["max_depth"]),
                 final_xp=int(row["final_xp"]),
                 ironman_clear=bool(row["ironman_clear"]),
+                difficulties_beaten=int(row["difficulties_beaten"]),
                 proximate_cause=row["proximate_cause"],
                 credit_assignment_horizon=int(row["credit_assignment_horizon"]),
                 strategic_drift_score=float(row["strategic_drift_score"]),
@@ -438,6 +483,7 @@ class LedgerStore:
             max_depth=int(row["max_depth"]),
             final_xp=int(row["final_xp"]),
             ironman_clear=bool(row["ironman_clear"]),
+            difficulties_beaten=int(row["difficulties_beaten"]),
         )
 
     def list_runs(self, *, mode: str | None = None, limit: int = 100) -> list[RunReceipt]:
@@ -467,6 +513,7 @@ class LedgerStore:
             max_depth=int(row["max_depth"]),
             final_xp=int(row["final_xp"]),
             ironman_clear=bool(row["ironman_clear"]),
+            difficulties_beaten=int(row["difficulties_beaten"]),
             proximate_cause=row["proximate_cause"],
             credit_assignment_horizon=int(row["credit_assignment_horizon"]),
             strategic_drift_score=float(row["strategic_drift_score"]),
@@ -478,31 +525,41 @@ class LedgerStore:
             receipt_sha256=row["receipt_sha256"],
         )
 
-    def get_leaderboard(self, *, mode: str | None = "official") -> list[LeaderboardEntry]:
-        """Compute Rule #9 Cumulative Tournament Scoring (Depth sum + Rule #6 XP tiebreaker)."""
-        query = """
+    def get_leaderboard(
+        self,
+        *,
+        mode: str | None = "official",
+        hero_class: str | None = None,
+    ) -> list[LeaderboardEntry]:
+        """Rank agents by best depth reached per class, with Difficulty Crowns and XP tiebreaker."""
+        clauses: list[str] = []
+        params: list = []
+        if mode is not None:
+            clauses.append("mode = ?")
+            params.append(mode)
+        if hero_class is not None and hero_class.lower() != "all":
+            clauses.append("LOWER(hero_class) = LOWER(?)")
+            params.append(hero_class)
+
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        query = f"""
             SELECT
                 agent_id,
                 MAX(agent_version) AS agent_version,
+                hero_class,
+                MAX(max_depth) AS best_depth,
+                MAX(difficulties_beaten) AS crowns,
+                MAX(final_xp) AS best_xp,
                 COUNT(*) AS total_runs,
                 SUM(max_depth) AS cumulative_depth,
                 SUM(final_xp) AS cumulative_xp,
-                AVG(max_depth) AS avg_depth,
-                MAX(max_depth) AS best_depth,
                 SUM(CASE WHEN ironman_clear = 1 THEN 1 ELSE 0 END) AS clears,
                 SUM(CASE WHEN status = 'DISQUALIFIED' THEN 1 ELSE 0 END) AS disqualifications,
-                SUM(CASE WHEN status IN ('ABORTED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS aborted_runs,
-                AVG(credit_assignment_horizon) AS avg_cah,
-                AVG(strategic_drift_score) AS avg_strategic_drift
+                SUM(CASE WHEN status IN ('ABORTED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS aborted_runs
             FROM runs
-        """
-        params: list = []
-        if mode is not None:
-            query += " WHERE mode = ?"
-            params.append(mode)
-        query += """
-            GROUP BY agent_id
-            ORDER BY cumulative_depth DESC, cumulative_xp DESC, clears DESC, disqualifications ASC, agent_id ASC
+            {where_sql}
+            GROUP BY agent_id, hero_class
+            ORDER BY best_depth DESC, crowns DESC, best_xp DESC, cumulative_depth DESC, agent_id ASC, hero_class ASC
         """
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
@@ -514,16 +571,16 @@ class LedgerStore:
                     rank=idx,
                     agent_id=row["agent_id"],
                     agent_version=row["agent_version"],
+                    hero_class=row["hero_class"],
+                    best_depth=int(row["best_depth"] or 0),
+                    crowns=int(row["crowns"] or 0),
+                    best_xp=int(row["best_xp"] or 0),
                     total_runs=int(row["total_runs"]),
                     cumulative_depth=int(row["cumulative_depth"] or 0),
                     cumulative_xp=int(row["cumulative_xp"] or 0),
-                    avg_depth=round(float(row["avg_depth"] or 0.0), 2),
-                    best_depth=int(row["best_depth"] or 0),
                     clears=int(row["clears"] or 0),
                     disqualifications=int(row["disqualifications"] or 0),
                     aborted_runs=int(row["aborted_runs"] or 0),
-                    avg_cah=round(float(row["avg_cah"] or 0.0), 2),
-                    avg_strategic_drift=round(float(row["avg_strategic_drift"] or 0.0), 4),
                 )
             )
         return entries

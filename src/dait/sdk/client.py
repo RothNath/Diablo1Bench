@@ -215,6 +215,13 @@ class DAPIClient:
 
     async def connect(self, host: str, port: int) -> None:
         self._reader, self._writer = await asyncio.open_connection(host, port)
+        sock = self._writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                import socket as _sock
+                sock.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
+            except OSError:
+                pass
 
     async def close(self) -> None:
         if self._writer is not None:

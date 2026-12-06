@@ -180,6 +180,12 @@ class EpsilonResourceManager:
                     return cmd_skill_repair(weapon.ID)
                 needs_swap = True
 
+        def _weapon_score(it: data_pb2.ItemData) -> float:
+            s = (it._iMinDam + it._iMaxDam) / 2.0 + max(0, it._iPLToHit) * 0.25 + min(30, max(0, it._iDurability)) * 0.1
+            if it._itype == ItemType.BOW and p._pClass == HeroClass.ROGUE:
+                s += 8.0
+            return s
+
         # Find best non-cursed identified weapon in InvList (or unidentified ONLY if current weapon is broken/missing)
         best_backup: data_pb2.ItemData | None = None
         best_score = -1e9
@@ -198,9 +204,7 @@ class EpsilonResourceManager:
                 continue
             if cand._iMinStr > p._pStrength or cand._iMinDex > p._pDexterity or cand._iMinMag > p._pMagic:
                 continue
-            score = (cand._iMinDam + cand._iMaxDam) / 2.0 + cand._iPLToHit * 0.25 + cand._iDurability * 0.1
-            if cand._itype == ItemType.BOW and p._pClass == HeroClass.ROGUE:
-                score += 8.0
+            score = _weapon_score(cand)
             if score > best_score:
                 best_score = score
                 best_backup = cand
@@ -208,7 +212,7 @@ class EpsilonResourceManager:
         if best_backup is not None:
             cur_score = -1.0
             if weapon is not None and (weapon._iMaxDur == DUR_INDESTRUCTIBLE or weapon._iDurability > 0):
-                cur_score = (weapon._iMinDam + weapon._iMaxDam) / 2.0 + max(0, weapon._iPLToHit) * 0.25
+                cur_score = _weapon_score(weapon)
             if needs_swap or (best_backup._iIdentified and best_score > cur_score + 2.5):
                 self._queue_equip_swap(frame, best_backup.ID, EquipSlot.LEFTHAND, p.InvList)
                 return self.pending_actions.popleft()
