@@ -69,6 +69,8 @@ dait proxy \
   --config-ini docker/official_diablo.ini \
   --server-tps 100 \
   --tick-stride 1 \
+  --capture-display :99 \
+  --capture-format webm \
   --stall-max-seconds 300 \
   --stall-max-ticks 6000 \
   --max-run-wall-seconds 10800 \
@@ -79,4 +81,18 @@ dait proxy \
 
 > **Note on DevilutionX `--server-tps` cap (`<= 255`):** In upstream DevilutionX (`Source/multi.h`), `sgGameInitInfo.nTickRate` is stored as `uint8_t` (`gnTickDelay = 1000 / nTickRate`). Values above `255` wrap modulo `256`, and `1024` (`0 mod 256`) causes division-by-zero (`SIGFPE`). `dait proxy` validates `--server-tps` in `[1, 255]` (`255` yields `gnTickDelay = 3 ms`) while keeping client `SetFPS` commands blocked in Official mode.
 
-Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame is validated against Rules #1–#11 (including item provenance, single-session town locks/caps, and cross-difficulty state hashes), sanitized for strict Fog-of-War & unidentified item compliance, profiled (`timing_profile.json`), attested (`attestation.json`), and logged to `telemetry.jsonl`, `death_snapshot.json` (on death), `autopsy.html`, and `replay.dait.gz`.
+Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame is validated against Rules #1–#11 (including item provenance, single-session town locks/caps, and cross-difficulty state hashes), sanitized for strict Fog-of-War & unidentified item compliance, profiled (`timing_profile.json`), attested (`attestation.json`), and logged to `telemetry.jsonl`, `death_snapshot.json` (on death), `death_clip.webm` (when `--capture-display` is enabled), `autopsy.html`, and `replay.dait.gz`.
+
+---
+
+## 4. Live `/dev/shm` Death Video Capture & Interactive Leaderboard Viewer
+
+To capture playable `640x480 @ 20 FPS` death clips (`30s` pre-death + `3s` post-death, `< 2 MB`) without touching DevilutionX or buffering uncompressed frames in Python:
+
+1. Run DevilutionX inside a 24-bit virtual Xvfb framebuffer (`Xvfb :99 -screen 0 640x480x24 -nolisten tcp` with `DISPLAY=:99 SDL_AUDIODRIVER=dummy`).
+2. Pass `--capture-display :99` (plus optional `--capture-format webm|mp4`, `--capture-segment-time 10`, `--capture-segment-wrap 5`, `--capture-post-death-seconds 3.0`, `--capture-shm-dir /dev/shm/dait_clips`) to `dait proxy`.
+3. Export an interactive leaderboard where clicking any **Official Run Death** opens a modal with both the death clip and the pre-death inventory/equipment Morgue Snapshot:
+
+```bash
+dait leaderboard --db runs/official/ledger.sqlite --mode official --verify --html runs/official/leaderboard.html --embed-clips
+```

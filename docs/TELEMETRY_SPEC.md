@@ -35,13 +35,14 @@ Every evaluated run writes a newline-delimited JSON stream of `DecayEvent` recor
 
 ---
 
-## 3. Death Inventory "Morgue Snapshot" (`death_snapshot.json`)
+## 3. Death Inventory "Morgue Snapshot" (`death_snapshot.json`) & Death Clip (`death_clip.{webm,mp4}`)
 
 Because DevilutionX Multiplayer death (`PM_DEATH`) immediately drops equipped gear onto the floor and halves player gold, `IronmanEvaluatorProxy` maintains a rolling pre-sanitized `last_alive_frame` reference (the latest tick with `raw_to_display_hp(_pHitPoints) > 0` and `_pmode != PM_DEATH`):
 
 - **Captured Payload (`DeathSnapshot`):** Equipped `InvBody` gear + durability/max durability, 10×4 `InvList` + `InvGrid` occupancy, 8-slot `SpdList` belt, `HoldItem`, pre-death gold, spell levels (`_pSplLvl`), Magic/Fire/Lightning resistances, stats, base vs. current `MaxHP`/`MaxMana` (exposing cumulative *Black Death* drain), and true affixes + `_iIName` + `cursed` status of any unidentified items stripped from `agent_net`.
 - **Bounded Serialization (`< 15 KB`):** `serialize_death_snapshot_json()` enforces `MAX_DEATH_SNAPSHOT_BYTES = 15360` via progressive compaction tiers while preserving equipped gear durability/affixes and item counts.
-- **Tamper Evidence & Rendering:** `death_snapshot_path` and `death_snapshot_sha256` are sealed into the SQLite `RunReceipt` hash chain (`LedgerStore.verify_chain()`) and rendered interactively in both `autopsy.html` and the expandable **Inspect Morgue** drawer on `leaderboard.html`.
+- **Live `/dev/shm` Death Video Clip (`death_clip.webm` / `death_clip.mp4`):** When `--capture-display` is configured, `ffmpeg` continuously captures `640x480 @ 20 FPS` MPEG-TS segments inside `/dev/shm` (`-segment_time 10 -segment_wrap 5`). On authentic `DEATH`, the proxy resets server speed to `20 FPS` for `capture_post_death_seconds` (`3.0s`), stitches and encodes the final `30s + 3s` clip (`< 2 MB`), seals `death_clip_sha256` alongside `death_snapshot_sha256` in `LedgerStore`, and cleans up `/dev/shm` unconditionally. Non-`DEATH` terminations discard ring segments immediately.
+- **Interactive Leaderboard & Autopsy Views:** `dait leaderboard --html ... [--embed-clips]` renders clickable **Official Run Deaths** cards, podium shortcuts, and table rows that open an interactive modal featuring the `<video>` death clip and the **Inventory & Equipment at Time of Death** view (with tail-frame recovery from `replay.dait.gz` when inspecting legacy `DEATH` runs recorded without `death_snapshot.json`). Passing `--embed-clips` base64-embeds clips into a single portable HTML artifact.
 
 ---
 

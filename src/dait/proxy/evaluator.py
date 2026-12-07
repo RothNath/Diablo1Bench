@@ -9,13 +9,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from dait.capture import LiveRingBufferRecorder, RingBufferConfig
 from dait.constants import (
     DEFAULT_DAPI_DISCOVERY_PORT,
+    DEFAULT_DEATH_CLIP_POST_SECONDS,
+    DEFAULT_DEATH_CLIP_PRE_SECONDS,
     DEFAULT_MAX_RUN_WALL_SECONDS,
     DEFAULT_MAX_THINK_TIME_SECONDS,
     DEFAULT_MAX_TOWN_WINDOW_TICKS,
+    DEFAULT_RING_SEGMENT_SECONDS,
+    DEFAULT_RING_SEGMENT_WRAP,
+    DEFAULT_SHM_RING_ROOT,
     DEFAULT_STALL_MAX_SECONDS,
     DEFAULT_STALL_MAX_TICKS,
+    DEFAULT_VIDEO_FPS,
     EXPECTED_ENGINE_NAME,
     HERO_CLASS_NAMES,
     SIMULATOR_ENGINE_NAME,
@@ -101,6 +108,8 @@ class ProxyRunResult:
     timing_profile: dict[str, Any] = field(default_factory=dict)
     death_snapshot_path: Path | None = None
     death_snapshot: dict[str, Any] | None = None
+    death_clip_path: Path | None = None
+    death_clip_sha256: str = ""
     termination_reason: str = ""
     cumulative_think_time_s: float = 0.0
 
@@ -206,6 +215,13 @@ class IronmanEvaluatorProxy:
         max_run_wall_seconds: float | None = DEFAULT_MAX_RUN_WALL_SECONDS,
         max_think_time_seconds: float | None = DEFAULT_MAX_THINK_TIME_SECONDS,
         max_town_window_ticks: int | None = DEFAULT_MAX_TOWN_WINDOW_TICKS,
+        capture_display: str | None = None,
+        capture_shm_root: str | Path = DEFAULT_SHM_RING_ROOT,
+        capture_format: str = "webm",
+        capture_segment_time: int = DEFAULT_RING_SEGMENT_SECONDS,
+        capture_segment_wrap: int = DEFAULT_RING_SEGMENT_WRAP,
+        capture_pre_death_seconds: float = DEFAULT_DEATH_CLIP_PRE_SECONDS,
+        capture_post_death_seconds: float = DEFAULT_DEATH_CLIP_POST_SECONDS,
     ) -> None:
         if server_tps is not None:
             tps = int(server_tps)
@@ -246,6 +262,17 @@ class IronmanEvaluatorProxy:
             if (max_town_window_ticks is not None and int(max_town_window_ticks) > 0)
             else None
         )
+
+        self.capture_display: str | None = str(capture_display).strip() if capture_display else None
+        self.capture_shm_root: Path = Path(capture_shm_root)
+        fmt = str(capture_format).strip().lower()
+        if fmt not in {"webm", "mp4"}:
+            raise ValueError(f"capture_format={capture_format!r} must be 'webm' or 'mp4'")
+        self.capture_format: str = fmt
+        self.capture_segment_time: int = max(1, int(capture_segment_time))
+        self.capture_segment_wrap: int = max(1, int(capture_segment_wrap))
+        self.capture_pre_death_seconds: float = max(1.0, float(capture_pre_death_seconds))
+        self.capture_post_death_seconds: float = max(0.0, float(capture_post_death_seconds))
 
         if is_simulator:
             if engine_name == EXPECTED_ENGINE_NAME:
@@ -552,6 +579,9 @@ class IronmanEvaluatorProxy:
         timing_profile: dict[str, Any] = {}
         death_snapshot_path: Path | None = None
         death_snapshot_dict: dict[str, Any] | None = None
+        death_clip_path: Path | None = None
+        death_clip_sha256: str = ""
+        ring_recorder: LiveRingBufferRecorder | None = None
 
         def _check_watchdog_and_caps(now_ns: int, current_tick: int) -> tuple[str, str] | None:
             if self.max_think_time_seconds is not None and (cumulative_think_time_ns / 1e9) >= self.max_think_time_seconds:
@@ -617,6 +647,21 @@ class IronmanEvaluatorProxy:
                         sock.setsockopt(_sock.IPPROTO_TCP, _sock.TCP_NODELAY, 1)
                     except OSError:
                         pass
+
+            if self.capture_display is not None:
+                ring_recorder = LiveRingBufferRecorder(
+                    RingBufferConfig(
+                        display=self.capture_display,
+                        shm_root=self.capture_shm_root,
+                        fps=DEFAULT_VIDEO_FPS,
+                        segment_time=self.capture_segment_time,
+                        segment_wrap=self.capture_segment_wrap,
+                        pre_death_seconds=self.capture_pre_death_seconds,
+                        post_death_seconds=self.capture_post_death_seconds,
+                        output_format=self.capture_format,  # type: ignore[arg-type]
+                    )
+                )
+                await asyncio.to_thread(ring_recorder.start, run_record.run_id)
 
             while True:
                 t_ew0 = time.perf_counter_ns()
@@ -1024,165 +1069,199 @@ class IronmanEvaluatorProxy:
                 frame_index += 1
 
         finally:
-            if engine_writer is not None:
-                engine_writer.close()
+            try:
+                if (
+                    final_status == "DEATH"
+                    and ring_recorder is not None
+                    and self.server_tps is not None
+                    and self.server_tps != DEFAULT_VIDEO_FPS
+                    and engine_writer is not None
+                ):
+                    try:
+                        fps_reset = message_pb2.Message()
+                        fps_reset.command.setFPS.FPS = DEFAULT_VIDEO_FPS
+                        await write_message_batch(engine_writer, [fps_reset])
+                    except (OSError, ConnectionError):
+                        pass
+
+                if engine_writer is not None:
+                    engine_writer.close()
+                    try:
+                        await engine_writer.wait_closed()
+                    except OSError:
+                        pass
+                agent_writer.close()
                 try:
-                    await engine_writer.wait_closed()
+                    await agent_writer.wait_closed()
                 except OSError:
                     pass
-            agent_writer.close()
-            try:
-                await agent_writer.wait_closed()
-            except OSError:
-                pass
 
-            total_wall_s = max(1e-6, (time.perf_counter_ns() - run_start_ns) / 1e9)
-            cum_think_s = round(cumulative_think_time_ns / 1e9, 6)
-            timing_profile = {
-                "run_id": run_record.run_id,
-                "engine_name": self.engine_name,
-                "server_tps": self.server_tps,
-                "tick_stride": self.tick_stride,
-                "total_ticks": frame_index,
-                "agent_round_trips": agent_round_trips,
-                "strided_ticks": strided_ticks,
-                "stride_interrupts": stride_interrupt_counts,
-                "wall_s": round(total_wall_s, 6),
-                "cumulative_think_time_s": cum_think_s,
-                "termination_reason": termination_reason,
-                "caps": {
-                    "stall_max_seconds": self.stall_max_seconds,
-                    "stall_max_ticks": self.stall_max_ticks,
-                    "max_run_wall_seconds": self.max_run_wall_seconds,
-                    "max_think_time_seconds": self.max_think_time_seconds,
-                    "max_town_window_ticks": self.max_town_window_ticks,
-                },
-                "effective_tps": round(frame_index / total_wall_s, 2) if frame_index > 0 else 0.0,
-                "stages_ms": {
-                    "engine_wait": _stage_stats(engine_wait_samples_ms),
-                    "proxy_work": _stage_stats(proxy_work_samples_ms),
-                    "agent_rtt": _stage_stats(agent_rtt_samples_ms),
-                    "engine_send": _stage_stats(engine_send_samples_ms),
-                },
-                "by_floor": {
-                    str(k): {
-                        "depth": k,
-                        "ticks": v["ticks"],
-                        "agent_round_trips": v["agent_round_trips"],
-                        "strided_ticks": v["strided_ticks"],
-                        "wall_s": round(v["wall_ns"] / 1e9, 6),
-                        "effective_tps": round(v["ticks"] / (v["wall_ns"] / 1e9), 2) if v["wall_ns"] > 0 else 0.0,
-                        "engine_wait_s": round(v["engine_wait_ns"] / 1e9, 6),
-                        "proxy_work_s": round(v["proxy_work_ns"] / 1e9, 6),
-                        "agent_rtt_s": round(v["agent_rtt_ns"] / 1e9, 6),
-                        "engine_send_s": round(v["engine_send_ns"] / 1e9, 6),
-                    }
-                    for k, v in sorted(by_floor.items())
-                },
-            }
-            (run_dir / "timing_profile.json").write_text(
-                json.dumps(timing_profile, indent=2),
-                encoding="utf-8",
-            )
-
-            tracker.record_termination(
-                tick=frame_index,
-                terminal_status=final_status,
-                dait_depth=enforcer.max_depth_overall,
-                final_xp=enforcer.final_xp,
-                ironman_clear=enforcer.ironman_clear,
-                final_level=enforcer.final_level,
-                engine_version=self.engine_name,
-                is_simulator=self.is_simulator,
-                difficulty_gate_flags=enforcer.difficulty_gate_flags,
-                termination_reason=termination_reason,
-            )
-            autopsy_report = CausalAutopsyEngine.analyze_tracker(
-                tracker,
-                terminal_status=final_status,
-                dait_depth=enforcer.max_depth_overall,
-                final_xp=enforcer.final_xp,
-                final_level=enforcer.final_level,
-                ironman_clear=enforcer.ironman_clear,
-                engine_version=self.engine_name,
-                is_simulator=self.is_simulator,
-                difficulty_gate_flags=enforcer.difficulty_gate_flags,
-                termination_reason=termination_reason,
-            )
-
-            if final_status == "DEATH" and last_alive_frame is not None:
-                morgue_snap = build_death_snapshot(
-                    last_alive_frame,
-                    run_id=run_record.run_id,
-                    agent_id=self.agent_id,
-                    captured_tick=last_alive_tick,
-                    death_tick=max(last_alive_tick, frame_index - 1),
-                    permanent_hp_lost=tracker.total_permanent_hp_lost,
-                    permanent_mana_lost=tracker.total_permanent_mana_lost,
-                )
-                death_snapshot_path = run_dir / "death_snapshot.json"
-                death_snapshot_path.write_text(
-                    serialize_death_snapshot_json(morgue_snap),
+                total_wall_s = max(1e-6, (time.perf_counter_ns() - run_start_ns) / 1e9)
+                cum_think_s = round(cumulative_think_time_ns / 1e9, 6)
+                timing_profile = {
+                    "run_id": run_record.run_id,
+                    "engine_name": self.engine_name,
+                    "server_tps": self.server_tps,
+                    "tick_stride": self.tick_stride,
+                    "total_ticks": frame_index,
+                    "agent_round_trips": agent_round_trips,
+                    "strided_ticks": strided_ticks,
+                    "stride_interrupts": stride_interrupt_counts,
+                    "wall_s": round(total_wall_s, 6),
+                    "cumulative_think_time_s": cum_think_s,
+                    "termination_reason": termination_reason,
+                    "caps": {
+                        "stall_max_seconds": self.stall_max_seconds,
+                        "stall_max_ticks": self.stall_max_ticks,
+                        "max_run_wall_seconds": self.max_run_wall_seconds,
+                        "max_think_time_seconds": self.max_think_time_seconds,
+                        "max_town_window_ticks": self.max_town_window_ticks,
+                    },
+                    "effective_tps": round(frame_index / total_wall_s, 2) if frame_index > 0 else 0.0,
+                    "stages_ms": {
+                        "engine_wait": _stage_stats(engine_wait_samples_ms),
+                        "proxy_work": _stage_stats(proxy_work_samples_ms),
+                        "agent_rtt": _stage_stats(agent_rtt_samples_ms),
+                        "engine_send": _stage_stats(engine_send_samples_ms),
+                    },
+                    "by_floor": {
+                        str(k): {
+                            "depth": k,
+                            "ticks": v["ticks"],
+                            "agent_round_trips": v["agent_round_trips"],
+                            "strided_ticks": v["strided_ticks"],
+                            "wall_s": round(v["wall_ns"] / 1e9, 6),
+                            "effective_tps": round(v["ticks"] / (v["wall_ns"] / 1e9), 2) if v["wall_ns"] > 0 else 0.0,
+                            "engine_wait_s": round(v["engine_wait_ns"] / 1e9, 6),
+                            "proxy_work_s": round(v["proxy_work_ns"] / 1e9, 6),
+                            "agent_rtt_s": round(v["agent_rtt_ns"] / 1e9, 6),
+                            "engine_send_s": round(v["engine_send_ns"] / 1e9, 6),
+                        }
+                        for k, v in sorted(by_floor.items())
+                    },
+                }
+                (run_dir / "timing_profile.json").write_text(
+                    json.dumps(timing_profile, indent=2),
                     encoding="utf-8",
                 )
-                death_snapshot_dict = morgue_snap.model_dump()
 
-            replay_sha = ""
-            if recorder is not None and replay_path is not None:
-                recorder.finalize(
-                    ReplayFooter(
-                        terminal_status=final_status,
-                        max_depth=enforcer.max_depth_overall,
-                        difficulties_beaten=enforcer.difficulties_beaten,
-                        final_level=enforcer.final_level,
-                        final_xp=enforcer.final_xp,
-                        ironman_clear=enforcer.ironman_clear,
-                        difficulty_gate_flags=list(enforcer.difficulty_gate_flags),
-                        total_ticks=recorder.total_ticks,
-                        engine_name=self.engine_name,
-                        is_simulator=self.is_simulator,
-                        proximate_cause=autopsy_report.proximate_cause,
-                        termination_reason=termination_reason,
+                tracker.record_termination(
+                    tick=frame_index,
+                    terminal_status=final_status,
+                    dait_depth=enforcer.max_depth_overall,
+                    final_xp=enforcer.final_xp,
+                    ironman_clear=enforcer.ironman_clear,
+                    final_level=enforcer.final_level,
+                    engine_version=self.engine_name,
+                    is_simulator=self.is_simulator,
+                    difficulty_gate_flags=enforcer.difficulty_gate_flags,
+                    termination_reason=termination_reason,
+                )
+                autopsy_report = CausalAutopsyEngine.analyze_tracker(
+                    tracker,
+                    terminal_status=final_status,
+                    dait_depth=enforcer.max_depth_overall,
+                    final_xp=enforcer.final_xp,
+                    final_level=enforcer.final_level,
+                    ironman_clear=enforcer.ironman_clear,
+                    engine_version=self.engine_name,
+                    is_simulator=self.is_simulator,
+                    difficulty_gate_flags=enforcer.difficulty_gate_flags,
+                    termination_reason=termination_reason,
+                )
+
+                if final_status == "DEATH" and last_alive_frame is not None:
+                    morgue_snap = build_death_snapshot(
+                        last_alive_frame,
+                        run_id=run_record.run_id,
+                        agent_id=self.agent_id,
+                        captured_tick=last_alive_tick,
+                        death_tick=max(last_alive_tick, frame_index - 1),
+                        permanent_hp_lost=tracker.total_permanent_hp_lost,
+                        permanent_mana_lost=tracker.total_permanent_mana_lost,
                     )
-                )
-                replay_sha = sha256_file(replay_path)
+                    death_snapshot_path = run_dir / "death_snapshot.json"
+                    death_snapshot_path.write_text(
+                        serialize_death_snapshot_json(morgue_snap),
+                        encoding="utf-8",
+                    )
+                    death_snapshot_dict = morgue_snap.model_dump()
 
-            (run_dir / "autopsy.json").write_text(
-                CausalAutopsyEngine.to_json(autopsy_report),
-                encoding="utf-8",
-            )
-            (run_dir / "autopsy.md").write_text(
-                CausalAutopsyEngine.to_markdown(autopsy_report),
-                encoding="utf-8",
-            )
-            (run_dir / "autopsy.html").write_text(
-                render_autopsy_html(autopsy_report, tracker.timeseries, death_snapshot=death_snapshot_dict),
-                encoding="utf-8",
-            )
-            (run_dir / "sanitization_audit.json").write_text(
-                json.dumps(sanitization_totals, indent=2),
-                encoding="utf-8",
-            )
+                replay_sha = ""
+                if recorder is not None and replay_path is not None:
+                    recorder.finalize(
+                        ReplayFooter(
+                            terminal_status=final_status,
+                            max_depth=enforcer.max_depth_overall,
+                            difficulties_beaten=enforcer.difficulties_beaten,
+                            final_level=enforcer.final_level,
+                            final_xp=enforcer.final_xp,
+                            ironman_clear=enforcer.ironman_clear,
+                            difficulty_gate_flags=list(enforcer.difficulty_gate_flags),
+                            total_ticks=recorder.total_ticks,
+                            engine_name=self.engine_name,
+                            is_simulator=self.is_simulator,
+                            proximate_cause=autopsy_report.proximate_cause,
+                            termination_reason=termination_reason,
+                        )
+                    )
+                    replay_sha = sha256_file(replay_path)
 
-            receipt = self.ledger.finalize_run(
-                run_id=run_record.run_id,
-                status=final_status,
-                max_depth=enforcer.max_depth_overall,
-                final_xp=enforcer.final_xp,
-                ironman_clear=enforcer.ironman_clear,
-                difficulties_beaten=enforcer.difficulties_beaten,
-                autopsy_report=autopsy_report,
-                telemetry_path=telemetry_path,
-                replay_path=replay_path,
-                death_snapshot_path=death_snapshot_path,
-                hero_class=tracker.hero_class_name if tracker.hero_class_name != "Unknown" else "Warrior",
-            )
+                if final_status == "DEATH" and ring_recorder is not None:
+                    if self.capture_post_death_seconds > 0:
+                        await asyncio.sleep(self.capture_post_death_seconds)
+                    death_clip_path = await asyncio.to_thread(
+                        ring_recorder.finalize_death_clip,
+                        run_dir / f"death_clip.{self.capture_format}",
+                    )
+                    if death_clip_path is not None:
+                        death_clip_sha256 = sha256_file(death_clip_path)
 
-            if replay_path is not None and replay_path.exists():
-                (run_dir / "replay.html").write_text(
-                    render_replay_html(replay_path, ledger_path=self.ledger.db_path),
+                (run_dir / "autopsy.json").write_text(
+                    CausalAutopsyEngine.to_json(autopsy_report),
                     encoding="utf-8",
                 )
+                (run_dir / "autopsy.md").write_text(
+                    CausalAutopsyEngine.to_markdown(autopsy_report),
+                    encoding="utf-8",
+                )
+                (run_dir / "autopsy.html").write_text(
+                    render_autopsy_html(
+                        autopsy_report,
+                        tracker.timeseries,
+                        death_snapshot=death_snapshot_dict,
+                        death_clip_path=death_clip_path,
+                    ),
+                    encoding="utf-8",
+                )
+                (run_dir / "sanitization_audit.json").write_text(
+                    json.dumps(sanitization_totals, indent=2),
+                    encoding="utf-8",
+                )
+
+                receipt = self.ledger.finalize_run(
+                    run_id=run_record.run_id,
+                    status=final_status,
+                    max_depth=enforcer.max_depth_overall,
+                    final_xp=enforcer.final_xp,
+                    ironman_clear=enforcer.ironman_clear,
+                    difficulties_beaten=enforcer.difficulties_beaten,
+                    autopsy_report=autopsy_report,
+                    telemetry_path=telemetry_path,
+                    replay_path=replay_path,
+                    death_snapshot_path=death_snapshot_path,
+                    death_clip_path=death_clip_path,
+                    hero_class=tracker.hero_class_name if tracker.hero_class_name != "Unknown" else "Warrior",
+                )
+
+                if replay_path is not None and replay_path.exists():
+                    (run_dir / "replay.html").write_text(
+                        render_replay_html(replay_path, ledger_path=self.ledger.db_path),
+                        encoding="utf-8",
+                    )
+            finally:
+                if ring_recorder is not None:
+                    await asyncio.to_thread(ring_recorder.cleanup)
 
         blocking_violations_count = sum(1 for v in enforcer.violations if v.severity != "WARNING")
         return ProxyRunResult(
@@ -1209,6 +1288,8 @@ class IronmanEvaluatorProxy:
             timing_profile=timing_profile,
             death_snapshot_path=death_snapshot_path,
             death_snapshot=death_snapshot_dict,
+            death_clip_path=death_clip_path,
+            death_clip_sha256=death_clip_sha256,
             termination_reason=termination_reason,
             cumulative_think_time_s=cum_think_s,
         )

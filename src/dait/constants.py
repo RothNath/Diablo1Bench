@@ -30,6 +30,17 @@ DEFAULT_MAX_RUN_WALL_SECONDS = 10800.0   # 3-hour total wall-clock cap (configur
 DEFAULT_MAX_THINK_TIME_SECONDS = 1200.0  # 20-minute cumulative socket wait think-time bank
 DEFAULT_MAX_TOWN_WINDOW_TICKS = 6000     # Town window tick cap (Rules #2 / #5)
 
+# Live /dev/shm rolling ffmpeg death-clip capture defaults
+DEFAULT_VIDEO_WIDTH = 640
+DEFAULT_VIDEO_HEIGHT = 480
+DEFAULT_VIDEO_FPS = 20
+DEFAULT_RING_SEGMENT_SECONDS = 10
+DEFAULT_RING_SEGMENT_WRAP = 5
+DEFAULT_DEATH_CLIP_PRE_SECONDS = 30.0
+DEFAULT_DEATH_CLIP_POST_SECONDS = 3.0
+DEFAULT_DEATH_CLIP_MAX_BYTES = 2_000_000
+DEFAULT_SHM_RING_ROOT = "/dev/shm/dait_clips"
+
 # Authoritative DAIT Engine specification
 EXPECTED_ENGINE_NAME = "DevilutionX"
 SIMULATOR_ENGINE_NAME = "DAIT-Simulator"

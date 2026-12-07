@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import collections
+import gzip
 import html
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -127,6 +132,8 @@ th {
   background: var(--surface-alt);
 }
 tr:hover td { background: rgba(255,255,255,0.02); }
+tr.clickable-row { cursor: pointer; transition: background 0.14s ease; }
+tr.clickable-row:hover td { background: rgba(249,115,22,0.08); }
 code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -149,11 +156,149 @@ ul.recs li { margin-bottom: 6px; }
 .pill-cursed { background: rgba(239,68,68,0.18); color: var(--crimson); border: 1px solid rgba(239,68,68,0.45); }
 .pill-magic { background: rgba(56,189,248,0.14); color: var(--sky); }
 .pill-unique { background: rgba(167,139,250,0.18); color: var(--violet); }
+.pill-clip { background: rgba(16,185,129,0.16); color: var(--emerald); border: 1px solid rgba(16,185,129,0.42); }
 .belt-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 6px; margin: 8px 0 14px; }
 .belt-slot { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px; padding: 6px; font-size: 11px; text-align: center; min-height: 44px; }
 .inv-grid { display: grid; grid-template-columns: repeat(10, minmax(22px, 1fr)); gap: 3px; max-width: 360px; margin: 8px 0 12px; }
 .inv-cell { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 3px; font-size: 10px; text-align: center; padding: 3px 0; color: var(--muted); }
 .inv-cell-full { background: rgba(56,189,248,0.18); border-color: rgba(56,189,248,0.55); color: var(--text); font-weight: 700; }
+.deaths-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 14px;
+}
+.death-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, transform 0.12s ease, box-shadow 0.16s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.death-card:hover, .death-card:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(249,115,22,0.35), 0 8px 24px rgba(0,0,0,0.35);
+  transform: translateY(-1px);
+  outline: none;
+}
+.death-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.death-card-gear {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.death-card-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+.btn-inspect {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(56,189,248,0.45);
+  background: rgba(56,189,248,0.12);
+  color: var(--sky);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-inspect:hover {
+  border-color: var(--accent);
+  background: rgba(249,115,22,0.16);
+  color: var(--text);
+}
+.btn-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(249,115,22,0.4);
+  background: rgba(249,115,22,0.1);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.btn-link:hover {
+  background: rgba(249,115,22,0.2);
+  color: var(--text);
+}
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 8, 13, 0.84);
+  backdrop-filter: blur(4px);
+  z-index: 999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.modal-backdrop[hidden] { display: none; }
+.modal-dialog {
+  max-width: 1060px;
+  width: 100%;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 0 24px 24px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65);
+}
+.modal-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 14px 0;
+  margin-bottom: 16px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.modal-nav-group { display: flex; align-items: center; gap: 8px; }
+.modal-btn {
+  padding: 5px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.modal-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.modal-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.video-wrap {
+  text-align: center;
+  background: #07090e;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 16px;
+}
 footer { margin-top: 28px; color: var(--muted); font-size: 12px; text-align: center; }
 """
 
@@ -351,6 +496,8 @@ def _format_morgue_item_cell(item: dict[str, Any]) -> tuple[str, str, str]:
         parts.append(f"AC {int(item['ac'])}")
     if "min_dam" in item or "max_dam" in item:
         parts.append(f"Dmg {int(item.get('min_dam', 0))}-{int(item.get('max_dam', 0))}")
+    if item.get("type") == "GOLD" and item.get("value"):
+        parts.append(f"{int(item['value']):,}g")
     if item.get("spell"):
         parts.append(f"Spell {html.escape(str(item['spell']))}")
     if isinstance(aff, dict):
@@ -475,11 +622,107 @@ def _render_morgue_snapshot_html(death_snapshot: Any, *, compact: bool = False) 
     )
 
 
+def _resolve_video_source(
+    clip_path: Path,
+    *,
+    output_dir: Path | None = None,
+    embed_clips: bool = False,
+    max_embed_bytes: int = 4_000_000,
+) -> tuple[str, str, bool]:
+    ext = clip_path.suffix.lstrip(".").lower()
+    mime = "video/mp4" if ext == "mp4" else "video/webm"
+    if embed_clips and clip_path.exists() and clip_path.is_file():
+        size_b = clip_path.stat().st_size
+        if 0 < size_b <= max_embed_bytes:
+            b64 = base64.b64encode(clip_path.read_bytes()).decode("ascii")
+            return f"data:{mime};base64,{b64}", mime, True
+    if output_dir is not None:
+        try:
+            rel = os.path.relpath(clip_path.resolve(), output_dir.resolve())
+            return Path(rel).as_posix(), mime, False
+        except OSError:
+            pass
+    return clip_path.name, mime, False
+
+
+def _render_death_clip_html(
+    death_clip_path: str | Path | None,
+    *,
+    output_dir: Path | None = None,
+    embed_clips: bool = False,
+    compact: bool = False,
+    clip_sha256: str = "",
+    replay_href: str | None = None,
+) -> str:
+    if not death_clip_path:
+        if not compact:
+            return ""
+        replay_link = (
+            f' <a href="{html.escape(replay_href)}" target="_blank" rel="noopener" '
+            'style="color:var(--sky);font-weight:600;margin-left:8px">Open Interactive Map Replay ↗</a>'
+            if replay_href
+            else ""
+        )
+        return (
+            '<div class="morgue-stat" style="margin-bottom:14px">'
+            "No death video clip was recorded for this run (launch <code>dait proxy --capture-display :99</code> "
+            f"for automatic 30s+3s <code>/dev/shm</code> ring-buffer capture).{replay_link}"
+            "</div>"
+        )
+
+    clip_p = Path(death_clip_path)
+    src_val, mime, is_embedded = _resolve_video_source(
+        clip_p, output_dir=output_dir, embed_clips=embed_clips
+    )
+    src_esc = html.escape(src_val)
+    sha_note = f" · SHA-256 <code>{html.escape(clip_sha256[:12])}…</code>" if clip_sha256 else ""
+    embed_note = " · Embedded standalone clip" if is_embedded else f" · File: <code>{html.escape(clip_p.name)}</code>"
+    replay_note = (
+        f' · <a href="{html.escape(replay_href)}" target="_blank" rel="noopener" '
+        'style="color:var(--sky)">2D Map Replay ↗</a>'
+        if replay_href
+        else ""
+    )
+
+    if compact:
+        return (
+            '<div class="video-wrap">'
+            '<video controls preload="metadata" playsinline width="640" height="480" '
+            'style="max-width:100%;height:auto;border-radius:8px;border:1px solid var(--border);background:#000">'
+            f'<source src="{src_esc}" type="{mime}" />'
+            f"Your browser does not support HTML5 video (<code>{html.escape(clip_p.name)}</code>)."
+            "</video>"
+            '<div class="subtitle" style="font-size:12px;margin-top:8px">'
+            f"Death Clip (<code>640x480</code> @ <code>20 FPS</code> · <code>/dev/shm</code> ring buffer)"
+            f"{embed_note}{sha_note}{replay_note}"
+            "</div>"
+            "</div>"
+        )
+
+    return (
+        '<section class="panel" style="margin-top:20px">'
+        "<h2>Death Clip Replay (Final 30s + 3s Post-Death)</h2>"
+        '<p class="subtitle" style="margin-bottom:10px">'
+        'Captured continuously in <code>/dev/shm</code> (<code>640x480</code> @ <code>20 FPS</code>) '
+        f"via headless <code>Xvfb + ffmpeg</code> rolling ring buffer.{embed_note}{sha_note}"
+        "</p>"
+        '<video controls preload="metadata" playsinline width="640" height="480" '
+        'style="max-width:100%;height:auto;border-radius:8px;border:1px solid var(--border);background:#000">'
+        f'<source src="{src_esc}" type="{mime}" />'
+        f"Your browser does not support HTML5 video (<code>{html.escape(clip_p.name)}</code>)."
+        "</video>"
+        "</section>"
+    )
+
+
 def render_autopsy_html(
     report: AutopsyReport,
     timeseries: Iterable[TimeseriesPoint] = (),
     *,
     death_snapshot: Any = None,
+    death_clip_path: str | Path | None = None,
+    output_dir: Path | None = None,
+    embed_clips: bool = False,
 ) -> str:
     """Render a self-contained HTML Post-Mortem Credit Assignment Dashboard."""
     ts_list = list(timeseries)
@@ -639,6 +882,7 @@ def render_autopsy_html(
   </section>
 
   {_render_morgue_snapshot_html(death_snapshot)}
+  {_render_death_clip_html(death_clip_path, output_dir=output_dir, embed_clips=embed_clips)}
 
   <section class="panel">
     <h2>Floor-by-Floor Thermodynamic Decay Ledger</h2>
@@ -665,6 +909,91 @@ def render_autopsy_html(
 """
 
 
+def _recover_death_snapshot_from_replay(r: RunReceipt) -> dict[str, Any] | None:
+    """Best-effort pre-death inventory recovery from tail frames of replay.dait.gz for legacy DEATH runs."""
+    if str(getattr(r, "status", "")).upper() != "DEATH":
+        return None
+    cand_replays: list[Path] = []
+    if getattr(r, "replay_path", None):
+        cand_replays.append(Path(str(r.replay_path)))
+    if getattr(r, "telemetry_path", None):
+        cand_replays.append(Path(str(r.telemetry_path)).parent / "replay.dait.gz")
+
+    replay_file = next((p for p in cand_replays if p.exists() and p.is_file()), None)
+    if replay_file is None:
+        return None
+
+    try:
+        from dait.constants import PlayerMode, raw_to_display_hp
+        from dait.proto import game_pb2
+        from dait.telemetry.morgue import build_death_snapshot
+
+        with replay_file.open("rb") as probe:
+            magic = probe.read(2)
+        opener = gzip.open if magic == b"\x1f\x8b" else Path.open
+        tail: collections.deque[str] = collections.deque(maxlen=40)
+        with opener(replay_file, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                if '"type":"tick"' in line:
+                    tail.append(line)
+
+        if not tail:
+            return None
+
+        last_alive: game_pb2.FrameUpdate | None = None
+        last_alive_tick = -1
+        death_tick = -1
+        last_seen_tick = -1
+        for line in tail:
+            obj = json.loads(line)
+            tick = int(obj["tick"])
+            last_seen_tick = tick
+            fr = game_pb2.FrameUpdate()
+            fr.ParseFromString(base64.b64decode(obj["frame"]))
+            pl = next(
+                (p for p in fr.playerData if p.pnum == fr.player),
+                fr.playerData[0] if fr.playerData else None,
+            )
+            if pl is None:
+                continue
+            hp = raw_to_display_hp(int(pl._pHitPoints))
+            if hp > 0 and int(pl._pmode) != int(PlayerMode.PM_DEATH):
+                last_alive = fr
+                last_alive_tick = tick
+            elif death_tick < 0:
+                death_tick = tick
+
+        if last_alive is None:
+            return None
+        if death_tick < 0:
+            death_tick = last_seen_tick if last_seen_tick >= last_alive_tick else last_alive_tick
+
+        perm_hp = 0
+        perm_mana = 0
+        if getattr(r, "autopsy_json", ""):
+            try:
+                aj = json.loads(r.autopsy_json)
+                for fs in aj.get("floor_summaries") or []:
+                    perm_hp += int(fs.get("permanent_hp_lost", 0))
+                    perm_mana += int(fs.get("permanent_mana_lost", 0))
+            except (ValueError, TypeError):
+                pass
+
+        snap = build_death_snapshot(
+            last_alive,
+            run_id=r.run_id,
+            agent_id=r.agent_id,
+            captured_tick=last_alive_tick,
+            death_tick=death_tick,
+            permanent_hp_lost=perm_hp,
+            permanent_mana_lost=perm_mana,
+        ).model_dump()
+        snap["_source"] = "replay_fallback"
+        return snap
+    except Exception:
+        return None
+
+
 def _load_run_death_snapshot(r: RunReceipt, death_snapshots: dict[str, Any] | None) -> dict[str, Any] | None:
     if death_snapshots and r.run_id in death_snapshots:
         return _coerce_snapshot_dict(death_snapshots[r.run_id])
@@ -674,6 +1003,8 @@ def _load_run_death_snapshot(r: RunReceipt, death_snapshots: dict[str, Any] | No
         cand_paths.append(Path(ds_path))
     if r.telemetry_path:
         cand_paths.append(Path(r.telemetry_path).parent / "death_snapshot.json")
+    if getattr(r, "replay_path", None):
+        cand_paths.append(Path(str(r.replay_path)).parent / "death_snapshot.json")
     for p in cand_paths:
         if p.exists() and p.is_file():
             try:
@@ -682,7 +1013,104 @@ def _load_run_death_snapshot(r: RunReceipt, death_snapshots: dict[str, Any] | No
                     return loaded
             except (OSError, json.JSONDecodeError):
                 pass
+    return _recover_death_snapshot_from_replay(r)
+
+
+def _load_run_death_clip(r: RunReceipt, death_clips: dict[str, str | Path] | None) -> Path | None:
+    cand_paths: list[Path] = []
+    if death_clips and r.run_id in death_clips and death_clips[r.run_id]:
+        cand_paths.append(Path(death_clips[r.run_id]))
+    dc_path = getattr(r, "death_clip_path", None)
+    if dc_path:
+        cand_paths.append(Path(dc_path))
+    for base_attr in ("telemetry_path", "replay_path"):
+        base_val = getattr(r, base_attr, None)
+        if base_val:
+            parent = Path(str(base_val)).parent
+            cand_paths.append(parent / "death_clip.webm")
+            cand_paths.append(parent / "death_clip.mp4")
+    for p in cand_paths:
+        try:
+            if p.exists() and p.is_file() and p.stat().st_size > 0:
+                return p
+        except OSError:
+            continue
     return None
+
+
+def _resolve_sibling_replay_href(r: RunReceipt, *, output_dir: Path | None) -> str | None:
+    if output_dir is None:
+        return None
+    for base_attr in ("telemetry_path", "replay_path"):
+        base_val = getattr(r, base_attr, None)
+        if not base_val:
+            continue
+        cand = Path(str(base_val)).parent / "replay.html"
+        if cand.exists() and cand.is_file():
+            try:
+                return Path(os.path.relpath(cand.resolve(), output_dir.resolve())).as_posix()
+            except OSError:
+                continue
+    return None
+
+
+def _render_death_modal_payload(
+    r: RunReceipt,
+    *,
+    is_sim: bool,
+    snap: dict[str, Any] | None,
+    clip_path: Path | None,
+    output_dir: Path | None,
+    embed_clips: bool,
+    replay_href: str | None,
+) -> str:
+    eng_badge = (
+        '<span class="badge badge-dq">[SIMULATOR — UNOFFICIAL]</span>'
+        if is_sim
+        else '<span class="badge badge-valid">Official DevilutionX</span>'
+    )
+    status_cls = "badge-victory" if r.ironman_clear else ("badge-dq" if r.status == "DISQUALIFIED" else "badge-death")
+    ev_pills: list[str] = []
+    if clip_path is not None:
+        ev_pills.append('<span class="pill pill-clip">Death Video Clip</span>')
+    if snap is not None:
+        if snap.get("_source") == "replay_fallback":
+            ev_pills.append('<span class="pill pill-magic">Inventory Recovered (replay.dait.gz)</span>')
+        else:
+            ev_pills.append('<span class="pill pill-magic">Morgue Snapshot Sealed</span>')
+
+    video_html = _render_death_clip_html(
+        clip_path,
+        output_dir=output_dir,
+        embed_clips=embed_clips,
+        compact=True,
+        clip_sha256=getattr(r, "death_clip_sha256", "") or "",
+        replay_href=replay_href,
+    )
+    if snap is not None:
+        morgue_html = _render_morgue_snapshot_html(snap, compact=True)
+    else:
+        morgue_html = (
+            '<div class="morgue-stat">No pre-death inventory snapshot is available for this run.</div>'
+        )
+
+    return (
+        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px">'
+        "<div>"
+        f'<div class="eyebrow">Receipt #{r.receipt_seq} · {html.escape(r.hero_class)} Death Inspection{"".join(ev_pills)}</div>'
+        f'<h2 style="margin:4px 0 4px;font-size:20px">{html.escape(r.agent_id)} <span class="subtitle">(v{html.escape(r.agent_version)}) · L{r.max_depth}/48</span></h2>'
+        '<div class="subtitle" style="font-size:12px">'
+        f'Run: <code>{html.escape(r.run_id)}</code> · XP: <strong>{r.final_xp:,}</strong> '
+        f'· Proximate Cause: <code>{html.escape(r.proximate_cause or r.status)}</code> '
+        f'· Receipt: <code>{html.escape(r.receipt_sha256[:12])}…</code>'
+        "</div>"
+        "</div>"
+        f'<div style="display:flex;gap:8px;align-items:center">{eng_badge}<span class="badge {status_cls}">{html.escape(r.status)}</span></div>'
+        "</div>"
+        f"{video_html}"
+        '<h3 style="margin:12px 0 8px;font-size:15px">Inventory &amp; Equipment at Time of Death</h3>'
+        f"{morgue_html}"
+    )
 
 
 def render_leaderboard_html(
@@ -692,8 +1120,11 @@ def render_leaderboard_html(
     recent_runs: list[RunReceipt] | None = None,
     mode_label: str | None = None,
     death_snapshots: dict[str, Any] | None = None,
+    death_clips: dict[str, str | Path] | None = None,
+    output_dir: Path | None = None,
+    embed_clips: bool = False,
 ) -> str:
-    """Render a simplified self-contained HTML DAIT Class Leaderboard with Difficulty Crowns."""
+    """Render a self-contained HTML DAIT Class Leaderboard with clickable Death & Inventory viewer."""
     from dait.constants import is_official_devilutionx_engine
     from dait.ledger.store import format_crowns
 
@@ -702,6 +1133,41 @@ def render_leaderboard_html(
         if chain_valid
         else '<span class="badge badge-death">SHA-256 Ledger Chain: TAMPER DETECTED</span>'
     )
+
+    run_bundles: list[dict[str, Any]] = []
+    seen_dom_ids: set[str] = set()
+    best_death_by_leader: dict[tuple[str, str], dict[str, Any]] = {}
+    has_sim_runs = False
+
+    for idx, r in enumerate(recent_runs or []):
+        is_sim = r.mode == "simulator" or not is_official_devilutionx_engine(r.engine_version)
+        if is_sim:
+            has_sim_runs = True
+        snap = _load_run_death_snapshot(r, death_snapshots)
+        clip_path = _load_run_death_clip(r, death_clips)
+        inspectable = (str(r.status).upper() == "DEATH") or (snap is not None) or (clip_path is not None)
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "_", r.run_id).strip("_") or f"run_{idx}"
+        dom_id = slug if slug not in seen_dom_ids else f"{slug}_{idx}"
+        seen_dom_ids.add(dom_id)
+        bundle = {
+            "receipt": r,
+            "is_sim": is_sim,
+            "snap": snap,
+            "clip_path": clip_path,
+            "replay_href": _resolve_sibling_replay_href(r, output_dir=output_dir),
+            "inspectable": inspectable,
+            "dom_id": dom_id,
+        }
+        run_bundles.append(bundle)
+        if inspectable:
+            key = (r.agent_id.lower(), r.hero_class.lower())
+            prev = best_death_by_leader.get(key)
+            if prev is None or (r.max_depth, r.final_xp, r.receipt_seq) > (
+                prev["receipt"].max_depth,
+                prev["receipt"].final_xp,
+                prev["receipt"].receipt_seq,
+            ):
+                best_death_by_leader[key] = bundle
 
     # Top leader per class (Warrior, Rogue, Sorcerer)
     podium_cards: list[str] = []
@@ -714,6 +1180,13 @@ def render_leaderboard_html(
                 f'<span style="color:{"var(--emerald)" if top.crowns >= i else "var(--border)"}">{name}</span>'
                 for i, name in ((1, "Normal"), (2, "Nightmare"), (3, "Hell"))
             ]
+            leader_bundle = best_death_by_leader.get((top.agent_id.lower(), cls_name.lower()))
+            leader_btn = (
+                f'<div><button type="button" class="btn-link" data-open-death="{html.escape(leader_bundle["dom_id"])}">'
+                "Inspect Death &amp; Inventory →</button></div>"
+                if leader_bundle is not None
+                else ""
+            )
             podium_cards.append(
                 '<div class="kpi">'
                 f'<div class="kpi-label">{cls_name} Leader</div>'
@@ -721,6 +1194,7 @@ def render_leaderboard_html(
                 f'<span style="font-size:20px" title="{top.crowns} difficulties beaten">{crowns_str if top.crowns > 0 else ""}</span></div>'
                 f'<div class="kpi-sub"><code>{html.escape(top.agent_id)}</code> · {top.best_xp:,} XP</div>'
                 f'<div class="kpi-sub" style="margin-top:4px;font-size:11px">{" · ".join(diff_labels)}</div>'
+                f"{leader_btn}"
                 "</div>"
             )
         else:
@@ -750,12 +1224,87 @@ def render_leaderboard_html(
     if not lb_rows:
         lb_rows.append('<tr><td colspan="8" class="subtitle">No committed runs found in ledger.</td></tr>')
 
-    run_rows = []
-    has_sim_runs = False
-    for r in recent_runs or []:
-        is_sim = r.mode == "simulator" or not is_official_devilutionx_engine(r.engine_version)
-        if is_sim:
-            has_sim_runs = True
+    death_cards: list[str] = []
+    modal_templates: list[str] = []
+    run_rows: list[str] = []
+
+    inspectable_bundles = [b for b in run_bundles if b["inspectable"]]
+    ordered_death_bundles = sorted(
+        inspectable_bundles,
+        key=lambda b: (1 if b["is_sim"] else 0, -int(b["receipt"].receipt_seq)),
+    )
+
+    for b in ordered_death_bundles:
+        r = b["receipt"]
+        is_sim = b["is_sim"]
+        snap = b["snap"]
+        clip_path = b["clip_path"]
+        dom_id_esc = html.escape(b["dom_id"])
+
+        modal_inner = _render_death_modal_payload(
+            r,
+            is_sim=is_sim,
+            snap=snap,
+            clip_path=clip_path,
+            output_dir=output_dir,
+            embed_clips=embed_clips,
+            replay_href=b["replay_href"],
+        )
+        modal_title = html.escape(f"#{r.receipt_seq} · {r.agent_id} ({r.hero_class}) · L{r.max_depth}/48")
+        modal_templates.append(
+            f'<template id="death-modal-tpl-{dom_id_esc}" data-dom-id="{dom_id_esc}" data-title="{modal_title}">'
+            f"{modal_inner}"
+            "</template>"
+        )
+
+        eq_items = (snap or {}).get("equipped") or []
+        inv_items = (snap or {}).get("inventory") or []
+        belt_items = (snap or {}).get("belt") or []
+        gold_val = int((snap or {}).get("gold", 0))
+        perm_hp = int((snap or {}).get("permanent_hp_lost", 0))
+        eq_names = ", ".join(str(it.get("name", "?")) for it in eq_items[:4]) or "No equipped gear"
+        if len(eq_items) > 4:
+            eq_names += f" +{len(eq_items) - 4} more"
+        drain_pill = f' <span class="pill pill-cursed">-{perm_hp} MaxHP</span>' if perm_hp > 0 else ""
+        sim_tag = ' <span style="color:#f59e0b;font-weight:700">[SIM]</span>' if is_sim else ""
+        clip_badge = '<span class="pill pill-clip">Death Clip</span>' if clip_path is not None else ""
+        inv_badge = (
+            f'<span class="pill pill-magic">Inventory ({len(eq_items)} eq · {len(inv_items)} bag)</span>'
+            if snap is not None
+            else ""
+        )
+        gear_line = (
+            f'<div><strong>Equipped:</strong> {html.escape(eq_names)}</div>'
+            f'<div><strong>Gold:</strong> {gold_val:,}g · <strong>Belt:</strong> {len(belt_items)}/8{drain_pill}</div>'
+            if snap is not None
+            else "<div>Pre-death inventory unavailable for this run.</div>"
+        )
+        death_cards.append(
+            f'<div class="death-card" role="button" tabindex="0" data-open-death="{dom_id_esc}">'
+            '<div class="death-card-top">'
+            "<div>"
+            f'<div><strong>{html.escape(r.agent_id)}</strong> · {html.escape(r.hero_class)}{sim_tag}</div>'
+            f'<div class="subtitle" style="font-size:11px">#{r.receipt_seq} · <code>{html.escape(r.run_id)}</code> · {r.final_xp:,} XP</div>'
+            "</div>"
+            f'<div style="text-align:right"><strong style="color:var(--crimson);font-size:18px">L{r.max_depth}</strong>'
+            '<span class="subtitle" style="font-size:11px">/48</span></div>'
+            "</div>"
+            f'<div style="font-size:12px">Cause: <code>{html.escape(r.proximate_cause or r.status)}</code></div>'
+            f'<div class="death-card-gear">{gear_line}</div>'
+            '<div class="death-card-footer">'
+            f'<div style="display:flex;flex-wrap:wrap;gap:4px">{clip_badge}{inv_badge}</div>'
+            '<span style="color:var(--accent);font-weight:700;white-space:nowrap">Click to inspect →</span>'
+            "</div>"
+            "</div>"
+        )
+
+    for b in run_bundles:
+        r = b["receipt"]
+        is_sim = b["is_sim"]
+        snap = b["snap"]
+        clip_path = b["clip_path"]
+        dom_id_esc = html.escape(b["dom_id"])
+
         eng_display = (
             f'<code>{html.escape(r.engine_version)}</code> <span style="color:#f59e0b;font-weight:700">[SIMULATOR]</span>'
             if is_sim
@@ -766,23 +1315,28 @@ def render_leaderboard_html(
             if getattr(r, "replay_sha256", "")
             else "—"
         )
-        snap = _load_run_death_snapshot(r, death_snapshots)
-        if snap:
-            eq_cnt = len(snap.get("equipped") or [])
-            inv_cnt = len(snap.get("inventory") or [])
-            gold_val = int(snap.get("gold", 0))
-            perm_hp = int(snap.get("permanent_hp_lost", 0))
-            drain_tag = f' <span class="pill pill-cursed">-{perm_hp}HP</span>' if perm_hp > 0 else ""
+        clip_tag = ' <span class="pill pill-clip">Clip</span>' if clip_path is not None else ""
+        if b["inspectable"]:
+            if snap:
+                eq_cnt = len(snap.get("equipped") or [])
+                inv_cnt = len(snap.get("inventory") or [])
+                gold_val = int(snap.get("gold", 0))
+                perm_hp = int(snap.get("permanent_hp_lost", 0))
+                drain_tag = f' <span class="pill pill-cursed">-{perm_hp}HP</span>' if perm_hp > 0 else ""
+                summary_line = f'<div><strong>{gold_val:,}g</strong> · {eq_cnt} eq · {inv_cnt} bag{drain_tag}{clip_tag}</div>'
+            else:
+                summary_line = f'<div>{clip_tag or "Death recorded"}</div>'
             morgue_display = (
-                f'<div><strong>{gold_val:,}g</strong> · {eq_cnt} eq · {inv_cnt} bag{drain_tag}</div>'
-                f'<details><summary style="cursor:pointer;color:var(--sky);font-size:12px">Inspect Morgue</summary>'
-                f'<div style="margin-top:8px;min-width:460px">{_render_morgue_snapshot_html(snap, compact=True)}</div>'
-                "</details>"
+                f"{summary_line}"
+                f'<button type="button" class="btn-inspect" data-open-death="{dom_id_esc}">Inspect Morgue</button>'
             )
+            tr_attrs = f' class="clickable-row" data-open-death="{dom_id_esc}" title="Click to inspect death video &amp; inventory"'
         else:
             morgue_display = "—"
+            tr_attrs = ""
+
         run_rows.append(
-            "<tr>"
+            f"<tr{tr_attrs}>"
             f"<td>#{r.receipt_seq}</td>"
             f"<td><code>{html.escape(r.run_id)}</code></td>"
             f"<td><code>{html.escape(r.agent_id)}</code></td>"
@@ -807,6 +1361,120 @@ def render_leaderboard_html(
             "</div>"
         )
 
+    deaths_heading = (
+        "Recorded Run Deaths (Click to Inspect Clip &amp; Death Inventory)"
+        if (has_sim_runs or (mode_label and "simulator" in mode_label.lower()))
+        else "Official Run Deaths (Click to Inspect Clip &amp; Death Inventory)"
+    )
+    deaths_section_html = (
+        '<section class="panel">'
+        f"<h2>{deaths_heading}</h2>"
+        f'<div class="deaths-grid">{"".join(death_cards)}</div>'
+        "</section>"
+        if death_cards
+        else ""
+    )
+
+    modal_script = """<script>
+(function() {
+  var modal = document.getElementById('dait-death-modal');
+  if (!modal) return;
+  var bodyEl = document.getElementById('dait-death-modal-body');
+  var titleEl = document.getElementById('dait-death-modal-title');
+  var counterEl = document.getElementById('dait-death-modal-counter');
+  var prevBtn = document.getElementById('dait-death-prev');
+  var nextBtn = document.getElementById('dait-death-next');
+  var dialogEl = modal.querySelector('.modal-dialog');
+  var templates = Array.prototype.slice.call(document.querySelectorAll('template[id^="death-modal-tpl-"]'));
+  var orderedIds = templates.map(function(t) { return t.getAttribute('data-dom-id'); });
+  var currentIndex = -1;
+
+  function pauseModalVideos() {
+    var vids = bodyEl.querySelectorAll('video');
+    for (var i = 0; i < vids.length; i++) {
+      try {
+        vids[i].pause();
+        vids[i].currentTime = 0;
+      } catch (e) {}
+    }
+  }
+
+  function openDeathModal(domId) {
+    var idx = orderedIds.indexOf(domId);
+    if (idx < 0) return;
+    var tpl = templates[idx];
+    pauseModalVideos();
+    bodyEl.innerHTML = '';
+    bodyEl.appendChild(tpl.content.cloneNode(true));
+    currentIndex = idx;
+    titleEl.textContent = tpl.getAttribute('data-title') || domId;
+    counterEl.textContent = (idx + 1) + ' / ' + orderedIds.length;
+    if (prevBtn) prevBtn.disabled = (idx <= 0);
+    if (nextBtn) nextBtn.disabled = (idx >= orderedIds.length - 1);
+    modal.hidden = false;
+    document.body.style.overflow = 'hidden';
+    if (dialogEl) dialogEl.scrollTop = 0;
+  }
+
+  function closeDeathModal() {
+    if (modal.hidden) return;
+    pauseModalVideos();
+    bodyEl.innerHTML = '';
+    modal.hidden = true;
+    document.body.style.overflow = '';
+    currentIndex = -1;
+  }
+
+  document.addEventListener('click', function(e) {
+    if (!modal.hidden) {
+      if (e.target === modal || e.target.closest('#dait-death-close')) {
+        closeDeathModal();
+        return;
+      }
+      if (e.target.closest('#dait-death-prev') && currentIndex > 0) {
+        openDeathModal(orderedIds[currentIndex - 1]);
+        return;
+      }
+      if (e.target.closest('#dait-death-next') && currentIndex >= 0 && currentIndex < orderedIds.length - 1) {
+        openDeathModal(orderedIds[currentIndex + 1]);
+        return;
+      }
+    }
+    var sel = window.getSelection ? String(window.getSelection()) : '';
+    if (sel) return;
+    if (e.target.closest('a, video')) return;
+    var trigger = e.target.closest('[data-open-death]');
+    if (trigger) {
+      e.preventDefault();
+      openDeathModal(trigger.getAttribute('data-open-death'));
+    }
+  });
+
+  document.addEventListener('keydown', function(e) {
+    if (!modal.hidden) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeDeathModal();
+      } else if (e.key === 'ArrowLeft' && currentIndex > 0) {
+        e.preventDefault();
+        openDeathModal(orderedIds[currentIndex - 1]);
+      } else if (e.key === 'ArrowRight' && currentIndex >= 0 && currentIndex < orderedIds.length - 1) {
+        e.preventDefault();
+        openDeathModal(orderedIds[currentIndex + 1]);
+      }
+      return;
+    }
+    if (e.key === 'Enter' || e.key === ' ') {
+      var focused = document.activeElement;
+      if (focused && focused.classList && focused.classList.contains('death-card') && focused.hasAttribute('data-open-death')) {
+        e.preventDefault();
+        openDeathModal(focused.getAttribute('data-open-death'));
+      }
+    }
+  });
+})();
+</script>"""
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -821,7 +1489,7 @@ def render_leaderboard_html(
     <div>
       <div class="eyebrow">Diablo AI Tournament (DAIT) · {html.escape(effective_mode_label)}</div>
       <h1>DAIT Class Leaderboard — Depth &amp; Difficulty Crowns</h1>
-      <div class="subtitle">1 crown (👑) awarded per difficulty beaten (Normal L16 · Nightmare L32 · Hell L48). Ties broken by XP. Only real DevilutionX runs count officially.</div>
+      <div class="subtitle">1 crown (👑) awarded per difficulty beaten (Normal L16 · Nightmare L32 · Hell L48). Ties broken by XP. Only real DevilutionX runs count officially. Click any death entry to inspect its video replay and death inventory.</div>
     </div>
     {chain_badge}
   </header>
@@ -844,6 +1512,8 @@ def render_leaderboard_html(
     </table>
   </section>
 
+  {deaths_section_html}
+
   <section class="panel">
     <h2>Committed Run Receipts (Hash-Chained Audit Log)</h2>
     <table>
@@ -857,8 +1527,30 @@ def render_leaderboard_html(
     </table>
   </section>
 
+  <div id="dait-death-templates" hidden>
+    {''.join(modal_templates)}
+  </div>
+
+  <div id="dait-death-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-label="Run Death and Inventory Viewer">
+    <div class="modal-dialog">
+      <div class="modal-toolbar">
+        <div>
+          <strong id="dait-death-modal-title" style="font-size:14px">Run Death Inspection</strong>
+          <span id="dait-death-modal-counter" class="subtitle" style="margin-left:8px;font-size:12px"></span>
+        </div>
+        <div class="modal-nav-group">
+          <button type="button" id="dait-death-prev" class="modal-btn">← Prev</button>
+          <button type="button" id="dait-death-next" class="modal-btn">Next →</button>
+          <button type="button" id="dait-death-close" class="modal-btn">Close ×</button>
+        </div>
+      </div>
+      <div id="dait-death-modal-body"></div>
+    </div>
+  </div>
+
   <footer>Generated by DAIT Authoritative Ledger · Cryptographically Hash-Chained SQLite Audit</footer>
 </div>
+{modal_script}
 </body>
 </html>
 """

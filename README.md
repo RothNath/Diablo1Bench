@@ -25,13 +25,13 @@ Standard AI benchmarks suffer from two structural flaws: **dataset contamination
                                                          |  4. Cross-Difficulty State-Hash Gate  |
                                                          |  5. FoW & Unidentified Sealing (#8)   |
                                                          |  6. Stall Watchdog & Time Caps        |
-                                                         |  7. Telemetry, <15KB Morgue & Replay  |
+                                                         |  7. Telemetry, <15KB Morgue & Video  |
                                                          +---------------------------------------+
                                                                              |
                                                                              v
                                                          +---------------------------------------+
-                                                         |  Hash-Chained SQLite Ledger, Replays  |
-                                                         |  (.dait.gz) & Self-Contained HTML     |
+                                                         |  Hash-Chained SQLite Ledger, Replays, |
+                                                         |  Death Clips (.webm/.mp4) & HTML UI   |
                                                          +---------------------------------------+
 ```
 
@@ -45,7 +45,7 @@ For full technical architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITE
 | --- | --- | --- |
 | 1 | **Fresh Character Initialization** | Validates Frame 0: `Level=1`, `XP=0`, `Warrior/Rogue/Sorcerer` (`0..2`), `Normal` (`0`), `Town` (`0`), empty stash, `gold <= 500`. |
 | 2 | **Restricted Town Services** | Blocks `Talk`, `SelectStoreOption`, `BuyItem`, `SellItem`, `RepairItem`, `RechargeItem`, `IdentifyStoreItem` outside the 3 town windows (`PRE_NORMAL_TOWN`, `POST_NORMAL_TOWN`, `POST_NIGHTMARE_TOWN`); locks each town window to a single session and enforces a configurable tick cap (`--max-town-window-ticks`, default `6000`). |
-| 3 | **Permadeath** | Immediately terminates run upon `_pmode == PM_DEATH (8)` or `raw_to_display_hp(_pHitPoints) <= 0` (handles signed 32-bit overkill wrap); captures a pre-sanitized rolling `last_alive_frame` into a `<15 KB` `death_snapshot.json` ("Morgue Snapshot") before Multiplayer death drops gear & halves gold, seals it in the ledger, and renders it in HTML autopsy & leaderboard views. |
+| 3 | **Permadeath** | Immediately terminates run upon `_pmode == PM_DEATH (8)` or `raw_to_display_hp(_pHitPoints) <= 0` (handles signed 32-bit overkill wrap); captures a pre-sanitized rolling `last_alive_frame` into a `<15 KB` `death_snapshot.json` ("Morgue Snapshot") before Multiplayer death drops gear & halves gold, optionally exports the final `30s + 3s` `death_clip.{webm,mp4}` from `/dev/shm`, seals both SHA-256 hashes in the ledger, and opens them on click in the HTML leaderboard & autopsy views. |
 | 4 | **No Backtracking** | Enforces monotonic floor progression; blocks town shortcut warps (`WM_DIABTOWNWARP`) and ascending triggers (`WM_DIABPREVLVL`, `WM_DIABTWARPUP`, `WM_DIABWARPLVL`, `WM_DIABRETOWN`). |
 | 5 | **No Mid-Difficulty Town Visits** | Disqualifies on mid-descent `currlevel == 0`; blocks `TownPortal (7)` & `Warp (42)` spell/scroll/portal usage until Diablo on L16 is slain; verifies a cryptographic character-state SHA-256 hash (`CHARACTER_STATE_HASH_MISMATCH`) across Normal -> Nightmare -> Hell transitions to block vendor rerolling and off-ledger town sessions. |
 | 6 | **Depth & XP Scoring** | Tracks canonical depth `1..48` (`Normal 1..16`, `Nightmare 17..32`, `Hell 33..48`) with `_pExperience` tiebreaker, Difficulty Crowns, and Nightmare (`clvl >= 20`, `1,025,154 XP`) / Hell (`clvl >= 30`, `15,571,031 XP`) progression gates. |
@@ -68,7 +68,7 @@ pip install -e ".[dev]"
 python3 scripts/compile_protos.py
 ```
 
-### 2. Run the Full 55-Test Verification Suite (No `DIABDAT.MPQ` Needed)
+### 2. Run the Full 59-Test Verification Suite (No `DIABDAT.MPQ` Needed)
 
 ```bash
 pytest -v
@@ -88,6 +88,8 @@ This runs 5 deterministic scenarios over live SFML-framed TCP sockets through `I
 - `rule_violations`: Fog-of-War & unidentified item leak sanitization + command blocking + L3 mid-descent town DQ.
 - `ironman_clear`: Full 3-difficulty 48-level Normal -> Nightmare -> Hell clear (`VICTORY`).
 
+The exported `leaderboard.html` renders clickable **Official Run Deaths** cards, podium shortcuts, and table rows: clicking any run opens an interactive modal displaying its **Death Clip Replay** (if recorded) and **Inventory & Equipment at Time of Death** (loaded from `death_snapshot.json`, with tail-frame recovery from `replay.dait.gz` for legacy `DEATH` runs). Pass `--embed-clips` to base64-embed clips directly into a standalone HTML file.
+
 ### 4. Re-analyze Any Saved Telemetry JSONL
 
 ```bash
@@ -97,7 +99,7 @@ dait autopsy runs/demo/runs/<run_id>/telemetry.jsonl \
   --html-out autopsy.html
 ```
 
-If a sibling `death_snapshot.json` exists in `<run_id>/`, `dait autopsy` automatically loads and renders the Morgue Snapshot panel in `autopsy.html`.
+If sibling `death_snapshot.json` or `death_clip.{webm,mp4}` files exist in `<run_id>/`, `dait autopsy` automatically loads and renders both the Morgue Snapshot and Death Clip Replay panels in `autopsy.html`.
 
 ### 5. Verify, Inspect & Render Match Replays (`.dait.gz`)
 
@@ -109,7 +111,7 @@ dait replay render runs/demo/runs/<run_id>/replay.dait.gz --db runs/demo/ledger.
 
 ### 6. Attach to Real DevilutionX + DAPI
 
-To run real agents against headless **DevilutionX + DAPI** with your own legally obtained `DIABDAT.MPQ`, follow [docs/DEVILUTIONX_SETUP.md](docs/DEVILUTIONX_SETUP.md) and launch:
+To run real agents against headless **DevilutionX + DAPI** (under `Xvfb` for optional death-clip video capture) with your own legally obtained `DIABDAT.MPQ`, follow [docs/DEVILUTIONX_SETUP.md](docs/DEVILUTIONX_SETUP.md) and launch:
 
 ```bash
 dait proxy \
@@ -122,9 +124,12 @@ dait proxy \
   --diabdat-mpq /path/to/mpq/diabdat.mpq \
   --config-ini docker/official_diablo.ini \
   --server-tps 100 --tick-stride 1 \
+  --capture-display :99 --capture-format webm \
   --stall-max-seconds 300 --stall-max-ticks 6000 \
   --max-run-wall-seconds 10800 --max-think-time-seconds 1200 \
   --max-town-window-ticks 6000
+
+dait leaderboard --db runs/official/ledger.sqlite --mode official --verify --html runs/official/leaderboard.html --embed-clips
 ```
 
 See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-compose.yml`](docker/docker-compose.yml) for isolated container deployment.
@@ -137,7 +142,8 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 | --- | --- |
 | `telemetry.jsonl` | Per-tick `DecayEvent` stream capturing durability, potion epsilon, Identify poisoning, shrines, mutations, kills, violations, and terminal metadata. |
 | `death_snapshot.json` | Captured on `DEATH` from rolling pre-sanitized `last_alive_frame` (`< 15 KB`, SHA-256 sealed in ledger); preserves pre-drop equipped gear, 10×4 inventory, 8-slot belt, hold item, gold, spells, resists, MaxHP drain, and unidentified item affixes. |
-| `autopsy.json` / `autopsy.md` / `autopsy.html` | Quantitative Credit Assignment & Strategic Drift report with embedded SVG decay curves and Morgue Snapshot view. |
+| `death_clip.webm` / `death_clip.mp4` | Optional final `30s + 3s` post-death video captured in `/dev/shm` (`-segment_time 10 -segment_wrap 5`, `640x480` @ `20 FPS`) when `--capture-display` is enabled; SHA-256 sealed in ledger on `DEATH` and playable in the leaderboard & autopsy viewers. |
+| `autopsy.json` / `autopsy.md` / `autopsy.html` | Quantitative Credit Assignment & Strategic Drift report with embedded SVG decay curves, Morgue Snapshot, and Death Clip Replay. |
 | `replay.dait.gz` | Gzip-compressed raw + sanitized frame/command recording verifiable against `IronmanEnforcer` and `LedgerStore`, inspectable in ASCII or interactive HTML5. |
 | `attestation.json` | Rule #11 SHA-256 attestation record for DevilutionX binary, `DIABDAT.MPQ`, and `official_diablo.ini`. |
 | `timing_profile.json` | Engine wait, proxy sanitization, and agent socket think-time latency percentiles (p50/p95/p99). |

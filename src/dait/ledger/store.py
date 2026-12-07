@@ -54,6 +54,8 @@ class RunReceipt(RunRecord):
     replay_sha256: str = ""
     death_snapshot_path: str | None = None
     death_snapshot_sha256: str = ""
+    death_clip_path: str | None = None
+    death_clip_sha256: str = ""
     autopsy_json: str = "{}"
     prev_receipt_hash: str
     receipt_sha256: str
@@ -120,6 +122,8 @@ class LedgerStore:
                     replay_sha256 TEXT NOT NULL DEFAULT '',
                     death_snapshot_path TEXT,
                     death_snapshot_sha256 TEXT NOT NULL DEFAULT '',
+                    death_clip_path TEXT,
+                    death_clip_sha256 TEXT NOT NULL DEFAULT '',
                     engine_binary_sha256 TEXT NOT NULL DEFAULT '',
                     diabdat_mpq_sha256 TEXT NOT NULL DEFAULT '',
                     config_ini_sha256 TEXT NOT NULL DEFAULT '',
@@ -156,6 +160,10 @@ class LedgerStore:
                 conn.execute("ALTER TABLE runs ADD COLUMN death_snapshot_path TEXT")
             if "death_snapshot_sha256" not in cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN death_snapshot_sha256 TEXT NOT NULL DEFAULT ''")
+            if "death_clip_path" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN death_clip_path TEXT")
+            if "death_clip_sha256" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN death_clip_sha256 TEXT NOT NULL DEFAULT ''")
             for col in (
                 "engine_binary_sha256",
                 "diabdat_mpq_sha256",
@@ -217,6 +225,7 @@ class LedgerStore:
         autopsy_json: str,
         replay_sha256: str = "",
         death_snapshot_sha256: str = "",
+        death_clip_sha256: str = "",
         engine_binary_sha256: str = "",
         diabdat_mpq_sha256: str = "",
         config_ini_sha256: str = "",
@@ -248,6 +257,8 @@ class LedgerStore:
             payload["replay_sha256"] = replay_sha256
         if death_snapshot_sha256:
             payload["death_snapshot_sha256"] = death_snapshot_sha256
+        if death_clip_sha256:
+            payload["death_clip_sha256"] = death_clip_sha256
         if engine_binary_sha256:
             payload["engine_binary_sha256"] = engine_binary_sha256
         if diabdat_mpq_sha256:
@@ -457,6 +468,7 @@ class LedgerStore:
         telemetry_path: str | Path | None = None,
         replay_path: str | Path | None = None,
         death_snapshot_path: str | Path | None = None,
+        death_clip_path: str | Path | None = None,
         hero_class: str | None = None,
     ) -> RunReceipt:
         """Finalize a committed run and seal its hash-chained cryptographic receipt."""
@@ -475,6 +487,8 @@ class LedgerStore:
         r_sha = self._file_sha256(replay_path)
         dspath_str = str(death_snapshot_path) if death_snapshot_path is not None else None
         ds_sha = self._file_sha256(death_snapshot_path)
+        dcpath_str = str(death_clip_path) if death_clip_path is not None else None
+        dc_sha = self._file_sha256(death_clip_path)
 
         effective_crowns = max(
             int(difficulties_beaten),
@@ -524,6 +538,7 @@ class LedgerStore:
                 telemetry_sha256=t_sha,
                 replay_sha256=r_sha,
                 death_snapshot_sha256=ds_sha,
+                death_clip_sha256=dc_sha,
                 engine_binary_sha256=eb_sha,
                 diabdat_mpq_sha256=mpq_sha,
                 config_ini_sha256=ini_sha,
@@ -551,6 +566,8 @@ class LedgerStore:
                     replay_sha256 = ?,
                     death_snapshot_path = ?,
                     death_snapshot_sha256 = ?,
+                    death_clip_path = ?,
+                    death_clip_sha256 = ?,
                     autopsy_json = ?,
                     receipt_seq = ?,
                     prev_receipt_hash = ?,
@@ -574,6 +591,8 @@ class LedgerStore:
                     r_sha,
                     dspath_str,
                     ds_sha,
+                    dcpath_str,
+                    dc_sha,
                     autopsy_json,
                     receipt_seq,
                     prev_hash,
@@ -618,6 +637,8 @@ class LedgerStore:
                 replay_sha256=r_sha,
                 death_snapshot_path=dspath_str,
                 death_snapshot_sha256=ds_sha,
+                death_clip_path=dcpath_str,
+                death_clip_sha256=dc_sha,
                 autopsy_json=autopsy_json,
                 receipt_seq=receipt_seq,
                 prev_receipt_hash=prev_hash,
@@ -651,6 +672,7 @@ class LedgerStore:
                 )
             r_sha = str(row["replay_sha256"] or "")
             ds_sha = str(row["death_snapshot_sha256"] or "") if "death_snapshot_sha256" in row.keys() else ""
+            dc_sha = str(row["death_clip_sha256"] or "") if "death_clip_sha256" in row.keys() else ""
             eb_sha = str(row["engine_binary_sha256"] or "")
             mpq_sha = str(row["diabdat_mpq_sha256"] or "")
             ini_sha = str(row["config_ini_sha256"] or "")
@@ -677,6 +699,7 @@ class LedgerStore:
                 telemetry_sha256=row["telemetry_sha256"],
                 replay_sha256=r_sha,
                 death_snapshot_sha256=ds_sha,
+                death_clip_sha256=dc_sha,
                 engine_binary_sha256=eb_sha,
                 diabdat_mpq_sha256=mpq_sha,
                 config_ini_sha256=ini_sha,
@@ -711,6 +734,15 @@ class LedgerStore:
                     disk_ds_sha = self._file_sha256(dspath)
                     if disk_ds_sha != ds_sha:
                         errors.append(f"Run {rid}: death_snapshot file {dspath} SHA-256 mismatch (tamper detected)")
+
+            dcpath = row["death_clip_path"] if "death_clip_path" in row.keys() else None
+            if dc_sha:
+                if not dcpath or not Path(dcpath).exists():
+                    errors.append(f"Run {rid}: death_clip file {dcpath} missing on disk (tamper detected)")
+                else:
+                    disk_dc_sha = self._file_sha256(dcpath)
+                    if disk_dc_sha != dc_sha:
+                        errors.append(f"Run {rid}: death_clip file {dcpath} SHA-256 mismatch (tamper detected)")
 
             expected_seq += 1
             expected_prev = str(row["receipt_sha256"])
@@ -789,6 +821,8 @@ class LedgerStore:
             replay_sha256=row["replay_sha256"] or "",
             death_snapshot_path=row["death_snapshot_path"] if "death_snapshot_path" in row.keys() else None,
             death_snapshot_sha256=str(row["death_snapshot_sha256"] or "") if "death_snapshot_sha256" in row.keys() else "",
+            death_clip_path=row["death_clip_path"] if "death_clip_path" in row.keys() else None,
+            death_clip_sha256=str(row["death_clip_sha256"] or "") if "death_clip_sha256" in row.keys() else "",
             autopsy_json=row["autopsy_json"],
             receipt_seq=int(row["receipt_seq"]),
             prev_receipt_hash=row["prev_receipt_hash"],
