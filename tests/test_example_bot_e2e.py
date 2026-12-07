@@ -749,3 +749,250 @@ def test_bot_14_improvements_wall_occlusion_pillar_choke_containers_and_upgrades
     assert len(html_compact) < 60_000
 
 
+def test_bot_v05_12_improvements_walk_guard_undead_mace_ground_tiers_2d_grid_and_spells() -> None:
+    from dait.constants import PlayerMode
+    from examples.ironman_bot.inventory import KnapsackManager
+    from examples.ironman_bot.resources import find_free_grid_rect, item_grid_size
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Walk-retreat animation guard preserves retreat walk & operateObject door throttling + blacklist
+    bot = IronmanExampleBot(cfg)
+    f_walk = _make_bot_frame(currlevel=1, px=20, py=10, hp=55, max_hp=70)
+    for x in range(15, 25):
+        for y in range(7, 14):
+            solid = x == 18 and y != 10
+            f_walk.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_walk.playerData[0]._pmode = PlayerMode.PM_WALK_SIDEWAYS
+    f_walk.playerData[0]._pfutx = 19
+    f_walk.playerData[0]._pfuty = 10
+    f_walk.monsterData.add(index=1, name="Skeleton", x=22, y=10)
+    f_walk.monsterData.add(index=2, name="Skeleton", x=21, y=11)
+    bot.combat._active_choke_goal = (18, 10)
+    assert bot.decide(f_walk) == []  # must NOT cancel mid-walk retreat!
+
+    bot_door = IronmanExampleBot(cfg)
+    f_dr = _make_bot_frame(currlevel=1, px=10, py=10)
+    for x in range(8, 14):
+        for y in range(8, 13):
+            solid = x in {8, 12} or y in {8, 12}
+            f_dr.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_dr.objectData.add(index=50, type=ObjectId.OBJ_L1LDOOR, x=12, y=10, solid=True, doorState=0)
+    # First call emits operateObject; immediate next tick is throttled by operate_throttle_ticks
+    c_d1 = bot_door.decide(f_dr)
+    assert c_d1 and c_d1[0].WhichOneof("command") == "operateObject"
+    assert bot_door.decide(f_dr) == []
+
+    # 2. Cathedral Undead weapon multiplier: Club (1-6) preferred over Short Sword (2-6), Mace+Sword diversity kept
+    rm = EpsilonResourceManager()
+    f_wep = _make_bot_frame(currlevel=1, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    f_wep.playerData[0].InvGrid[:] = [2] + [-1] * 39
+    f_wep.itemData.append(
+        data_pb2.ItemData(ID=0, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24)
+    )
+    f_wep.itemData.append(
+        data_pb2.ItemData(ID=2, _itype=ItemType.MACE, _iName="Club", _iMinDam=1, _iMaxDam=6, _iDurability=20, _iMaxDur=20)
+    )
+    f_wep.playerData[0].InvBody[EquipSlot.LEFTHAND] = 0
+    f_wep.playerData[0].InvList[0] = 2
+    cmd_wep = rm.maybe_maintain_equipment(f_wep, cfg, in_combat=False)
+    assert cmd_wep is not None and cmd_wep.WhichOneof("command") == "toggleInventory"
+    assert any(c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 2 for c in rm.pending_actions)
+    rm.pending_actions.clear()
+
+    # Keep Mace + Sword diversity when > 2 weapons carried (drop inferior 3rd Mace ID=12, retain Sabre ID=13)
+    rm_div = EpsilonResourceManager()
+    f_div = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    f_div.playerData[0].InvGrid[:] = [0] * 30 + [-1] * 10
+    f_div.itemData.extend([
+        data_pb2.ItemData(ID=10, _itype=ItemType.MACE, _iName="War Hammer", _iMinDam=6, _iMaxDam=12, _iDurability=40, _iMaxDur=40),
+        data_pb2.ItemData(ID=14, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=4, _iMaxDam=7, _iDurability=30, _iMaxDur=30),
+        data_pb2.ItemData(ID=11, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=28, _iMaxDur=28),
+        data_pb2.ItemData(ID=12, _itype=ItemType.MACE, _iName="Club", _iMinDam=1, _iMaxDam=6, _iDurability=20, _iMaxDur=20),
+        data_pb2.ItemData(ID=13, _itype=ItemType.SWORD, _iName="Sabre", _iMinDam=1, _iMaxDam=8, _iDurability=26, _iMaxDur=26),
+    ])
+    f_div.playerData[0].InvBody[EquipSlot.LEFTHAND] = 10
+    f_div.playerData[0].InvList[0] = 14
+    f_div.playerData[0].InvList[1] = 11
+    f_div.playerData[0].InvList[2] = 12
+    f_div.playerData[0].InvList[3] = 13
+    cmd_div = rm_div.maybe_maintain_equipment(f_div, cfg, in_combat=False)
+    assert cmd_div is not None and any(
+        c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 12 for c in rm_div.pending_actions
+    )
+    assert not any(
+        c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 13 for c in rm_div.pending_actions
+    )
+
+    # 3. Ground item tier lookup: DevilutionX _iAC=-1 Ring Mail / Large Shield / Helm picked up as upgrades
+    km = KnapsackManager()
+    mapper = FogOfWarMapper()
+    f_ground = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    for x in range(18, 24):
+        for y in range(8, 13):
+            f_ground.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_ground.playerData[0].InvGrid[:] = [-1] * 40
+    f_ground.itemData.extend([
+        data_pb2.ItemData(ID=20, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3),
+        data_pb2.ItemData(ID=21, _itype=ItemType.LIGHT_ARMOR, _iName="Cape", _iAC=1),
+        data_pb2.ItemData(ID=22, _itype=ItemType.MEDIUM_ARMOR, _iName="Ring Mail", _iAC=-1, _ix=21, _iy=10),
+    ])
+    f_ground.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 20
+    f_ground.playerData[0].InvBody[EquipSlot.BODY] = 21
+    f_ground.groundItemID.append(22)
+    mem_g = mapper.update(f_ground)
+    loot_cmd = km.maybe_pickup_loot(f_ground, mapper, mem_g, cfg)
+    assert loot_cmd is not None and loot_cmd.WhichOneof("command") == "getItem" and loot_cmd.getItem.ID == 22
+
+    # 4. Warrior early stat curve boosts DEX -> 28 before VIT, ignoring huge unreachable gear reqs
+    from dait.constants import StatCommand
+    f_st = _make_bot_frame(currlevel=1, hero_class=HeroClass.WARRIOR)
+    f_st.playerData[0]._pBaseStr = 30
+    f_st.playerData[0]._pStrength = 30
+    f_st.playerData[0]._pBaseDex = 20
+    f_st.playerData[0]._pDexterity = 20
+    f_st.playerData[0]._pBaseVit = 25
+    f_st.playerData[0]._pVitality = 25
+    f_st.playerData[0]._pStatPts = 5
+    f_st.itemData.append(data_pb2.ItemData(ID=30, _itype=ItemType.HEAVY_ARMOR, _iMinStr=90))
+    f_st.playerData[0].InvList[0] = 30
+    stat_cmd = km.maybe_allocate_stat(f_st)
+    assert stat_cmd is not None and stat_cmd.WhichOneof("command") == "increaseStat"
+    assert stat_cmd.increaseStat.stat == StatCommand.ADDDEX
+
+    # 5. Choke scoring prefers visited true 1-tile doorway (20, 10) over unexplored fog corner near x=25
+    m_choke = FogOfWarMapper()
+    f_choke = _make_bot_frame(currlevel=2, px=20, py=10)
+    for x in range(18, 26):
+        for y in range(7, 14):
+            solid = (x in {19, 20, 21} and y != 10) or (x == 24 and y in {8, 9})
+            f_choke.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    m_choke.update(f_choke)
+    f_choke2 = _make_bot_frame(currlevel=2, px=23, py=10)
+    mem_choke = m_choke.update(f_choke2)
+    assert (20, 10) in mem_choke.visited_tiles
+    picked_choke = m_choke.find_nearest_doorway_choke(mem_choke, 23, 10, {(24, 10), (24, 11)})
+    assert picked_choke == (20, 10)
+
+    # 6. Adjacent target priority picks squishy Fallen One over tanky Rotting Carcass; stalemate switches targets
+    combat = TacticalCombatController()
+    m_p = FogOfWarMapper()
+    f_prio = _make_bot_frame(currlevel=2, px=20, py=10, hp=60, max_hp=70)
+    for x in range(18, 23):
+        for y in range(8, 13):
+            solid = (x <= 19) or (y <= 9)
+            f_prio.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_prio.monsterData.add(index=10, name="Rotting Carcass", x=20, y=11)
+    f_prio.monsterData.add(index=11, name="Fallen One", x=21, y=10)
+    mem_p = m_p.update(f_prio)
+    cmd_p = combat.decide_combat(f_prio, m_p, mem_p, cfg)
+    assert cmd_p is not None and cmd_p.WhichOneof("command") == "attackMonster" and cmd_p.attackMonster.index == 11
+
+    combat._swings_on_target = cfg.melee_stalemate_swings
+    combat._last_target_index = 11
+    f_prio.monsterData.add(index=12, name="Skeleton", x=21, y=11)
+    cmd_rot = combat.decide_combat(f_prio, m_p, mem_p, cfg)
+    assert cmd_rot is not None and cmd_rot.WhichOneof("command") == "attackMonster" and cmd_rot.attackMonster.index != 11
+
+    # 7. Real-time choke hold stays in doorway > 6 ticks while monster approaches
+    combat_hold = TacticalCombatController()
+    m_hold = FogOfWarMapper()
+    f_hold = _make_bot_frame(currlevel=2, px=20, py=10, hp=60, max_hp=70)
+    for x in range(18, 26):
+        for y in range(8, 13):
+            solid = (x in {19, 20, 21}) and y != 10
+            f_hold.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_hold.monsterData.add(index=1, name="Skeleton", x=24, y=10)
+    f_hold.monsterData.add(index=2, name="Skeleton", x=24, y=11)
+    mem_hold = m_hold.update(f_hold)
+    for _ in range(10):
+        c_h = combat_hold.decide_combat(f_hold, m_hold, mem_hold, cfg)
+        assert c_h is None and combat_hold.holding_choke is True
+
+    # 8. 2D InvGrid rect skips occupied cells & empty body swap omits redundant paste-back
+    grid = [-1] * 40
+    # Block cols 0..3 in row 0 so 2x3 armor cannot start at cols 0..3 -> must pick col 4 (idx 4)
+    for col in range(4):
+        grid[col] = 99
+    armor_2x3 = data_pb2.ItemData(ID=40, _itype=ItemType.MEDIUM_ARMOR, _iName="Ring Mail")
+    assert item_grid_size(armor_2x3) == (2, 3)
+    assert find_free_grid_rect(grid, 2, 3) == 4
+
+    rm_eq = EpsilonResourceManager()
+    f_empty_body = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    f_empty_body.playerData[0].InvGrid[:] = [40] + [-1] * 39
+    f_empty_body.itemData.append(data_pb2.ItemData(ID=40, _itype=ItemType.MEDIUM_ARMOR, _iName="Ring Mail", _iAC=19, _iDurability=20, _iMaxDur=20))
+    f_empty_body.playerData[0].InvList[0] = 40
+    c_eb = rm_eq.maybe_maintain_equipment(f_empty_body, cfg, in_combat=False)
+    assert c_eb is not None
+    # Sequence on empty BODY: toggleInventory, putInCursor(40), putCursorItem(BODY), toggleInventory (4 cmds, no Inv paste)
+    seq_eb = [c_eb, *rm_eq.pending_actions]
+    assert [c.WhichOneof("command") for c in seq_eb] == [
+        "toggleInventory",
+        "putInCursor",
+        "putCursorItem",
+        "toggleInventory",
+    ]
+
+    # 9. Book of Healing looted & read; learned Healing spell self-cast; Town Portal skipped; pure melee skips Mana pot
+    rm_sp = EpsilonResourceManager()
+    f_sp = _make_bot_frame(currlevel=2, px=20, py=10, hp=40, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(18, 23):
+        for y in range(8, 13):
+            f_sp.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_sp.playerData[0].InvGrid[:] = [-1] * 40
+    f_sp.itemData.extend([
+        data_pb2.ItemData(ID=50, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.TOWN_PORTAL, _iName="Book of Town Portal", _ix=21, _iy=10),
+        data_pb2.ItemData(ID=51, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_MANA, _iName="Potion of Mana", _ix=21, _iy=11),
+        data_pb2.ItemData(ID=52, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.HEALING, _iName="Book of Healing", _ix=21, _iy=9),
+    ])
+    f_sp.groundItemID.extend([50, 51, 52])
+    mem_sp = mapper.update(f_sp)
+    c_loot_sp = km.maybe_pickup_loot(f_sp, mapper, mem_sp, cfg)
+    assert c_loot_sp is not None and c_loot_sp.WhichOneof("command") == "getItem" and c_loot_sp.getItem.ID == 52
+    # Read Book of Healing out of combat
+    f_sp.playerData[0].InvList[0] = 52
+    c_read = rm_sp.maybe_maintain_equipment(f_sp, cfg, in_combat=False)
+    assert c_read is not None and c_read.WhichOneof("command") == "useItem" and c_read.useItem.ID == 52
+    # Learned Healing spell self-casts when injured
+    f_sp.playerData[0].InvList[0] = -1
+    f_sp.playerData[0]._pMemSpells = 1 << (SpellID.HEALING - 1)
+    f_sp.playerData[0]._pRSpell = SpellID.HEALING
+    f_sp.playerData[0]._pRsplType = SpellType.SPELL
+    c_heal = rm_sp.maybe_maintain_equipment(f_sp, cfg, in_combat=False)
+    assert c_heal is not None and c_heal.WhichOneof("command") == "castXY"
+
+    # 10. Burst-aware belt-first potion drinking: drinks from belt at 45% HP when 3 monsters are nearby
+    rm_pot = EpsilonResourceManager()
+    f_pot = _make_bot_frame(currlevel=2, px=20, py=10, hp=45, max_hp=100, hero_class=HeroClass.WARRIOR)
+    f_pot.itemData.extend([
+        data_pb2.ItemData(ID=60, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL),
+        data_pb2.ItemData(ID=61, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL),
+    ])
+    f_pot.playerData[0].InvList[0] = 60
+    f_pot.playerData[0].SpdList[2] = 61
+    f_pot.monsterData.add(index=1, name="Skeleton", x=21, y=10)
+    f_pot.monsterData.add(index=2, name="Skeleton", x=20, y=11)
+    f_pot.monsterData.add(index=3, name="Skeleton", x=19, y=10)
+    c_pot = rm_pot.maybe_drink_potion(f_pot, cfg)
+    assert c_pot is not None and c_pot.WhichOneof("command") == "useBeltItem" and c_pot.useBeltItem.slot == 2
+
+    # 11. Unreachable closed door behind solid wall is skipped by find_exploration_frontier
+    m_unreach = FogOfWarMapper()
+    f_unr = _make_bot_frame(currlevel=2, px=10, py=10)
+    for x in range(8, 16):
+        for y in range(8, 13):
+            solid = x == 12 or (x == 14 and y == 10)
+            f_unr.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_unr.objectData.add(index=90, type=ObjectId.OBJ_L1LDOOR, x=14, y=10, solid=True, doorState=0)
+    mem_unr = m_unreach.update(f_unr)
+    # Mark all west tiles seen so no frontier remains there
+    for x in range(7, 13):
+        for y in range(7, 14):
+            mem_unr.seen.add((x, y))
+    mem_unr.frontier_candidates = {p for p in mem_unr.frontier_candidates if p[0] > 12}
+    ft_tile, ft_door = m_unreach.find_exploration_frontier(mem_unr, 10, 10, set())
+    assert ft_tile is None and ft_door is None
+
+
+

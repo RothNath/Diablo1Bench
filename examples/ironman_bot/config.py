@@ -38,6 +38,11 @@ class BotConfig:
     min_clear_level_buffer: int = 0
     potion_drink_cooldown_ticks: int = 0
     direct_melee_approach_dist: int = 1
+    choke_hold_max_ticks: int = 6
+    choke_stall_limit: int = 2
+    operate_throttle_ticks: int = 8
+    melee_stalemate_swings: int = 8
+    l1_target_level: int = 2
 
     @classmethod
     def default(cls) -> BotConfig:
@@ -46,8 +51,8 @@ class BotConfig:
     @classmethod
     def for_devilutionx(cls) -> BotConfig:
         return cls(
-            max_ticks_per_floor=6500,
-            quick_descend_ticks=4000,
+            max_ticks_per_floor=4800,
+            quick_descend_ticks=3200,
             stall_blacklist_ticks=25,
             move_step_stride=4,
             wait_while_busy=True,
@@ -58,4 +63,9 @@ class BotConfig:
             min_clear_level_buffer=1,
             potion_drink_cooldown_ticks=6,
             direct_melee_approach_dist=4,
+            choke_hold_max_ticks=45,
+            choke_stall_limit=18,
+            operate_throttle_ticks=8,
+            melee_stalemate_swings=8,
+            l1_target_level=3,
         )

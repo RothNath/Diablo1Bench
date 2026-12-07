@@ -54,6 +54,7 @@ class FloorMemory:
     cached_path: list[tuple[int, int]] = field(default_factory=list)
     last_dpiece_key: tuple[int, int, bool] | None = None
     ticks_on_floor: int = 0
+    visited_tiles: set[tuple[int, int]] = field(default_factory=set)
 
 
 class FogOfWarMapper:
@@ -83,10 +84,13 @@ class FogOfWarMapper:
         def _mark_forbidden(fpos: tuple[int, int]) -> None:
             if fpos not in mem.forbidden_tiles:
                 mem.forbidden_tiles.add(fpos)
+                mem.frontier_candidates.discard(fpos)
                 fx, fy = fpos
                 for ddx in (-1, 0, 1):
                     for ddy in (-1, 0, 1):
-                        mem.forbidden_adjacent.add((fx + ddx, fy + ddy))
+                        adj = (fx + ddx, fy + ddy)
+                        mem.forbidden_adjacent.add(adj)
+                        mem.frontier_candidates.discard(adj)
 
         for trig in frame.triggerData:
             pos = (int(trig.x), int(trig.y))
@@ -101,6 +105,8 @@ class FogOfWarMapper:
                 _mark_forbidden((int(pt.x), int(pt.y)))
 
         lp = next((p for p in frame.playerData if p.pnum == frame.player), None)
+        if lp is not None:
+            mem.visited_tiles.add((int(lp._px), int(lp._py)))
         dpiece_key = (
             (int(lp._px), int(lp._py), bool(frame.chrflag) ^ bool(frame.invflag))
             if lp is not None
@@ -150,7 +156,11 @@ class FogOfWarMapper:
                 mem.cached_path = []
             fc = mem.frontier_candidates
             for pos in changed_tiles:
-                if pos in walkable:
+                if (
+                    pos in walkable
+                    and pos not in mem.forbidden_adjacent
+                    and pos not in mem.solid_objects
+                ):
                     px0, py0 = pos
                     if (
                         (px0 + 1, py0) not in seen
@@ -165,10 +175,15 @@ class FogOfWarMapper:
                     if npos in fc:
                         nx0, ny0 = npos
                         if (
-                            (nx0 + 1, ny0) in seen
-                            and (nx0 - 1, ny0) in seen
-                            and (nx0, ny0 + 1) in seen
-                            and (nx0, ny0 - 1) in seen
+                            npos not in walkable
+                            or npos in mem.forbidden_adjacent
+                            or npos in mem.solid_objects
+                            or (
+                                (nx0 + 1, ny0) in seen
+                                and (nx0 - 1, ny0) in seen
+                                and (nx0, ny0 + 1) in seen
+                                and (nx0, ny0 - 1) in seen
+                            )
                         ):
                             fc.discard(npos)
         mem.last_dpiece_key = dpiece_key
@@ -191,10 +206,21 @@ class FogOfWarMapper:
                         mem.containers.pop(pos, None)
                 if obj.solid and pos != mem.down_stairs:
                     mem.solid_objects.add(pos)
+                    mem.frontier_candidates.discard(pos)
                 else:
                     mem.solid_objects.discard(pos)
 
         return mem
+
+    def is_near_fog(self, mem: FloorMemory, pos: tuple[int, int], radius: int = 2) -> bool:
+        """True if any tile within `radius` of `pos` has not yet been seen."""
+        px0, py0 = pos
+        seen = mem.seen
+        for dx in range(-radius, radius + 1):
+            for dy in range(-radius, radius + 1):
+                if (px0 + dx, py0 + dy) not in seen:
+                    return True
+        return False
 
     def is_safe_walkable(self, mem: FloorMemory, pos: tuple[int, int]) -> bool:
         if pos not in mem.walkable or pos in mem.forbidden_adjacent or pos in mem.solid_objects:
@@ -472,6 +498,13 @@ class FogOfWarMapper:
         """Find nearby genuine doorway/corner choke tile strictly safer than current exposure."""
         cur_open8 = self.open_neighbor_count(mem, px, py)
         cur_adj = sum(1 for mx, my in monster_positions if max(abs(mx - px), abs(my - py)) <= 1)
+        if monster_positions:
+            cx_e = sum(mx for mx, _ in monster_positions) / float(len(monster_positions))
+            cy_e = sum(my for _, my in monster_positions) / float(len(monster_positions))
+        else:
+            cx_e, cy_e = float(px), float(py)
+        cur_centroid_dist = max(abs(px - cx_e), abs(py - cy_e))
+
         best_score = -1e9
         best_tile: tuple[int, int] | None = None
         for pos in mem.walkable:
@@ -483,6 +516,8 @@ class FogOfWarMapper:
             if not self.is_doorway_choke(mem, cx, cy):
                 continue
             cand_open8 = self.open_neighbor_count(mem, cx, cy)
+            if len(monster_positions) >= 2 and cand_open8 > 3:
+                continue
             adj_monsters = sum(1 for mx, my in monster_positions if max(abs(mx - cx), abs(my - cy)) <= 1)
             if cand_open8 >= cur_open8 and adj_monsters >= cur_adj:
                 continue
@@ -497,10 +532,21 @@ class FogOfWarMapper:
             )
             if step1_adj > max(1, cur_adj):
                 continue
-            doorway_bonus = 12.0 if self.is_true_doorway(mem, cx, cy) else 0.0
+            doorway_bonus = 22.0 if (self.is_true_doorway(mem, cx, cy) or cand_open8 <= 2) else 0.0
+            visited_bonus = (
+                8.0
+                if pos in mem.visited_tiles
+                else (-10.0 if self.is_near_fog(mem, pos, radius=2) else 0.0)
+            )
+            away_bonus = min(
+                4.0,
+                (max(abs(cx - cx_e), abs(cy - cy_e)) - cur_centroid_dist) * 1.5,
+            )
             score = (
                 25.0
                 + doorway_bonus
+                + visited_bonus
+                + away_bonus
                 - cand_open8 * 6.0
                 + min(4, min_enemy_dist) * 1.0
                 - len(path) * 1.5
@@ -562,15 +608,7 @@ class FogOfWarMapper:
         monster_positions: set[tuple[int, int]],
     ) -> tuple[tuple[int, int] | None, int | None]:
         """Return `(target_tile, closed_door_object_index)` to advance floor exploration."""
-        # 1. Look for closed doors adjacent to explored space
-        best_door: tuple[int, tuple[int, int], int] | None = None
-        for dpos, (didx, dstate) in mem.doors.items():
-            if dstate == 0 and dpos not in self.blacklisted_targets:
-                dist = max(abs(dpos[0] - px), abs(dpos[1] - py))
-                if best_door is None or dist < best_door[0]:
-                    best_door = (dist, dpos, didx)
-
-        # 2. BFS wave from (px, py) picking highest information-gain frontier candidate in closest wave
+        # 1. BFS wave from (px, py) picking highest information-gain frontier candidate in closest wave
         start = (px, py)
         walkable = mem.walkable
         frontier_candidates = mem.frontier_candidates
@@ -630,6 +668,26 @@ class FogOfWarMapper:
             if best_tile is not None:
                 return best_tile, None
 
+        # 2. Path-verified selection of nearest reachable closed door when open frontier is exhausted
+        door_cands = [
+            (max(abs(dpos[0] - px), abs(dpos[1] - py)), dpos, didx)
+            for dpos, (didx, dstate) in mem.doors.items()
+            if dstate == 0 and dpos not in self.blacklisted_targets and dpos not in mem.forbidden_adjacent
+        ]
+        door_cands.sort()
+        best_door: tuple[int, tuple[int, int], int] | None = None
+        for _, dpos, didx in door_cands[:12]:
+            p_door = self.astar_path(
+                mem,
+                start,
+                dpos,
+                monster_positions=monster_positions,
+                allow_closed_doors=True,
+            )
+            if p_door is not None:
+                plen = len(p_door)
+                if best_door is None or plen < best_door[0]:
+                    best_door = (plen, dpos, didx)
         if best_door is not None:
             return best_door[1], best_door[2]
         return None, None

@@ -7,10 +7,14 @@ from collections import deque
 from dait.constants import (
     DUR_INDESTRUCTIBLE,
     ELIXIR_MISC_IDS,
+    FORBIDDEN_DESCENT_SPELLS,
     HEALING_POTION_MISC_IDS,
     INV_GRID_CELLS,
+    INV_GRID_COLS,
+    INV_GRID_ROWS,
     LEVELS_PER_DIFFICULTY,
     RISKY_SHRINES,
+    SCROLL_MISC_IDS,
     WEAPON_ITEM_TYPES,
     CursorId,
     EquipSlot,
@@ -20,6 +24,7 @@ from dait.constants import (
     ItemType,
     MonsterMode,
     ObjectId,
+    PlayerMode,
     ShrineType,
     SpellID,
     SpellType,
@@ -41,6 +46,112 @@ from dait.sdk import (
 )
 from examples.ironman_bot.config import BotConfig
 
+UNDEAD_MONSTER_SUBSTRS: tuple[str, ...] = (
+    "skeleton",
+    "zombie",
+    "ghoul",
+    "rotting carcass",
+    "black death",
+    "corpse",
+    "burning dead",
+    "horror",
+    "lich",
+    "knight",
+    "lord",
+)
+
+ANIMAL_MONSTER_SUBSTRS: tuple[str, ...] = (
+    "scavenger",
+    "plague eater",
+    "shadow beast",
+    "bone gasper",
+    "spitter",
+    "acid",
+    "viper",
+    "wing",
+    "bat",
+    "gargoyle",
+)
+
+_WIDE_TWO_HAND_KEYWORDS: tuple[str, ...] = (
+    "maul",
+    "two-handed",
+    "great sword",
+    "claymore",
+    "bastard",
+    "flail",
+    "war hammer",
+)
+
+
+def item_grid_size(it: data_pb2.ItemData | None) -> tuple[int, int]:
+    """Return authentic Diablo 1 `(width, height)` cells in the 10x4 inventory grid."""
+    if it is None:
+        return (1, 1)
+    if it._itype in {ItemType.RING, ItemType.AMULET, ItemType.GOLD}:
+        return (1, 1)
+    if it._itype == ItemType.MISC:
+        if it._iMiscId == ItemMiscId.IMISC_BOOK:
+            return (2, 2)
+        return (1, 1)
+    if it._itype == ItemType.HELM:
+        return (2, 2)
+    if it._itype == ItemType.SHIELD:
+        lname = (it._iName or "").strip().lower()
+        if "buckler" in lname or "small shield" in lname:
+            return (2, 2)
+        return (2, 3)
+    if it._itype in {
+        ItemType.LIGHT_ARMOR,
+        ItemType.MEDIUM_ARMOR,
+        ItemType.HEAVY_ARMOR,
+        ItemType.BOW,
+        ItemType.AXE,
+        ItemType.STAFF,
+    }:
+        return (2, 3)
+    if it._itype in {ItemType.SWORD, ItemType.MACE}:
+        lname = (it._iName or "").strip().lower()
+        if any(kw in lname for kw in _WIDE_TWO_HAND_KEYWORDS):
+            return (2, 3)
+        return (1, 3)
+    return (1, 1)
+
+
+def find_free_grid_rect(
+    inv_grid,
+    width: int,
+    height: int,
+    *,
+    ignore_id: int | None = None,
+) -> int | None:
+    """Return top-left cell index `row * 10 + col` fitting a `width x height` item."""
+    if len(inv_grid) < INV_GRID_CELLS:
+        return None
+    dx_mode = any(int(v) < 0 for v in inv_grid)
+    w = max(1, min(INV_GRID_COLS, int(width)))
+    h = max(1, min(INV_GRID_ROWS, int(height)))
+
+    def _cell_free(val: int) -> bool:
+        if ignore_id is not None and val == ignore_id:
+            return True
+        return val < 0 if dx_mode else val == 0
+
+    for row in range(INV_GRID_ROWS - h + 1):
+        for col in range(INV_GRID_COLS - w + 1):
+            ok = True
+            for dr in range(h):
+                base = (row + dr) * INV_GRID_COLS + col
+                for dc in range(w):
+                    if not _cell_free(int(inv_grid[base + dc])):
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if ok:
+                return row * INV_GRID_COLS + col
+    return None
+
 
 class EpsilonResourceManager:
     """Manages finite potion budgets, weapon durability rotation, and epistemic risk."""
@@ -58,12 +169,57 @@ class EpsilonResourceManager:
         self._last_hold_id: int = -1
         self._pot_cooldown: int = 0
         self._repair_cast_cooldown: int = 0
+        self._heal_cast_cooldown: int = 0
+        self._seen_mob_floor: tuple[int, int] | None = None
+        self._seen_mob_indices: set[int] = set()
+        self._floor_undead_seen: int = 0
+        self._floor_animal_seen: int = 0
+        self._floor_other_seen: int = 0
 
     def _local_player(self, frame: game_pb2.FrameUpdate):
         for p in frame.playerData:
             if p.pnum == frame.player:
                 return p
         return None
+
+    def observe_monsters(self, frame: game_pb2.FrameUpdate, active_monsters: list) -> None:
+        """Record monster classes observed per floor to adapt Mace vs Sword damage multipliers."""
+        floor_key = (int(frame.gnDifficulty), int(frame.currlevel))
+        if self._seen_mob_floor != floor_key:
+            self._seen_mob_floor = floor_key
+            self._seen_mob_indices.clear()
+            self._floor_undead_seen = 0
+            self._floor_animal_seen = 0
+            self._floor_other_seen = 0
+        for m in active_monsters:
+            idx = int(m.index)
+            if idx in self._seen_mob_indices:
+                continue
+            self._seen_mob_indices.add(idx)
+            lname = (m.name or "").lower()
+            if any(sub in lname for sub in UNDEAD_MONSTER_SUBSTRS):
+                self._floor_undead_seen += 1
+            elif any(sub in lname for sub in ANIMAL_MONSTER_SUBSTRS):
+                self._floor_animal_seen += 1
+            else:
+                self._floor_other_seen += 1
+
+    def _weapon_class_multiplier(self, itype: int, currlevel: int) -> float:
+        """Diablo 1 damage modifier: Maces deal +50% to Undead (-50% Animals); Swords reverse."""
+        if itype not in {ItemType.MACE, ItemType.SWORD}:
+            return 1.0
+        total = self._floor_undead_seen + self._floor_animal_seen + self._floor_other_seen
+        if total >= 4:
+            u_frac = self._floor_undead_seen / float(total)
+            a_frac = self._floor_animal_seen / float(total)
+            o_frac = self._floor_other_seen / float(total)
+            if itype == ItemType.MACE:
+                return max(0.65, min(1.45, u_frac * 1.45 + a_frac * 0.55 + o_frac * 1.0))
+            return max(0.65, min(1.45, u_frac * 0.55 + a_frac * 1.45 + o_frac * 1.0))
+        # Default priors by Diablo 1 act depth: Cathedral L1-4 is overwhelmingly Undead + Demon
+        if 0 <= currlevel <= 4:
+            return 1.35 if itype == ItemType.MACE else 0.70
+        return 1.0
 
     def count_healing_potions(self, frame: game_pb2.FrameUpdate) -> int:
         p = self._local_player(frame)
@@ -95,7 +251,7 @@ class EpsilonResourceManager:
         hp_pct = hp / float(max_hp)
         mana_pct = mana / float(max_mana)
 
-        if self._pot_cooldown > 0 and hp_pct > 0.22:
+        if self._pot_cooldown > 0 and hp_pct > 0.25:
             return None
 
         if items_by_id is None:
@@ -153,11 +309,17 @@ class EpsilonResourceManager:
             if max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 2
         )
 
-        # Combat-aware dynamic epsilon threshold + sustainable floor budget gate + Boss mode
+        # Combat-aware dynamic epsilon threshold + burst surround override + Boss mode
         is_boss_fight = (frame.currlevel == 16) or any(m.unique for m in active_monsters)
         effective_thresh = config.hp_drink_threshold
-        rejuv_thresh = max(config.rejuv_emergency_threshold, 0.36) if (is_boss_fight and visible_enemies > 0) else config.rejuv_emergency_threshold
+        rejuv_thresh = (
+            max(config.rejuv_emergency_threshold, 0.36)
+            if (is_boss_fight and visible_enemies > 0)
+            else config.rejuv_emergency_threshold
+        )
+        burst_danger = adj_enemies >= 3 or (p._pmode == PlayerMode.PM_GOTHIT and adj_enemies >= 2)
         over_floor_budget = False
+        budget_bypass_floor = 0.26
         if frame.currlevel > 0:
             remaining_floors = max(1, LEVELS_PER_DIFFICULTY - max(1, int(frame.currlevel)) + 1)
             sustainable_budget = max(1.0, (max(1, self._floor_start_pots) / float(remaining_floors)) * 1.5)
@@ -168,8 +330,12 @@ class EpsilonResourceManager:
                 effective_thresh = 0.30 if total_heals <= remaining_floors else 0.34
             else:
                 effective_thresh = min(effective_thresh, 0.38 if total_heals <= remaining_floors else 0.42)
+            if burst_danger:
+                effective_thresh = max(effective_thresh, 0.48)
+                budget_bypass_floor = 0.36
             if is_boss_fight and visible_enemies > 0:
                 effective_thresh = max(effective_thresh, 0.48)
+                budget_bypass_floor = 0.36
 
         divine_visible = (
             visible_enemies == 0
@@ -182,34 +348,43 @@ class EpsilonResourceManager:
             kind, val = choice
             return cmd_use_belt_item(val) if kind == "belt" else cmd_use_item(val)
 
+        # Prefer belt potions in active combat, inventory potions out of combat to preserve belt stock
+        def _pick_preferred(choices: list[tuple[str, int]]) -> tuple[str, int] | None:
+            if not choices:
+                return None
+            prefer_kind = "belt" if adj_enemies >= 1 else "inv"
+            pref = [c for c in choices if c[0] == prefer_kind]
+            return pref[0] if pref else choices[0]
+
         # Save Full Healing potions for emergencies when regular small potions are still available
-        small_inv = [c for c in small_heals if c[0] == "inv"]
-        if hp_pct > 0.28:
-            chosen_heal = (
-                small_inv[0]
-                if small_inv
-                else (small_heals[0] if small_heals else ([c for c in full_heals if c[0] == "inv"][0] if any(c[0] == "inv" for c in full_heals) else None))
-            )
+        if hp_pct > 0.28 and small_heals:
+            chosen_heal = _pick_preferred(small_heals)
         else:
-            inv_heals = [c for c in standard_heals if c[0] == "inv"]
-            chosen_heal = inv_heals[0] if inv_heals else (standard_heals[0] if standard_heals else None)
+            chosen_heal = _pick_preferred(small_heals) or _pick_preferred(full_heals)
 
         if hp_pct <= rejuv_thresh:
-            if rejuvs:
-                return emit_pot(rejuvs[0])
-            if full_heals:
-                return emit_pot(full_heals[0])
-            if standard_heals:
-                return emit_pot(standard_heals[0])
+            pick_rejuv = _pick_preferred(rejuvs)
+            if pick_rejuv is not None:
+                return emit_pot(pick_rejuv)
+            pick_full = _pick_preferred(full_heals)
+            if pick_full is not None:
+                return emit_pot(pick_full)
+            pick_std = _pick_preferred(standard_heals)
+            if pick_std is not None:
+                return emit_pot(pick_std)
 
         if hp_pct <= effective_thresh and not divine_visible:
-            if not over_floor_budget or hp_pct <= 0.26:
+            if not over_floor_budget or hp_pct <= budget_bypass_floor:
                 if chosen_heal is not None:
                     return emit_pot(chosen_heal)
-                if full_heals and hp_pct <= 0.30:
-                    return emit_pot(full_heals[0])
+                if full_heals and hp_pct <= 0.34:
+                    pick_full = _pick_preferred(full_heals)
+                    if pick_full is not None:
+                        return emit_pot(pick_full)
                 if rejuvs and hp_pct <= 0.40:
-                    return emit_pot(rejuvs[0])
+                    pick_rejuv = _pick_preferred(rejuvs)
+                    if pick_rejuv is not None:
+                        return emit_pot(pick_rejuv)
 
         if p._pClass == HeroClass.SORCERER:
             if visible_enemies > 0 and mana < 6:
@@ -219,6 +394,15 @@ class EpsilonResourceManager:
                     return emit_pot(rejuvs[0])
             if (mana_pct <= config.mana_drink_threshold or (visible_enemies > 0 and mana <= 12 and mana_pct <= 0.30)) and mana_pots:
                 return emit_pot(mana_pots[0], set_heal_cd=False)
+        elif (
+            visible_enemies == 0
+            and hp_pct < 0.68
+            and mana < 12
+            and bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
+            and mana_pots
+            and not divine_visible
+        ):
+            return emit_pot(mana_pots[0], set_heal_cd=False)
         return None
 
     def maybe_maintain_equipment(
@@ -233,13 +417,14 @@ class EpsilonResourceManager:
             return self.pending_actions.popleft()
 
         self._repair_cast_cooldown = max(0, self._repair_cast_cooldown - 1)
+        self._heal_cast_cooldown = max(0, self._heal_cast_cooldown - 1)
         p = self._local_player(frame)
         if p is None:
             return None
         if items_by_id is None:
             items_by_id = {it.ID: it for it in frame.itemData}
 
-        # Consume permanent stat Elixirs immediately when safe out of combat
+        # Out of combat: consume Elixirs, read safe Spell Books, cast learned Healing spell or Scroll of Healing
         if not in_combat and p.HoldItem < 0:
             for slot, iid in enumerate(p.SpdList):
                 if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in ELIXIR_MISC_IDS:
@@ -248,7 +433,51 @@ class EpsilonResourceManager:
                 if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in ELIXIR_MISC_IDS:
                     return cmd_use_item(iid)
 
-        # Clear dangling cursor item safely before fighting
+            for iid in p.InvList:
+                if iid >= 0 and iid in items_by_id:
+                    it = items_by_id[iid]
+                    if (
+                        it._iMiscId == ItemMiscId.IMISC_BOOK
+                        and int(it._iSpell) not in FORBIDDEN_DESCENT_SPELLS
+                        and "town portal" not in (it._iName or "").lower()
+                        and "warp" not in (it._iName or "").lower()
+                        and p._pMagic >= it._iMinMag
+                    ):
+                        return cmd_use_item(iid)
+
+            hp_disp = raw_to_display_hp(p._pHitPoints)
+            max_hp_disp = max(1, raw_to_display_hp(p._pMaxHP))
+            hp_pct = hp_disp / float(max_hp_disp)
+            mana_disp = raw_to_display_hp(p._pMana)
+            if (
+                hp_pct < 0.82
+                and bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
+                and mana_disp >= 12
+                and self._heal_cast_cooldown == 0
+                and frame.currlevel > 0
+            ):
+                if p._pRSpell != SpellID.HEALING or p._pRsplType != SpellType.SPELL:
+                    return cmd_set_spell(SpellID.HEALING, SpellType.SPELL)
+                self._heal_cast_cooldown = 15 if config.wait_while_busy else 1
+                return cmd_cast_xy(int(p._px), int(p._py))
+
+            if hp_pct < 0.62 and frame.currlevel > 0:
+                for slot, iid in enumerate(p.SpdList):
+                    if iid >= 0 and iid in items_by_id:
+                        it = items_by_id[iid]
+                        if it._iMiscId in SCROLL_MISC_IDS and (
+                            it._iSpell == SpellID.HEALING or "healing" in (it._iName or "").lower()
+                        ):
+                            return cmd_use_belt_item(slot)
+                for iid in p.InvList:
+                    if iid >= 0 and iid in items_by_id:
+                        it = items_by_id[iid]
+                        if it._iMiscId in SCROLL_MISC_IDS and (
+                            it._iSpell == SpellID.HEALING or "healing" in (it._iName or "").lower()
+                        ):
+                            return cmd_use_item(iid)
+
+        # Clear dangling cursor item safely before fighting (2D InvGrid rectangle-aware!)
         if p.HoldItem >= 0:
             if p.HoldItem != self._last_hold_id:
                 self._last_hold_id = p.HoldItem
@@ -257,6 +486,11 @@ class EpsilonResourceManager:
                 return cmd_toggle_inventory()
             self._hold_clear_attempts += 1
             if self._hold_clear_attempts <= 3:
+                hold_it = items_by_id.get(p.HoldItem)
+                hw, hh = item_grid_size(hold_it)
+                rect_slot = find_free_grid_rect(p.InvGrid, hw, hh)
+                if rect_slot is not None and self._hold_clear_attempts == 1:
+                    return cmd_put_cursor_item(EquipSlot.INV1 + rect_slot)
                 if any(cell < 0 for cell in p.InvGrid):
                     free_cells = [i for i, v in enumerate(p.InvGrid) if v < 0]
                 else:
@@ -345,7 +579,7 @@ class EpsilonResourceManager:
             self._repair_cast_cooldown = 0
             return cmd_clear_cursor()
 
-        # 2. Primary weapon maintenance & DPS/AC/shield-aware swap
+        # 2. Primary weapon maintenance & monster-class-aware swap (Maces vs Undead, Swords vs Animals)
         weapon_id = p.InvBody[EquipSlot.LEFTHAND] if len(p.InvBody) > EquipSlot.LEFTHAND else -1
         weapon = items_by_id.get(weapon_id)
         weapon_broken = weapon is None or (
@@ -379,9 +613,11 @@ class EpsilonResourceManager:
         shield_ac = int(shield_it._iAC) + max(0, int(shield_it._iPLAC)) if shield_it is not None else 0
 
         def _weapon_score(it: data_pb2.ItemData) -> float:
+            mult = self._weapon_class_multiplier(int(it._itype), int(frame.currlevel))
+            base_avg = (it._iMinDam + it._iMaxDam) / 2.0
             s = (
-                ((it._iMinDam + it._iMaxDam) / 2.0) * 1.5
-                + max(0, it._iPLDam) * 0.08
+                base_avg * mult * 1.5
+                + max(0, it._iPLDam) * 0.08 * mult
                 + max(0, it._iPLToHit) * 0.20
                 + max(0, it._iPLAC) * 0.45
                 + min(20, max(0, it._iDurability)) * 0.03
@@ -436,7 +672,15 @@ class EpsilonResourceManager:
                 and cand_healthy
                 and best_score > cur_score + 1.2
             ):
-                self._queue_equip_swap(frame, best_backup.ID, EquipSlot.LEFTHAND, p.InvList, p.InvGrid)
+                self._queue_equip_swap(
+                    frame,
+                    best_backup.ID,
+                    EquipSlot.LEFTHAND,
+                    p.InvList,
+                    p.InvGrid,
+                    items_by_id=items_by_id,
+                    cur_body_id=weapon_id if not weapon_broken else -1,
+                )
                 return self.pending_actions.popleft()
 
         if in_combat:
@@ -452,7 +696,7 @@ class EpsilonResourceManager:
             )
 
         is_two_handed = weapon is not None and weapon._itype in {ItemType.BOW, ItemType.STAFF}
-        best_def_upgrade: tuple[tuple[int, float], int, int] | None = None
+        best_def_upgrade: tuple[tuple[int, float], int, int, int] | None = None
         for iid in p.InvList:
             if iid < 0 or iid not in items_by_id:
                 continue
@@ -485,6 +729,7 @@ class EpsilonResourceManager:
             chosen_slot = None
             chosen_cur_score = 1e9
             chosen_cur_low_dur = False
+            chosen_cur_id = -1
             for ts in target_slots:
                 if ts >= len(p.InvBody):
                     continue
@@ -494,6 +739,7 @@ class EpsilonResourceManager:
                     chosen_slot = ts
                     chosen_cur_score = -1.0
                     chosen_cur_low_dur = True
+                    chosen_cur_id = -1
                     break
                 cur_broken = (
                     has_dur
@@ -520,18 +766,28 @@ class EpsilonResourceManager:
                     chosen_cur_score = cs
                     chosen_slot = ts
                     chosen_cur_low_dur = True
+                    chosen_cur_id = -1 if cur_broken else cur_id
                 elif cur_low_dur == chosen_cur_low_dur and cs < chosen_cur_score:
                     chosen_cur_score = cs
                     chosen_slot = ts
+                    chosen_cur_id = -1 if cur_broken else cur_id
             if chosen_slot is not None and (
                 chosen_cur_score < 0 or chosen_cur_low_dur or cand_score >= chosen_cur_score + 2.0
             ):
                 priority = (1 if chosen_cur_low_dur else 0, cand_score - chosen_cur_score)
                 if best_def_upgrade is None or priority > best_def_upgrade[0]:
-                    best_def_upgrade = (priority, cand.ID, chosen_slot)
+                    best_def_upgrade = (priority, cand.ID, chosen_slot, chosen_cur_id)
 
         if best_def_upgrade is not None:
-            self._queue_equip_swap(frame, best_def_upgrade[1], best_def_upgrade[2], p.InvList, p.InvGrid)
+            self._queue_equip_swap(
+                frame,
+                best_def_upgrade[1],
+                best_def_upgrade[2],
+                p.InvList,
+                p.InvGrid,
+                items_by_id=items_by_id,
+                cur_body_id=best_def_upgrade[3],
+            )
             return self.pending_actions.popleft()
 
         # 3b. Restock empty belt slots from inventory potions (prevents empty-belt stun-lock)
@@ -559,7 +815,7 @@ class EpsilonResourceManager:
                     self.pending_actions.append(cmd_toggle_inventory())
                     return self.pending_actions.popleft()
 
-        # 4. Purge confirmed cursed gear and strictly dominated excess weapons
+        # 4. Purge confirmed cursed gear, inferior excess armor, and excess weapons (keeping Mace+Sword diversity)
         if any(cell < 0 for cell in p.InvGrid):
             occupied = sum(1 for cell in p.InvGrid if cell >= 0)
         else:
@@ -568,6 +824,25 @@ class EpsilonResourceManager:
         if occupied / float(INV_GRID_CELLS) >= 0.55 or free_inv_slots < 8:
             for iid in p.InvList:
                 if iid >= 0 and iid in items_by_id and _is_cursed(items_by_id[iid]):
+                    self._queue_drop_inv_item(frame, iid)
+                    return self.pending_actions.popleft()
+
+            slot_map = {
+                ItemType.SHIELD: EquipSlot.RIGHTHAND,
+                ItemType.LIGHT_ARMOR: EquipSlot.BODY,
+                ItemType.MEDIUM_ARMOR: EquipSlot.BODY,
+                ItemType.HEAVY_ARMOR: EquipSlot.BODY,
+                ItemType.HELM: EquipSlot.HEAD,
+            }
+            for iid in p.InvList:
+                if iid < 0 or iid not in items_by_id:
+                    continue
+                cand = items_by_id[iid]
+                if int(cand._iMagical) != ItemQuality.NORMAL or cand._itype not in slot_map:
+                    continue
+                eq_id = p.InvBody[slot_map[cand._itype]] if slot_map[cand._itype] < len(p.InvBody) else -1
+                eq_it = items_by_id.get(eq_id)
+                if eq_it is not None and _armor_score(cand) <= _armor_score(eq_it) - 0.5:
                     self._queue_drop_inv_item(frame, iid)
                     return self.pending_actions.popleft()
 
@@ -581,10 +856,19 @@ class EpsilonResourceManager:
         ]
         if len(inv_weapons) > 2:
             inv_weapons.sort(key=lambda it: (1 if _is_healthy_dur(it) else 0, _weapon_score(it)), reverse=True)
+            best_mace = next((it.ID for it in inv_weapons if it._itype == ItemType.MACE and _is_healthy_dur(it)), None)
+            best_sword = next((it.ID for it in inv_weapons if it._itype == ItemType.SWORD and _is_healthy_dur(it)), None)
+            keep_ids = {inv_weapons[0].ID, inv_weapons[1].ID}
+            if best_mace is not None:
+                keep_ids.add(best_mace)
+            if best_sword is not None:
+                keep_ids.add(best_sword)
             anchor = inv_weapons[1]
             anchor_score = _weapon_score(anchor)
             anchor_dur = 999 if anchor._iMaxDur == DUR_INDESTRUCTIBLE else int(anchor._iDurability)
             for spare in inv_weapons[2:]:
+                if spare.ID in keep_ids:
+                    continue
                 spare_dur = 999 if spare._iMaxDur == DUR_INDESTRUCTIBLE else int(spare._iDurability)
                 if _weapon_score(spare) < anchor_score and spare_dur <= anchor_dur:
                     self._queue_drop_inv_item(frame, spare.ID)
@@ -599,23 +883,40 @@ class EpsilonResourceManager:
         target_slot: int,
         inv_list,
         inv_grid=None,
+        *,
+        items_by_id: dict[int, data_pb2.ItemData] | None = None,
+        cur_body_id: int | None = None,
     ) -> None:
         if not frame.invflag:
             self.pending_actions.append(cmd_toggle_inventory())
         self.pending_actions.append(cmd_put_in_cursor(item_id))
         self.pending_actions.append(cmd_put_cursor_item(target_slot))
-        free_slot = None
-        if inv_grid is not None:
-            free_slot = next((i for i, v in enumerate(inv_grid) if v == item_id), None)
+
+        if cur_body_id is None:
+            lp = next((pl for pl in frame.playerData if pl.pnum == frame.player), None)
+            cur_body_id = (
+                int(lp.InvBody[target_slot])
+                if lp is not None and target_slot < len(lp.InvBody)
+                else -1
+            )
+
+        if cur_body_id >= 0:
+            out_it = items_by_id.get(cur_body_id) if items_by_id is not None else None
+            ow, oh = item_grid_size(out_it)
+            free_slot = None
+            if inv_grid is not None:
+                free_slot = find_free_grid_rect(inv_grid, ow, oh, ignore_id=item_id)
+                if free_slot is None:
+                    free_slot = next((i for i, v in enumerate(inv_grid) if v == item_id), None)
+                    if free_slot is None:
+                        if any(v < 0 for v in inv_grid):
+                            free_slot = next((i for i, v in enumerate(inv_grid) if v < 0), None)
+                        else:
+                            free_slot = next((i for i, v in enumerate(inv_grid) if v == 0), None)
             if free_slot is None:
-                if any(v < 0 for v in inv_grid):
-                    free_slot = next((i for i, v in enumerate(inv_grid) if v < 0), None)
-                else:
-                    free_slot = next((i for i, v in enumerate(inv_grid) if v == 0), None)
-        if free_slot is None:
-            free_slot = next((i for i, v in enumerate(inv_list) if v == -1 or v == item_id), None)
-        if free_slot is not None:
-            self.pending_actions.append(cmd_put_cursor_item(EquipSlot.INV1 + free_slot))
+                free_slot = next((i for i, v in enumerate(inv_list) if v == -1 or v == item_id), None)
+            if free_slot is not None:
+                self.pending_actions.append(cmd_put_cursor_item(EquipSlot.INV1 + free_slot))
         self.pending_actions.append(cmd_toggle_inventory())
 
     def _queue_drop_inv_item(

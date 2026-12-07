@@ -34,6 +34,7 @@ class TownWindowController:
     def __init__(self) -> None:
         self._last_difficulty: int | None = None
         self.repaired_done = False
+        self.griswold_bought_done = False
         self.cain_done = False
         self.pepin_done = False
         self._cain_identified_count: int = 0
@@ -42,9 +43,39 @@ class TownWindowController:
         if self._last_difficulty != difficulty:
             self._last_difficulty = difficulty
             self.repaired_done = False
+            self.griswold_bought_done = False
             self.cain_done = False
             self.pepin_done = False
             self._cain_identified_count = 0
+
+    @staticmethod
+    def _step_toward_town_point(
+        mapper: FogOfWarMapper,
+        mem: FloorMemory,
+        cur_pos: tuple[int, int],
+        target: tuple[int, int],
+        towner_positions: set[tuple[int, int]],
+        max_stride: int,
+    ) -> command_pb2.Command:
+        blocked = towner_positions - {target}
+        path = mapper.astar_path(mem, cur_pos, target, monster_positions=blocked)
+        if path is None or len(path) < 2:
+            tx, ty = target
+            adj_cands = [
+                (max(abs(tx + ox - cur_pos[0]), abs(ty + oy - cur_pos[1])), (tx + ox, ty + oy))
+                for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+                if (tx + ox, ty + oy) not in blocked and mapper.is_safe_walkable(mem, (tx + ox, ty + oy))
+            ]
+            adj_cands.sort()
+            for _, apos in adj_cands:
+                path = mapper.astar_path(mem, cur_pos, apos, monster_positions=blocked)
+                if path is not None and len(path) >= 2:
+                    break
+        if path is not None and len(path) >= 2:
+            nxt = mapper.pick_move_target(mem, path, max_stride=max_stride, monster_positions=blocked)
+            if nxt is not None:
+                return cmd_move(nxt[0], nxt[1])
+        return cmd_move(target[0], target[1])
 
     def decide_town(
         self,
@@ -88,6 +119,8 @@ class TownWindowController:
         has_pot_space = any(v == -1 for v in p.SpdList) or has_inv_space
 
         body_set = {iid for iid in p.InvBody if iid >= 0}
+        inv_set = {iid for iid in p.InvList if iid >= 0}
+        owned_set = body_set | inv_set
         body_damaged = [
             iid
             for iid in p.InvBody
@@ -188,14 +221,68 @@ class TownWindowController:
             and avail_gold_for_pepin >= 50
         ) or need_id_scroll
 
+        pot_reserve = max(0, pot_cap - heal_pots) * 50
+        avail_gold_for_gris = p._pGold - hell_reserve - cain_reserve - repair_reserve - pot_reserve
+        body_armor_empty = len(p.InvBody) > 6 and (p.InvBody[6] < 0 or p.InvBody[0] < 0)
+        want_griswold_buy = (
+            config.use_town_services
+            and not self.griswold_bought_done
+            and has_inv_space
+            and avail_gold_for_gris >= 200
+            and (diff >= 1 or body_armor_empty)
+        )
+
+        def _griswold_upgrade_choice() -> int | None:
+            eq_armor = items_by_id.get(p.InvBody[6]) if len(p.InvBody) > 6 else None
+            eq_helm = items_by_id.get(p.InvBody[0]) if len(p.InvBody) > 0 else None
+            eq_shield = items_by_id.get(p.InvBody[5]) if len(p.InvBody) > 5 else None
+            eq_armor_ac = int(eq_armor._iAC) + max(0, int(eq_armor._iPLAC)) if eq_armor else 0
+            eq_helm_ac = int(eq_helm._iAC) + max(0, int(eq_helm._iPLAC)) if eq_helm else 0
+            eq_shield_ac = int(eq_shield._iAC) + max(0, int(eq_shield._iPLAC)) if eq_shield else 0
+            two_handed = cur_w is not None and cur_w._itype in {ItemType.BOW, ItemType.STAFF}
+
+            best_buy: tuple[float, int] | None = None
+            for sid in frame.storeItems:
+                if sid in owned_set or sid not in items_by_id:
+                    continue
+                sit = items_by_id[sid]
+                price = int(sit._iValue)
+                if price <= 0 or price > avail_gold_for_gris:
+                    continue
+                if sit._iMinStr > p._pStrength or sit._iMinDex > p._pDexterity or sit._iMinMag > p._pMagic:
+                    continue
+                gain = 0.0
+                if sit._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}:
+                    ac = int(sit._iAC) + max(0, int(sit._iPLAC))
+                    if (eq_armor is None and ac >= 5) or ac >= eq_armor_ac + 4:
+                        gain = (ac - eq_armor_ac) * 2.0
+                elif sit._itype == ItemType.HELM:
+                    ac = int(sit._iAC) + max(0, int(sit._iPLAC))
+                    if (eq_helm is None and ac >= 3) or ac >= eq_helm_ac + 3:
+                        gain = (ac - eq_helm_ac) * 1.8
+                elif sit._itype == ItemType.SHIELD and not two_handed:
+                    ac = int(sit._iAC) + max(0, int(sit._iPLAC))
+                    if (eq_shield is None and ac >= 3) or ac >= eq_shield_ac + 3:
+                        gain = (ac - eq_shield_ac) * 1.6
+                elif sit._itype in WEAPON_ITEM_TYPES and not two_handed:
+                    dam = _w_avg_dam(sit)
+                    if dam >= cur_w_dam + 2.5:
+                        gain = (dam - cur_w_dam) * 2.5
+                if gain > 0.0 and (best_buy is None or gain > best_buy[0]):
+                    best_buy = (gain, sit.ID)
+            return best_buy[1] if best_buy is not None else None
+
         # Handle active NPC store menu first
         if frame.stextflag > 0:
             opts = set(frame.storeOption)
-            # Griswold repair submenu
+            # Griswold root menu
             if StoreOption.REPAIR in opts:
                 if config.use_town_services and damaged_ids and p._pGold >= 30 and not self.repaired_done:
                     return cmd_select_store_option(StoreOption.REPAIR)
+                if want_griswold_buy and StoreOption.BUYBASIC in opts:
+                    return cmd_select_store_option(StoreOption.BUYBASIC)
                 self.repaired_done = True
+                self.griswold_bought_done = True
                 return cmd_select_store_option(StoreOption.EXIT)
 
             # Pepin root menu
@@ -261,6 +348,11 @@ class TownWindowController:
                                     )
                                 )
                             return cmd_buy_item(pot_choices[0].ID)
+                    if want_griswold_buy and not (store_set & owned_set):
+                        buy_id = _griswold_upgrade_choice()
+                        if buy_id is not None:
+                            return cmd_buy_item(buy_id)
+                        self.griswold_bought_done = True
 
                 # Done in submenu -> mark current errand complete and go back
                 is_pepin_stock = any(
@@ -271,12 +363,15 @@ class TownWindowController:
                     )
                     for sid in frame.storeItems
                 )
+                is_owned_list = bool(set(frame.storeItems) & owned_set)
                 if is_pepin_stock:
                     self.pepin_done = True
-                elif damaged_ids and not self.repaired_done:
+                elif damaged_ids and not self.repaired_done and is_owned_list:
                     self.repaired_done = True
-                elif unid_ids and not self.cain_done:
+                elif unid_ids and not self.cain_done and is_owned_list:
                     self.cain_done = True
+                elif want_griswold_buy and not self.griswold_bought_done:
+                    self.griswold_bought_done = True
                 else:
                     self.pepin_done = True
                 return cmd_select_store_option(StoreOption.BACK)
@@ -298,21 +393,28 @@ class TownWindowController:
             if want_cain and cain_tw is not None:
                 if max(abs(cain_tw._tx - p._px), abs(cain_tw._ty - p._py)) <= 2:
                     return cmd_talk(cain_tw._tx, cain_tw._ty)
-                return cmd_move(cain_tw._tx, cain_tw._ty)
+                return self._step_toward_town_point(
+                    mapper, mem, cur_pos, (int(cain_tw._tx), int(cain_tw._ty)), towner_positions, config.move_step_stride
+                )
 
-            # 2. Repair equipped gear at Griswold
-            gris_tw = _find_towner("griswold") if (damaged_ids and p._pGold >= 30 and not self.repaired_done) else None
+            # 2. Repair equipped gear & buy high-value AC upgrades at Griswold
+            gris_needed = (damaged_ids and p._pGold >= 30 and not self.repaired_done) or want_griswold_buy
+            gris_tw = _find_towner("griswold") if gris_needed else None
             if gris_tw is not None:
                 if max(abs(gris_tw._tx - p._px), abs(gris_tw._ty - p._py)) <= 2:
                     return cmd_talk(gris_tw._tx, gris_tw._ty)
-                return cmd_move(gris_tw._tx, gris_tw._ty)
+                return self._step_toward_town_point(
+                    mapper, mem, cur_pos, (int(gris_tw._tx), int(gris_tw._ty)), towner_positions, config.move_step_stride
+                )
 
             # 3. Free Pepin Heal & conservative potion stock after Cain/Griswold
             pepin_tw = _find_towner("pepin") if ((needs_free_heal or can_buy_pot) and not self.pepin_done) else None
             if pepin_tw is not None:
                 if max(abs(pepin_tw._tx - p._px), abs(pepin_tw._ty - p._py)) <= 2:
                     return cmd_talk(pepin_tw._tx, pepin_tw._ty)
-                return cmd_move(pepin_tw._tx, pepin_tw._ty)
+                return self._step_toward_town_point(
+                    mapper, mem, cur_pos, (int(pepin_tw._tx), int(pepin_tw._ty)), towner_positions, config.move_step_stride
+                )
 
             # Walk toward Pepin in Tristram (55, 79) at game start if we still want extra starting potions
             if (
