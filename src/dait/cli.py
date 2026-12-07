@@ -13,7 +13,15 @@ from dait.ledger.store import LedgerStore
 from dait.proxy.evaluator import IronmanEvaluatorProxy
 from dait.replay import format_replay_ascii, render_replay_html, verify_replay
 from dait.rules.models import EnforcementMode
-from dait.constants import EXPECTED_ENGINE_NAME, HeroClass
+from dait.constants import (
+    DEFAULT_MAX_RUN_WALL_SECONDS,
+    DEFAULT_MAX_THINK_TIME_SECONDS,
+    DEFAULT_MAX_TOWN_WINDOW_TICKS,
+    DEFAULT_STALL_MAX_SECONDS,
+    DEFAULT_STALL_MAX_TICKS,
+    EXPECTED_ENGINE_NAME,
+    HeroClass,
+)
 from dait.simulator.dapi_sim import (
     SCENARIO_NAMES,
     SyntheticDAPIServer,
@@ -58,6 +66,11 @@ def main() -> None:
 @click.option("--config-ini", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Official diablo.ini file to validate against Rule #11 & SHA-256 attest.")
 @click.option("--server-tps", type=int, default=None, help="Server-injected DevilutionX tick rate in [1..255] TPS (client SetFPS remains blocked).")
 @click.option("--tick-stride", type=int, default=1, show_default=True, help="Forward 1 of N ordinary ticks to agent (interrupts early on HP loss, new monster, or floor change).")
+@click.option("--stall-max-seconds", type=float, default=DEFAULT_STALL_MAX_SECONDS, show_default=True, help="Anti-stall wall timeout (0 disables).")
+@click.option("--stall-max-ticks", type=int, default=DEFAULT_STALL_MAX_TICKS, show_default=True, help="Anti-stall tick timeout (0 disables).")
+@click.option("--max-run-wall-seconds", type=float, default=DEFAULT_MAX_RUN_WALL_SECONDS, show_default=True, help="Max total run wall duration in seconds (0 disables).")
+@click.option("--max-think-time-seconds", type=float, default=DEFAULT_MAX_THINK_TIME_SECONDS, show_default=True, help="Cumulative agent socket wait think-time bank in seconds (0 disables).")
+@click.option("--max-town-window-ticks", type=int, default=DEFAULT_MAX_TOWN_WINDOW_TICKS, show_default=True, help="Per-town-window tick cap (0 disables).")
 def proxy(
     engine_host: str,
     engine_port: int,
@@ -78,6 +91,11 @@ def proxy(
     config_ini: Path | None,
     server_tps: int | None,
     tick_stride: int,
+    stall_max_seconds: float,
+    stall_max_ticks: int,
+    max_run_wall_seconds: float,
+    max_think_time_seconds: float,
+    max_town_window_ticks: int,
 ) -> None:
     """Run the live Ironman Evaluator Proxy in front of DevilutionX + DAPI."""
     resolved_engine_port = None if engine_port == 0 else engine_port
@@ -100,6 +118,11 @@ def proxy(
         config_ini_path=config_ini,
         server_tps=server_tps,
         tick_stride=tick_stride,
+        stall_max_seconds=stall_max_seconds,
+        stall_max_ticks=stall_max_ticks,
+        max_run_wall_seconds=max_run_wall_seconds,
+        max_think_time_seconds=max_think_time_seconds,
+        max_town_window_ticks=max_town_window_ticks,
     )
 
     sim_tag = " [SIMULATOR — UNOFFICIAL]" if ev_proxy.is_simulator else ""
@@ -208,6 +231,13 @@ def autopsy(
 ) -> None:
     """Recompute Causal Autopsy JSON/Markdown/HTML from a saved `telemetry.jsonl`."""
     report, timeseries = CausalAutopsyEngine.from_jsonl(telemetry_jsonl)
+    ds_path = telemetry_jsonl.parent / "death_snapshot.json"
+    death_snapshot = None
+    if ds_path.exists() and ds_path.is_file():
+        try:
+            death_snapshot = json.loads(ds_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            death_snapshot = None
     if json_out is not None:
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(CausalAutopsyEngine.to_json(report), encoding="utf-8")
@@ -216,7 +246,7 @@ def autopsy(
         md_out.write_text(CausalAutopsyEngine.to_markdown(report), encoding="utf-8")
     if html_out is not None:
         html_out.parent.mkdir(parents=True, exist_ok=True)
-        html_out.write_text(render_autopsy_html(report, timeseries), encoding="utf-8")
+        html_out.write_text(render_autopsy_html(report, timeseries, death_snapshot=death_snapshot), encoding="utf-8")
     if json_out is None and md_out is None and html_out is None:
         click.echo(CausalAutopsyEngine.to_markdown(report))
     else:

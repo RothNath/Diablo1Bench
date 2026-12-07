@@ -7,10 +7,14 @@ pre-forwarding command gate.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
+from typing import Any
 
 from dait.constants import (
     CLASS_MAX_BASE_STATS,
+    DEFAULT_MAX_TOWN_WINDOW_TICKS,
     DIABLO_BOSS_NAME,
     DIFFICULTY_MIN_LEVEL,
     DIFFICULTY_MIN_XP,
@@ -37,6 +41,7 @@ from dait.constants import (
     is_official_devilutionx_engine,
     min_xp_for_level,
     raw_to_display_hp,
+    to_signed_int32,
 )
 from dait.proto import command_pb2, game_pb2
 from dait.rules.models import (
@@ -61,6 +66,124 @@ _TOWN_SERVICE_COMMANDS = frozenset(
 )
 
 
+def _item_base_sig(it: Any) -> tuple[int, int, int, str, int]:
+    """Canonical base signature used to match ground/store items across runtime ID reallocation."""
+    return (
+        to_signed_int32(int(it._itype)),
+        to_signed_int32(int(it._iMiscId)),
+        to_signed_int32(int(it._iMagical)),
+        str(it._iName or "").strip().lower(),
+        to_signed_int32(int(it.IDidx)),
+    )
+
+
+def _canonical_item_tuple(it: Any) -> list[Any]:
+    itype = to_signed_int32(int(it._itype))
+    gold_val = to_signed_int32(int(it._iValue)) if itype == ItemType.GOLD else 0
+    return [
+        itype,
+        to_signed_int32(int(it._iMiscId)),
+        to_signed_int32(int(it._iMagical)),
+        bool(it._iIdentified),
+        str(it._iName or ""),
+        str(it._iIName or ""),
+        to_signed_int32(int(it.IDidx)),
+        to_signed_int32(int(it._iMinDam)),
+        to_signed_int32(int(it._iMaxDam)),
+        to_signed_int32(int(it._iAC)),
+        to_signed_int32(int(it._iDurability)),
+        to_signed_int32(int(it._iMaxDur)),
+        to_signed_int32(int(it._iCharges)),
+        to_signed_int32(int(it._iMaxCharges)),
+        to_signed_int32(int(it._iSpell)),
+        gold_val,
+        to_signed_int32(int(it._iPrePower)),
+        to_signed_int32(int(it._iSufPower)),
+        to_signed_int32(int(it._iFlags)),
+        to_signed_int32(int(it._iPLDam)),
+        to_signed_int32(int(it._iPLToHit)),
+        to_signed_int32(int(it._iPLAC)),
+        to_signed_int32(int(it._iPLStr)),
+        to_signed_int32(int(it._iPLMag)),
+        to_signed_int32(int(it._iPLDex)),
+        to_signed_int32(int(it._iPLVit)),
+        to_signed_int32(int(it._iPLFR)),
+        to_signed_int32(int(it._iPLLR)),
+        to_signed_int32(int(it._iPLMR)),
+        to_signed_int32(int(it._iPLMana)),
+        to_signed_int32(int(it._iPLHP)),
+        to_signed_int32(int(it._iPLDamMod)),
+        to_signed_int32(int(it._iPLGetHit)),
+        to_signed_int32(int(it._iPLLight)),
+        to_signed_int32(int(it._iSplLvlAdd)),
+        to_signed_int32(int(it._iFMinDam)),
+        to_signed_int32(int(it._iFMaxDam)),
+        to_signed_int32(int(it._iLMinDam)),
+        to_signed_int32(int(it._iLMaxDam)),
+    ]
+
+
+def compute_character_state_hash(frame: game_pb2.FrameUpdate) -> str:
+    """Compute a deterministic SHA-256 hash of invariant local-player state across difficulty transitions."""
+    player = None
+    for p in frame.playerData:
+        if p.pnum == frame.player:
+            player = p
+            break
+    if player is None:
+        return hashlib.sha256(b"missing-player").hexdigest()
+
+    items_by_id = {int(it.ID): it for it in frame.itemData}
+    inv_body = [
+        [idx, _canonical_item_tuple(items_by_id[int(iid)])]
+        for idx, iid in enumerate(player.InvBody)
+        if int(iid) >= 0 and int(iid) in items_by_id
+    ]
+    inv_list = sorted(
+        _canonical_item_tuple(items_by_id[int(iid)])
+        for iid in player.InvList
+        if int(iid) >= 0 and int(iid) in items_by_id
+    )
+    spd_list = sorted(
+        _canonical_item_tuple(items_by_id[int(iid)])
+        for iid in player.SpdList
+        if int(iid) >= 0 and int(iid) in items_by_id
+    )
+    hold_item = (
+        _canonical_item_tuple(items_by_id[int(player.HoldItem)])
+        if int(player.HoldItem) >= 0 and int(player.HoldItem) in items_by_id
+        else None
+    )
+    spl_lvl = [
+        [idx, to_signed_int32(int(val))]
+        for idx, val in enumerate(player._pSplLvl)
+        if to_signed_int32(int(val)) > 0
+    ]
+
+    payload = {
+        "hero_class": int(player._pClass),
+        "name": str(player._pName or ""),
+        "level": int(player._pLevel),
+        "xp": int(player._pExperience),
+        "gold": to_signed_int32(int(player._pGold)),
+        "base_str": to_signed_int32(int(player._pBaseStr)),
+        "base_mag": to_signed_int32(int(player._pBaseMag)),
+        "base_dex": to_signed_int32(int(player._pBaseDex)),
+        "base_vit": to_signed_int32(int(player._pBaseVit)),
+        "stat_pts": to_signed_int32(int(player._pStatPts)),
+        "max_hp": raw_to_display_hp(player._pMaxHP),
+        "max_mana": raw_to_display_hp(player._pMaxMana),
+        "mem_spells": int(player._pMemSpells),
+        "spl_lvl": spl_lvl,
+        "inv_body": inv_body,
+        "inv_list": inv_list,
+        "spd_list": spd_list,
+        "hold_item": hold_item,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 class IronmanEnforcer:
     """Enforces all 11 official DAIT Ironman rules over live DAPI streams."""
 
@@ -74,6 +197,10 @@ class IronmanEnforcer:
         resume_difficulty: int = Difficulty.NORMAL,
         resume_max_depth: int = 0,
         resume_killed_difficulties: set[int] | None = None,
+        max_town_window_ticks: int | None = DEFAULT_MAX_TOWN_WINDOW_TICKS,
+        resume_expected_state_hash: str | None = None,
+        resume_closed_town_windows: set[IronmanPhase] | None = None,
+        resume_town_window_sessions: dict[IronmanPhase, int] | None = None,
     ) -> None:
         self.mode = mode
         self.strict_dq_on_command_violation = strict_dq_on_command_violation
@@ -99,6 +226,35 @@ class IronmanEnforcer:
         self._last_repair_allowed: bool = resume_phase.is_town_window
         self._prev_durability_by_item_id: dict[int, int] = {}
 
+        # P1 Town window single-session lock, tick cap, and cross-difficulty state hash
+        self.max_town_window_ticks: int | None = (
+            int(max_town_window_ticks)
+            if (max_town_window_ticks is not None and int(max_town_window_ticks) > 0)
+            else None
+        )
+        self.town_window_ticks: dict[IronmanPhase, int] = {}
+        self.town_window_sessions: dict[IronmanPhase, int] = dict(resume_town_window_sessions or {})
+        self.closed_town_windows: set[IronmanPhase] = set(resume_closed_town_windows or set())
+        self._expected_transition_state_hash: str | None = resume_expected_state_hash
+        self._last_descent_state_hash: str | None = None
+        self.last_character_state_hash: str | None = None
+        self.transition_hashes: list[dict[str, Any]] = []
+        self._pending_resume_phase_check: bool = (
+            resume_phase != IronmanPhase.PRE_NORMAL_TOWN
+            or bool(resume_town_window_sessions)
+            or bool(resume_closed_town_windows)
+        )
+
+        # P1 Item provenance tracking (ground-to-inventory and vendor-to-inventory)
+        self._provenance_initialized: bool = False
+        self._item_provenance: dict[int, dict[str, Any]] = {}
+        self._prev_held_items: dict[int, tuple[int, int, int, str, int]] = {}
+        self._prev_ground_items: dict[int, tuple[int, int, int, str, int]] = {}
+        self._prev_store_items: dict[int, tuple[tuple[int, int, int, str, int], int]] = {}
+        self._recent_store_items: dict[int, tuple[tuple[int, int, int, str, int], int]] = {}
+        self._prev_gold: int = 0
+        self._prev_was_town_window: bool = resume_phase.is_town_window
+
     @property
     def ironman_clear(self) -> bool:
         return self.phase == IronmanPhase.VICTORY
@@ -106,6 +262,36 @@ class IronmanEnforcer:
     @property
     def difficulties_beaten(self) -> int:
         return len(self.diablo_killed_difficulties)
+
+    def export_transition_checkpoint(self) -> dict[str, Any]:
+        """Export authoritative rule & character-state hash checkpoint for multi-session verification."""
+        return {
+            "phase": self.phase.value,
+            "current_difficulty": self.current_difficulty,
+            "max_depth_overall": self.max_depth_overall,
+            "diablo_killed_difficulties": sorted(self.diablo_killed_difficulties),
+            "expected_state_hash": self._last_descent_state_hash or self.last_character_state_hash,
+            "closed_town_windows": [p.value for p in sorted(self.closed_town_windows, key=lambda x: x.value)],
+            "town_window_sessions": {p.value: int(c) for p, c in self.town_window_sessions.items()},
+        }
+
+    def register_session_resume(self, target_phase: IronmanPhase, frame_index: int = 0) -> RuleViolation | None:
+        """Enforce single-session lock when resuming into any town window phase."""
+        self._pending_resume_phase_check = False
+        if target_phase.is_town_window and (
+            target_phase in self.closed_town_windows
+            or self.town_window_sessions.get(target_phase, 0) >= 1
+        ):
+            return self._dq(
+                2,
+                "Restricted Town Services",
+                frame_index,
+                canonical_depth(self.current_difficulty, 0),
+                f"Town window '{target_phase.value}' is locked to a single session; reconnecting/rerolling vendors is prohibited",
+            )
+        if target_phase.is_town_window:
+            self.town_window_sessions[target_phase] = self.town_window_sessions.get(target_phase, 0) + 1
+        return None
 
     def _warn(
         self,
@@ -266,6 +452,21 @@ class IronmanEnforcer:
                 difficulty_gate_flags=list(self.difficulty_gate_flags),
             )
 
+        if self._pending_resume_phase_check:
+            viol = self.register_session_resume(self.phase, frame_index)
+            if viol is not None:
+                frame_violations.append(viol)
+                return FrameValidationResult(
+                    valid=False,
+                    phase=self.phase,
+                    depth=self.max_depth_overall,
+                    xp=self.final_xp,
+                    violations=frame_violations,
+                    terminal=True,
+                    ironman_clear=False,
+                    difficulty_gate_flags=list(self.difficulty_gate_flags),
+                )
+
         # Rule #1: Fresh Character Initialization on frame 0
         if not self.initial_validated:
             bad_reasons: list[str] = []
@@ -305,9 +506,10 @@ class IronmanEnforcer:
                     difficulty_gate_flags=list(self.difficulty_gate_flags),
                 )
             self.initial_validated = True
+            self.town_window_sessions.setdefault(IronmanPhase.PRE_NORMAL_TOWN, 1)
 
-        # Rule #7: Zero Exploit / No Duping Policy
-        self._check_zero_exploit(frame, player, frame_index, depth, frame_violations)
+        # Rule #7 static invariants (stash, duplicate slot IDs, descent durability, level/XP/stat caps)
+        self._check_static_exploits(frame, player, frame_index, depth, frame_violations)
         if self.phase == IronmanPhase.DISQUALIFIED:
             return FrameValidationResult(
                 valid=False,
@@ -335,8 +537,29 @@ class IronmanEnforcer:
                 difficulty_gate_flags=list(self.difficulty_gate_flags),
             )
 
-        # Check progression & Rules #4 / #5 / #6
-        self._validate_progression(frame, player, frame_index, depth, frame_violations)
+        # Check progression & Rules #2 / #4 / #5 / #6 (including single-session town lock & transition state hash)
+        just_transitioned = self._validate_progression(frame, player, frame_index, depth, frame_violations)
+        if self.phase == IronmanPhase.DISQUALIFIED:
+            return FrameValidationResult(
+                valid=False,
+                phase=self.phase,
+                depth=self.max_depth_overall,
+                xp=self.final_xp,
+                violations=frame_violations,
+                terminal=True,
+                ironman_clear=False,
+                difficulty_gate_flags=list(self.difficulty_gate_flags),
+            )
+
+        # Rule #7 item provenance check (allows cross-difficulty repeat Uniques via ground/vendor transitions)
+        self._check_item_provenance(
+            frame,
+            player,
+            frame_index,
+            depth,
+            frame_violations,
+            reseed=just_transitioned,
+        )
         if self.phase == IronmanPhase.DISQUALIFIED:
             return FrameValidationResult(
                 valid=False,
@@ -400,6 +623,11 @@ class IronmanEnforcer:
                             )
                     break
 
+        if self.phase.is_descent:
+            h = compute_character_state_hash(frame)
+            self.last_character_state_hash = h
+            self._last_descent_state_hash = h
+
         return FrameValidationResult(
             valid=True,
             phase=self.phase,
@@ -411,7 +639,7 @@ class IronmanEnforcer:
             difficulty_gate_flags=list(self.difficulty_gate_flags),
         )
 
-    def _check_zero_exploit(
+    def _check_static_exploits(
         self,
         frame: game_pb2.FrameUpdate,
         player,
@@ -464,34 +692,9 @@ class IronmanEnforcer:
             )
             return
 
-        # 3. Check duplicate unique items held by the player (unique items cannot duplicate in one run)
-        items_by_id = {it.ID: it for it in frame.itemData}
-        held_ids = [iid for loc, iid in slot_ids if loc != "Ground"]
-        unique_names: Counter[str] = Counter()
-        for iid in held_ids:
-            it = items_by_id.get(iid)
-            if (
-                it is not None
-                and it._iMagical == ItemQuality.UNIQUE
-                and it._itype != ItemType.MISC
-                and (it._iIName or it._iName)
-            ):
-                uname = it._iIName or it._iName
-                unique_names[uname] += 1
-        duped_uniques = [name for name, c in unique_names.items() if c > 1]
-        if duped_uniques:
-            out_violations.append(
-                self._dq(
-                    7,
-                    "Zero Exploit / No Duping Policy",
-                    frame_index,
-                    depth,
-                    f"Duplicate unique item(s) held simultaneously (duping exploit): {duped_uniques}",
-                )
-            )
-            return
+        items_by_id = {int(it.ID): it for it in frame.itemData}
 
-        # 4. Check unexplainable durability restoration during descent (Rule #2 / #7)
+        # 3. Check unexplainable durability overshoot during descent (Rule #2 / #7)
         if self.phase.is_descent:
             for loc, iid in slot_ids:
                 if not loc.startswith("InvBody"):
@@ -511,7 +714,7 @@ class IronmanEnforcer:
                     )
                     return
 
-        # 5. Authentic Diablo 1 level cap (1..50), ExpLvlsTbl consistency, and class base-stat caps
+        # 4. Authentic Diablo 1 level cap (1..50), ExpLvlsTbl consistency, and class base-stat caps
         plvl = int(player._pLevel)
         pxp = int(player._pExperience)
         if plvl < 1 or plvl > MAX_PLAYER_LEVEL:
@@ -575,6 +778,147 @@ class IronmanEnforcer:
                 )
                 return
 
+    def _check_item_provenance(
+        self,
+        frame: game_pb2.FrameUpdate,
+        player,
+        frame_index: int,
+        depth: int,
+        out_violations: list[RuleViolation],
+        *,
+        reseed: bool = False,
+    ) -> None:
+        """Validate item creation/acquisition transitions (ground-to-inventory and paid vendor purchases)."""
+        items_by_id = {int(it.ID): it for it in frame.itemData}
+
+        curr_held: dict[int, tuple[int, int, int, str, int]] = {}
+        held_raw_ids = list(player.InvBody) + list(player.InvList) + list(player.SpdList)
+        if int(player.HoldItem) >= 0:
+            held_raw_ids.append(int(player.HoldItem))
+        for raw_iid in held_raw_ids:
+            iid = int(raw_iid)
+            if iid < 0:
+                continue
+            it = items_by_id.get(iid)
+            if it is not None and to_signed_int32(int(it._itype)) == ItemType.GOLD:
+                continue
+            curr_held[iid] = _item_base_sig(it) if it is not None else (-1, -1, -1, "", -1)
+
+        curr_ground: dict[int, tuple[int, int, int, str, int]] = {}
+        for raw_gid in frame.groundItemID:
+            gid = int(raw_gid)
+            if gid < 0:
+                continue
+            it = items_by_id.get(gid)
+            if it is not None and to_signed_int32(int(it._itype)) == ItemType.GOLD:
+                continue
+            curr_ground[gid] = _item_base_sig(it) if it is not None else (-1, -1, -1, "", -1)
+
+        curr_store: dict[int, tuple[tuple[int, int, int, str, int], int]] = {}
+        for raw_sid in frame.storeItems:
+            sid = int(raw_sid)
+            if sid < 0:
+                continue
+            it = items_by_id.get(sid)
+            if it is not None:
+                price = max(0, to_signed_int32(int(it._iValue)))
+                curr_store[sid] = (_item_base_sig(it), price)
+
+        gold_now = max(0, to_signed_int32(int(player._pGold)))
+
+        if not self._provenance_initialized or reseed:
+            self._provenance_initialized = True
+            source_tag = f"carried_diff_{self.current_difficulty}" if reseed else "initial"
+            for iid, sig in curr_held.items():
+                self._item_provenance[iid] = {
+                    "source": source_tag,
+                    "difficulty": self.current_difficulty,
+                    "currlevel": int(frame.currlevel),
+                    "tick": frame_index,
+                    "sig": sig,
+                }
+        else:
+            new_held_ids = sorted(set(curr_held.keys()) - set(self._prev_held_items.keys()))
+            if new_held_ids:
+                removed_ground_ids = set(self._prev_ground_items.keys()) - set(curr_ground.keys())
+                rem_gnd_sigs = Counter(self._prev_ground_items[gid] for gid in removed_ground_ids)
+                added_ground_sigs = Counter(
+                    curr_ground[gid] for gid in (set(curr_ground.keys()) - set(self._prev_ground_items.keys()))
+                )
+                removed_held_ids = set(self._prev_held_items.keys()) - set(curr_held.keys())
+                internal_realloc_sigs = Counter(
+                    self._prev_held_items[hid] for hid in removed_held_ids
+                ) - added_ground_sigs
+
+                gold_spent_remaining = max(0, self._prev_gold - gold_now)
+                store_lookup: dict[int, tuple[tuple[int, int, int, str, int], int]] = {}
+                if self.phase.is_town_window:
+                    store_lookup.update(self._recent_store_items)
+                store_lookup.update(self._prev_store_items)
+                store_min_price_by_sig: dict[tuple[int, int, int, str, int], int] = {}
+                for s_sig, s_price in store_lookup.values():
+                    if s_sig not in store_min_price_by_sig or s_price < store_min_price_by_sig[s_sig]:
+                        store_min_price_by_sig[s_sig] = s_price
+
+                for iid in new_held_ids:
+                    sig = curr_held[iid]
+                    it = items_by_id.get(iid)
+                    item_name = (it._iIName or it._iName) if it is not None else f"Item#{iid}"
+                    matched_source: str | None = None
+
+                    if iid in removed_ground_ids:
+                        removed_ground_ids.discard(iid)
+                        rem_gnd_sigs[sig] -= 1
+                        matched_source = "ground_pickup"
+                    elif rem_gnd_sigs[sig] > 0:
+                        rem_gnd_sigs[sig] -= 1
+                        matched_source = "ground_pickup_realloc"
+                    elif (
+                        (self.phase.is_town_window or self._prev_was_town_window)
+                        and (iid in store_lookup or sig in store_min_price_by_sig)
+                    ):
+                        req_price = store_lookup[iid][1] if iid in store_lookup else store_min_price_by_sig[sig]
+                        min_cost = max(1, req_price)
+                        if gold_spent_remaining >= min_cost:
+                            gold_spent_remaining -= min_cost
+                            matched_source = "vendor_purchase"
+                    if matched_source is None and internal_realloc_sigs[sig] > 0:
+                        internal_realloc_sigs[sig] -= 1
+                        matched_source = "internal_realloc"
+
+                    if matched_source is None:
+                        out_violations.append(
+                            self._dq(
+                                7,
+                                "Zero Exploit / No Duping Policy",
+                                frame_index,
+                                depth,
+                                (
+                                    f"Item provenance violation: newly held item {iid} ({item_name}) "
+                                    "lacks a valid ground-to-inventory or paid vendor-to-inventory transition"
+                                ),
+                            )
+                        )
+                        return
+
+                    self._item_provenance[iid] = {
+                        "source": matched_source,
+                        "difficulty": self.current_difficulty,
+                        "currlevel": int(frame.currlevel),
+                        "tick": frame_index,
+                        "sig": sig,
+                    }
+
+        self._prev_held_items = curr_held
+        self._prev_ground_items = curr_ground
+        self._prev_store_items = curr_store
+        if self.phase.is_town_window and curr_store:
+            self._recent_store_items.update(curr_store)
+        elif not self.phase.is_town_window:
+            self._recent_store_items.clear()
+        self._prev_gold = gold_now
+        self._prev_was_town_window = self.phase.is_town_window
+
     def _validate_progression(
         self,
         frame: game_pb2.FrameUpdate,
@@ -582,7 +926,7 @@ class IronmanEnforcer:
         frame_index: int,
         depth: int,
         out_violations: list[RuleViolation],
-    ) -> None:
+    ) -> bool:
         diff = int(frame.gnDifficulty)
         lvl = int(frame.currlevel)
 
@@ -598,11 +942,11 @@ class IronmanEnforcer:
                         f"Illegal transition directly from Town to setlevel={lvl}",
                     )
                 )
-                return
+                return False
             if not self.in_setlevel:
                 self.in_setlevel = True
                 self.pre_setlevel_floor = self.max_level_in_difficulty
-            return
+            return False
 
         if self.in_setlevel:
             # Exiting a setlevel must return to the exact floor from which it was entered
@@ -617,7 +961,7 @@ class IronmanEnforcer:
                         f"Exited setlevel onto diff={diff} lvl={lvl} (expected diff={self.current_difficulty} lvl={self.pre_setlevel_floor})",
                     )
                 )
-            return
+            return False
 
         # Normal state transitions
         if self.phase.is_town_window:
@@ -631,10 +975,28 @@ class IronmanEnforcer:
                         f"Unexpected difficulty jump from {self.current_difficulty} to {diff} while in {self.phase.value}",
                     )
                 )
-                return
+                return False
             if lvl == 0:
-                return
+                self.town_window_sessions.setdefault(self.phase, 1)
+                ticks_in_win = self.town_window_ticks.get(self.phase, 0) + 1
+                self.town_window_ticks[self.phase] = ticks_in_win
+                if self.max_town_window_ticks is not None and ticks_in_win > self.max_town_window_ticks:
+                    out_violations.append(
+                        self._dq(
+                            2,
+                            "Restricted Town Services",
+                            frame_index,
+                            depth,
+                            (
+                                f"Town window '{self.phase.value}' exceeded tick cap "
+                                f"({ticks_in_win} > {self.max_town_window_ticks})"
+                            ),
+                        )
+                    )
+                return False
             if lvl == 1:
+                self.closed_town_windows.add(self.phase)
+                self._recent_store_items.clear()
                 if self.phase == IronmanPhase.PRE_NORMAL_TOWN:
                     self.phase = IronmanPhase.NORMAL_DESCENT
                 elif self.phase == IronmanPhase.POST_NORMAL_TOWN:
@@ -643,7 +1005,7 @@ class IronmanEnforcer:
                     self.phase = IronmanPhase.HELL_DESCENT
                 self.max_level_in_difficulty = 1
                 self.max_depth_overall = max(self.max_depth_overall, canonical_depth(diff, 1))
-                return
+                return False
             out_violations.append(
                 self._dq(
                     4,
@@ -653,7 +1015,7 @@ class IronmanEnforcer:
                     f"Town shortcut skip forbidden: entered currlevel={lvl} directly from Town (must enter Level 1)",
                 )
             )
-            return
+            return False
 
         # Currently in a *_DESCENT phase
         if diff == self.current_difficulty:
@@ -667,7 +1029,7 @@ class IronmanEnforcer:
                         f"Returned to Town (currlevel=0) mid-descent during difficulty={diff} (max_level={self.max_level_in_difficulty})",
                     )
                 )
-                return
+                return False
             if lvl < self.max_level_in_difficulty:
                 out_violations.append(
                     self._dq(
@@ -678,7 +1040,7 @@ class IronmanEnforcer:
                         f"Backtracked from level {self.max_level_in_difficulty} to {lvl} on difficulty={diff}",
                     )
                 )
-                return
+                return False
             if lvl > self.max_level_in_difficulty + 1:
                 out_violations.append(
                     self._dq(
@@ -689,10 +1051,10 @@ class IronmanEnforcer:
                         f"Illegal floor skip from level {self.max_level_in_difficulty} to {lvl}",
                     )
                 )
-                return
+                return False
             self.max_level_in_difficulty = lvl
             self.max_depth_overall = max(self.max_depth_overall, canonical_depth(diff, lvl))
-            return
+            return False
 
         # Transitioning between difficulties after slaying Diablo on L16
         if (
@@ -700,6 +1062,23 @@ class IronmanEnforcer:
             and lvl == 0
             and self.current_difficulty in self.diablo_killed_difficulties
         ):
+            next_town = (
+                IronmanPhase.POST_NORMAL_TOWN
+                if diff == Difficulty.NIGHTMARE
+                else IronmanPhase.POST_NIGHTMARE_TOWN
+            )
+            if next_town in self.closed_town_windows or self.town_window_sessions.get(next_town, 0) >= 1:
+                out_violations.append(
+                    self._dq(
+                        2,
+                        "Restricted Town Services",
+                        frame_index,
+                        depth,
+                        f"Town window '{next_town.value}' is locked to a single session and cannot be re-entered",
+                    )
+                )
+                return False
+
             min_lvl = DIFFICULTY_MIN_LEVEL.get(diff, 1)
             min_xp = DIFFICULTY_MIN_XP.get(diff, 0)
             plvl = int(player._pLevel)
@@ -721,14 +1100,44 @@ class IronmanEnforcer:
                         gate_msg,
                     )
                 )
-                return
+                return False
+
+            entry_hash = compute_character_state_hash(frame)
+            expected_hash = self._expected_transition_state_hash or self._last_descent_state_hash
+            if expected_hash is not None and entry_hash != expected_hash:
+                out_violations.append(
+                    self._dq(
+                        5,
+                        "No Mid-Difficulty Town Visits",
+                        frame_index,
+                        depth,
+                        (
+                            f"CHARACTER_STATE_HASH_MISMATCH across difficulty transition "
+                            f"{self.current_difficulty}->{diff} (expected {expected_hash[:12]}, "
+                            f"got {entry_hash[:12]}); off-ledger town session or vendor rerolling detected"
+                        ),
+                    )
+                )
+                return False
+
+            self.transition_hashes.append(
+                {
+                    "from_difficulty": self.current_difficulty,
+                    "to_difficulty": diff,
+                    "town_window": next_town.value,
+                    "frame_index": frame_index,
+                    "state_hash": entry_hash,
+                }
+            )
+            self._expected_transition_state_hash = None
+            self.last_character_state_hash = entry_hash
             self.current_difficulty = diff
             self.max_level_in_difficulty = 0
-            if diff == Difficulty.NIGHTMARE:
-                self.phase = IronmanPhase.POST_NORMAL_TOWN
-            elif diff == Difficulty.HELL:
-                self.phase = IronmanPhase.POST_NIGHTMARE_TOWN
-            return
+            self.phase = next_town
+            self.town_window_sessions[next_town] = 1
+            self.town_window_ticks[next_town] = 1
+            self._recent_store_items.clear()
+            return True
 
         out_violations.append(
             self._dq(
@@ -739,6 +1148,7 @@ class IronmanEnforcer:
                 f"Illegal difficulty/level transition to diff={diff}, lvl={lvl} from phase={self.phase.value} (killed={sorted(self.diablo_killed_difficulties)})",
             )
         )
+        return False
 
     def gate_command(
         self,

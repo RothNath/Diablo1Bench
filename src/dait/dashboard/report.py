@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import html
-from typing import Iterable
+import json
+from pathlib import Path
+from typing import Any, Iterable
 
 from dait.ledger.store import LeaderboardEntry, RunReceipt
 from dait.telemetry.models import AutopsyReport, TimeseriesPoint
@@ -139,6 +141,19 @@ code {
 .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; }
 ul.recs { margin: 0; padding-left: 20px; }
 ul.recs li { margin-bottom: 6px; }
+.morgue-meta { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; font-size: 12px; }
+.morgue-stat { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
+.morgue-drain { border-color: rgba(239,68,68,0.55); background: rgba(239,68,68,0.12); color: var(--crimson); font-weight: 700; }
+.pill { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 11px; font-weight: 700; margin-left: 4px; }
+.pill-unid { background: rgba(245,158,11,0.18); color: var(--amber); border: 1px solid rgba(245,158,11,0.45); }
+.pill-cursed { background: rgba(239,68,68,0.18); color: var(--crimson); border: 1px solid rgba(239,68,68,0.45); }
+.pill-magic { background: rgba(56,189,248,0.14); color: var(--sky); }
+.pill-unique { background: rgba(167,139,250,0.18); color: var(--violet); }
+.belt-grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 6px; margin: 8px 0 14px; }
+.belt-slot { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 6px; padding: 6px; font-size: 11px; text-align: center; min-height: 44px; }
+.inv-grid { display: grid; grid-template-columns: repeat(10, minmax(22px, 1fr)); gap: 3px; max-width: 360px; margin: 8px 0 12px; }
+.inv-cell { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 3px; font-size: 10px; text-align: center; padding: 3px 0; color: var(--muted); }
+.inv-cell-full { background: rgba(56,189,248,0.18); border-color: rgba(56,189,248,0.55); color: var(--text); font-weight: 700; }
 footer { margin-top: 28px; color: var(--muted); font-size: 12px; text-align: center; }
 """
 
@@ -292,7 +307,180 @@ def _render_attribution_svg(report: AutopsyReport) -> str:
     return f'<svg viewBox="0 0 {w} {h}" width="100%" height="auto" role="img" aria-label="Credit Assignment Attribution">{"".join(rows_svg)}</svg>'
 
 
-def render_autopsy_html(report: AutopsyReport, timeseries: Iterable[TimeseriesPoint] = ()) -> str:
+def _coerce_snapshot_dict(death_snapshot: Any) -> dict[str, Any] | None:
+    if death_snapshot is None:
+        return None
+    if hasattr(death_snapshot, "model_dump"):
+        return death_snapshot.model_dump()
+    if isinstance(death_snapshot, dict):
+        return death_snapshot
+    return None
+
+
+def _format_morgue_item_cell(item: dict[str, Any]) -> tuple[str, str, str]:
+    name = html.escape(str(item.get("name", "Unknown")))
+    true_name = item.get("true_name")
+    identified = item.get("identified", True)
+    quality = str(item.get("quality", "NORMAL"))
+    pills: list[str] = []
+    if quality == "UNIQUE":
+        pills.append('<span class="pill pill-unique">UNIQUE</span>')
+    elif quality == "MAGIC":
+        pills.append('<span class="pill pill-magic">MAGIC</span>')
+    if not identified and (quality != "NORMAL" or true_name or item.get("true_affixes")):
+        pills.append('<span class="pill pill-unid">UNIDENTIFIED</span>')
+    aff = item.get("true_affixes") or {}
+    if isinstance(aff, dict) and aff.get("cursed"):
+        pills.append('<span class="pill pill-cursed">CURSED</span>')
+
+    name_html = f"<strong>{name}</strong>{''.join(pills)}"
+    if true_name:
+        name_html += f'<div class="subtitle" style="font-size:11px">True Name: <code>{html.escape(str(true_name))}</code></div>'
+
+    if item.get("indestructible"):
+        dur_html = "Indestruct."
+    elif "max_dur" in item:
+        dur_html = f"{int(item.get('dur', 0))}/{int(item['max_dur'])}"
+    elif "max_charges" in item:
+        dur_html = f"{int(item.get('charges', 0))}/{int(item['max_charges'])} chg"
+    else:
+        dur_html = "—"
+
+    parts: list[str] = []
+    if "ac" in item:
+        parts.append(f"AC {int(item['ac'])}")
+    if "min_dam" in item or "max_dam" in item:
+        parts.append(f"Dmg {int(item.get('min_dam', 0))}-{int(item.get('max_dam', 0))}")
+    if item.get("spell"):
+        parts.append(f"Spell {html.escape(str(item['spell']))}")
+    if isinstance(aff, dict):
+        for k, v in aff.items():
+            if k == "cursed":
+                continue
+            parts.append(f"{html.escape(str(k))}={html.escape(str(v))}")
+    aff_html = f"<code>{', '.join(parts)}</code>" if parts else "—"
+    return name_html, dur_html, aff_html
+
+
+def _render_morgue_snapshot_html(death_snapshot: Any, *, compact: bool = False) -> str:
+    snap = _coerce_snapshot_dict(death_snapshot)
+    if not snap:
+        return ""
+
+    gold = int(snap.get("gold", 0))
+    base_mhp = int(snap.get("base_max_hp", snap.get("current_max_hp", 0)))
+    curr_mhp = int(snap.get("current_max_hp", 0))
+    perm_hp = int(snap.get("permanent_hp_lost", max(0, base_mhp - curr_mhp)))
+    base_mmp = int(snap.get("base_max_mana", snap.get("current_max_mana", 0)))
+    curr_mmp = int(snap.get("current_max_mana", 0))
+    perm_mana = int(snap.get("permanent_mana_lost", max(0, base_mmp - curr_mmp)))
+    stats = snap.get("stats") or {}
+    resists = snap.get("resistances") or {}
+    spells = snap.get("spell_levels") or {}
+    equipped = snap.get("equipped") or []
+    inventory = snap.get("inventory") or []
+    belt = snap.get("belt") or []
+    hold_item = snap.get("hold_item")
+    inv_grid = snap.get("inventory_grid")
+
+    drain_badge = (
+        f'<div class="morgue-stat morgue-drain">Black Death Drain: -{perm_hp} MaxHP (Base {base_mhp} → Curr {curr_mhp})</div>'
+        if perm_hp > 0
+        else f'<div class="morgue-stat">MaxHP (Base/Curr): <strong>{base_mhp}/{curr_mhp}</strong></div>'
+    )
+    mana_drain = (
+        f" (-{perm_mana} drained)"
+        if perm_mana > 0
+        else ""
+    )
+    spell_str = (
+        ", ".join(f"{html.escape(str(k))} Lv.{int(v)}" for k, v in sorted(spells.items()))
+        if spells
+        else "None"
+    )
+    meta_html = (
+        '<div class="morgue-meta">'
+        f'<div class="morgue-stat">Captured Tick <code>{int(snap.get("captured_tick", 0))}</code> (Death @ <code>{int(snap.get("death_tick", 0))}</code>)</div>'
+        f'<div class="morgue-stat">Pre-Death Gold: <strong>{gold:,}g</strong></div>'
+        f"{drain_badge}"
+        f'<div class="morgue-stat">MaxMana (Base/Curr): <strong>{base_mmp}/{curr_mmp}</strong>{mana_drain}</div>'
+        f'<div class="morgue-stat">Stats: STR {int(stats.get("str", 0))} · MAG {int(stats.get("mag", 0))} · DEX {int(stats.get("dex", 0))} · VIT {int(stats.get("vit", 0))} · AC {int(stats.get("ac", 0))}</div>'
+        f'<div class="morgue-stat">Resists: Magic {int(resists.get("magic", 0))}% · Fire {int(resists.get("fire", 0))}% · Light {int(resists.get("lightning", 0))}%</div>'
+        f'<div class="morgue-stat">Spells: <code>{spell_str}</code></div>'
+        "</div>"
+    )
+
+    eq_rows: list[str] = []
+    for it in equipped:
+        slot_lbl = html.escape(str(it.get("slot_name", f"Slot {it.get('slot', '')}")))
+        n_html, d_html, a_html = _format_morgue_item_cell(it)
+        eq_rows.append(f"<tr><td><code>{slot_lbl}</code></td><td>{n_html}</td><td>{d_html}</td><td>{a_html}</td></tr>")
+    if not eq_rows:
+        eq_rows.append('<tr><td colspan="4" class="subtitle">No equipped items captured.</td></tr>')
+
+    belt_by_slot = {int(b.get("slot", -1)): b for b in belt if isinstance(b, dict)}
+    belt_cells: list[str] = []
+    for slot_idx in range(8):
+        b = belt_by_slot.get(slot_idx)
+        if b is not None:
+            belt_cells.append(
+                f'<div class="belt-slot"><div style="color:var(--muted);font-size:10px">Belt {slot_idx + 1}</div>'
+                f'<div><strong>{html.escape(str(b.get("name", "Item")))}</strong></div></div>'
+            )
+        else:
+            belt_cells.append(
+                f'<div class="belt-slot" style="opacity:0.45"><div style="font-size:10px">Belt {slot_idx + 1}</div><div>Empty</div></div>'
+            )
+
+    grid_html = ""
+    if isinstance(inv_grid, list) and len(inv_grid) == 4:
+        cells_html: list[str] = []
+        for row in inv_grid:
+            for cell in list(row)[:10]:
+                cval = int(cell)
+                cls = "inv-cell inv-cell-full" if cval != 0 else "inv-cell"
+                cells_html.append(f'<div class="{cls}">{cval if cval != 0 else "·"}</div>')
+        grid_html = (
+            f'<div style="font-size:12px;color:var(--muted);margin-top:6px">10×4 Inventory Grid ({int(snap.get("inventory_grid_occupied", 0))}/40 cells occupied)</div>'
+            f'<div class="inv-grid">{"".join(cells_html)}</div>'
+        )
+
+    inv_rows: list[str] = []
+    for idx, it in enumerate(inventory):
+        n_html, d_html, a_html = _format_morgue_item_cell(it)
+        slot_num = int(it.get("inv_index", idx))
+        inv_rows.append(f"<tr><td><code>#{slot_num}</code></td><td>{n_html}</td><td>{d_html}</td><td>{a_html}</td></tr>")
+    if hold_item:
+        n_html, d_html, a_html = _format_morgue_item_cell(hold_item)
+        inv_rows.append(f'<tr><td><code>CURSOR</code></td><td>{n_html}</td><td>{d_html}</td><td>{a_html}</td></tr>')
+    if not inv_rows:
+        inv_rows.append('<tr><td colspan="4" class="subtitle">Inventory empty at time of death.</td></tr>')
+
+    heading = "" if compact else "<h2>Morgue Snapshot (Pre-Death Inventory, Equipment &amp; True Affixes)</h2>"
+    wrap_cls = "" if compact else "panel"
+    return (
+        f'<section class="{wrap_cls}">'
+        f"{heading}"
+        f"{meta_html}"
+        "<h3 style='margin:10px 0 6px;font-size:13px;color:var(--muted)'>Equipped Gear &amp; Durability</h3>"
+        "<table><thead><tr><th>Slot</th><th>Item / Identity</th><th>Durability</th><th>Stats &amp; True Affixes</th></tr></thead>"
+        f"<tbody>{''.join(eq_rows)}</tbody></table>"
+        "<h3 style='margin:12px 0 4px;font-size:13px;color:var(--muted)'>8-Slot Belt</h3>"
+        f'<div class="belt-grid">{"".join(belt_cells)}</div>'
+        f"{grid_html}"
+        "<h3 style='margin:10px 0 6px;font-size:13px;color:var(--muted)'>10×4 Inventory Items</h3>"
+        "<table><thead><tr><th>Slot</th><th>Item / Identity</th><th>Durability</th><th>Stats &amp; True Affixes</th></tr></thead>"
+        f"<tbody>{''.join(inv_rows)}</tbody></table>"
+        "</section>"
+    )
+
+
+def render_autopsy_html(
+    report: AutopsyReport,
+    timeseries: Iterable[TimeseriesPoint] = (),
+    *,
+    death_snapshot: Any = None,
+) -> str:
     """Render a self-contained HTML Post-Mortem Credit Assignment Dashboard."""
     ts_list = list(timeseries)
     badge_cls = (
@@ -450,6 +638,8 @@ def render_autopsy_html(report: AutopsyReport, timeseries: Iterable[TimeseriesPo
     </table>
   </section>
 
+  {_render_morgue_snapshot_html(death_snapshot)}
+
   <section class="panel">
     <h2>Floor-by-Floor Thermodynamic Decay Ledger</h2>
     <table>
@@ -475,12 +665,33 @@ def render_autopsy_html(report: AutopsyReport, timeseries: Iterable[TimeseriesPo
 """
 
 
+def _load_run_death_snapshot(r: RunReceipt, death_snapshots: dict[str, Any] | None) -> dict[str, Any] | None:
+    if death_snapshots and r.run_id in death_snapshots:
+        return _coerce_snapshot_dict(death_snapshots[r.run_id])
+    cand_paths: list[Path] = []
+    ds_path = getattr(r, "death_snapshot_path", None)
+    if ds_path:
+        cand_paths.append(Path(ds_path))
+    if r.telemetry_path:
+        cand_paths.append(Path(r.telemetry_path).parent / "death_snapshot.json")
+    for p in cand_paths:
+        if p.exists() and p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return loaded
+            except (OSError, json.JSONDecodeError):
+                pass
+    return None
+
+
 def render_leaderboard_html(
     entries: list[LeaderboardEntry],
     *,
     chain_valid: bool,
     recent_runs: list[RunReceipt] | None = None,
     mode_label: str | None = None,
+    death_snapshots: dict[str, Any] | None = None,
 ) -> str:
     """Render a simplified self-contained HTML DAIT Class Leaderboard with Difficulty Crowns."""
     from dait.constants import is_official_devilutionx_engine
@@ -555,6 +766,21 @@ def render_leaderboard_html(
             if getattr(r, "replay_sha256", "")
             else "—"
         )
+        snap = _load_run_death_snapshot(r, death_snapshots)
+        if snap:
+            eq_cnt = len(snap.get("equipped") or [])
+            inv_cnt = len(snap.get("inventory") or [])
+            gold_val = int(snap.get("gold", 0))
+            perm_hp = int(snap.get("permanent_hp_lost", 0))
+            drain_tag = f' <span class="pill pill-cursed">-{perm_hp}HP</span>' if perm_hp > 0 else ""
+            morgue_display = (
+                f'<div><strong>{gold_val:,}g</strong> · {eq_cnt} eq · {inv_cnt} bag{drain_tag}</div>'
+                f'<details><summary style="cursor:pointer;color:var(--sky);font-size:12px">Inspect Morgue</summary>'
+                f'<div style="margin-top:8px;min-width:460px">{_render_morgue_snapshot_html(snap, compact=True)}</div>'
+                "</details>"
+            )
+        else:
+            morgue_display = "—"
         run_rows.append(
             "<tr>"
             f"<td>#{r.receipt_seq}</td>"
@@ -567,6 +793,7 @@ def render_leaderboard_html(
             f"<td>{format_crowns(r.difficulties_beaten)}</td>"
             f"<td>{r.final_xp:,}</td>"
             f"<td>{replay_display}</td>"
+            f"<td>{morgue_display}</td>"
             f"<td><code>{html.escape(r.receipt_sha256[:12])}…</code></td>"
             "</tr>"
         )
@@ -623,10 +850,10 @@ def render_leaderboard_html(
       <thead>
         <tr>
           <th>Seq</th><th>Run ID</th><th>Agent</th><th>Class</th><th>Engine</th><th>Status</th>
-          <th>Depth</th><th>Crowns</th><th>XP</th><th>Replay</th><th>Receipt SHA-256</th>
+          <th>Depth</th><th>Crowns</th><th>XP</th><th>Replay</th><th>Morgue</th><th>Receipt SHA-256</th>
         </tr>
       </thead>
-      <tbody>{''.join(run_rows) if run_rows else '<tr><td colspan="11" class="subtitle">No finalized receipts.</td></tr>'}</tbody>
+      <tbody>{''.join(run_rows) if run_rows else '<tr><td colspan="12" class="subtitle">No finalized receipts.</td></tr>'}</tbody>
     </table>
   </section>
 

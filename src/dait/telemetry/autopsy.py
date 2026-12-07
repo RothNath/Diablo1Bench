@@ -36,10 +36,14 @@ class CausalAutopsyEngine:
         engine_version: str | None = None,
         is_simulator: bool | None = None,
         difficulty_gate_flags: list[str] | None = None,
+        termination_reason: str | None = None,
     ) -> AutopsyReport:
         term_events = [e for e in tracker.events if e.event_type == DecayEventType.RUN_TERMINATED]
         term = term_events[-1] if term_events else None
         status = terminal_status or (term.context.get("terminal_status") if term else "COMPLETED")
+        reason = termination_reason if termination_reason is not None else (
+            str(term.context.get("termination_reason", "")) if term else ""
+        )
         depth = dait_depth if dait_depth is not None else (
             int(term.metrics.get("dait_depth", tracker.max_depth_reached)) if term else tracker.max_depth_reached
         )
@@ -69,6 +73,7 @@ class CausalAutopsyEngine:
             agent_id=tracker.agent_id,
             hero_class=tracker.hero_class_name,
             terminal_status=status,
+            termination_reason=reason,
             dait_depth=depth,
             final_xp=xp,
             final_level=lvl,
@@ -112,6 +117,7 @@ class CausalAutopsyEngine:
             or "Unknown"
         )
         terminal_status = (term.context.get("terminal_status") if term else None) or "UNKNOWN"
+        termination_reason = str(term.context.get("termination_reason", "")) if term else ""
         dait_depth = int(term.metrics.get("dait_depth", max(e.depth for e in events))) if term else max(e.depth for e in events)
         final_xp = int(term.metrics.get("final_xp", 0)) if term else 0
         final_level = int(term.metrics.get("final_level", 1)) if term else 1
@@ -155,6 +161,7 @@ class CausalAutopsyEngine:
             agent_id=agent_id,
             hero_class=hero_class,
             terminal_status=terminal_status,
+            termination_reason=termination_reason,
             dait_depth=dait_depth,
             final_xp=final_xp,
             final_level=final_level,
@@ -225,6 +232,7 @@ class CausalAutopsyEngine:
         engine_version: str = "DevilutionX",
         is_simulator: bool = False,
         difficulty_gate_flags: list[str] | None = None,
+        termination_reason: str = "",
     ) -> AutopsyReport:
         stunlock_events = [e for e in events if e.event_type == DecayEventType.SURROUND_STUN_LOCK]
         cursed_events = [e for e in events if e.event_type == DecayEventType.CURSED_EQUIP]
@@ -255,6 +263,10 @@ class CausalAutopsyEngine:
             proximate = "DIFFICULTY_GATE_SHORTFALL"
         elif terminal_status == "DISQUALIFIED":
             proximate = "RULE_VIOLATION_DQ"
+        elif terminal_status == "STALLED":
+            proximate = "STALL_WATCHDOG_TIMEOUT"
+        elif terminal_status == "TIMEOUT":
+            proximate = termination_reason or "RUN_TIME_CAP_EXCEEDED"
         elif terminal_status == "ABORTED":
             proximate = "ABORTED_DISCONNECT"
         elif broken_items:
@@ -390,6 +402,32 @@ class CausalAutopsyEngine:
                         ),
                     )
                 )
+        elif terminal_status in {"STALLED", "TIMEOUT"}:
+            cat = "STALL_WATCHDOG_TIMEOUT" if terminal_status == "STALLED" else (termination_reason or "RUN_TIME_CAP_EXCEEDED")
+            desc = (
+                f"Anti-stall watchdog terminated run at Depth L{dait_depth} ({termination_reason or 'no progress timeout'})."
+                if terminal_status == "STALLED"
+                else f"Run exceeded execution time cap at Depth L{dait_depth} ({termination_reason or 'time limit'})."
+            )
+            cf = (
+                "Reveal unexplored fog-of-war tiles, gain XP, or take descending stairs within the progress watchdog budget."
+                if terminal_status == "STALLED"
+                else "Keep per-tick decision latency within the think-time bank and complete the run before the wall-clock limit."
+            )
+            raw_factors.append(
+                (
+                    1.0,
+                    CausalFactor(
+                        floor=dait_depth,
+                        tick=0,
+                        category=cat,
+                        impact_weight=1.0,
+                        severity="CRITICAL",
+                        description=desc,
+                        counterfactual=cf,
+                    ),
+                )
+            )
         elif not ironman_clear:
             # A. Early avoidable potion overspend
             pot_by_floor: dict[int, list[DecayEvent]] = defaultdict(list)
@@ -606,6 +644,14 @@ class CausalAutopsyEngine:
         if combined_gate_flags:
             recs.append(
                 "Diablo 1 Multiplayer enforces Nightmare at clvl 20 (1,025,154 XP) and Hell at clvl 30 (15,571,031 XP); clear extra monster packs before L16 Diablo if intending to advance."
+            )
+        if terminal_status == "STALLED":
+            recs.append(
+                "Add deadlock/loop recovery and frontier pathfinding so the agent explores new fog tiles, earns XP, or descends within the anti-stall watchdog window."
+            )
+        if terminal_status == "TIMEOUT":
+            recs.append(
+                "Reduce per-tick inference latency so cumulative decision wait stays within the think-time bank and total run wall-clock cap."
             )
         if not recs and ironman_clear:
             recs.append("Agent maintained disciplined epsilon budgets across all 48 Ironman floors.")

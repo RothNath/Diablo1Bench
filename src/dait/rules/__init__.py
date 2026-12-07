@@ -1,6 +1,6 @@
 """DAIT Ironman Ruleset Enforcement (Rules #1-#11) & Fog-of-War Sanitizer."""
 
-from dait.rules.enforcer import IronmanEnforcer
+from dait.rules.enforcer import IronmanEnforcer, compute_character_state_hash
 from dait.rules.models import (
     CommandGateResult,
     EnforcementMode,
@@ -19,5 +19,6 @@ __all__ = [
     "IronmanPhase",
     "RuleViolation",
     "SanitizationReport",
+    "compute_character_state_hash",
     "sanitize_frame",
 ]

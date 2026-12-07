@@ -9,6 +9,7 @@ from typing import Any
 
 from dait.constants import (
     BLACK_DEATH_SUBSTR,
+    DEFAULT_MAX_TOWN_WINDOW_TICKS,
     DIABLO_BOSS_NAME,
     DIFFICULTY_NAMES,
     DOOR_OBJECT_IDS,
@@ -83,6 +84,11 @@ def verify_replay(
     enforcer = IronmanEnforcer(
         mode=EnforcementMode(header.mode),
         engine_name=header.engine_name,
+        max_town_window_ticks=(
+            header.max_town_window_ticks
+            if header.max_town_window_ticks is not None
+            else DEFAULT_MAX_TOWN_WINDOW_TICKS
+        ),
     )
     tracker = DecayTelemetryTracker(run_id=header.run_id, agent_id=header.agent_id)
     tracker.engine_version = header.engine_name
@@ -278,7 +284,9 @@ def verify_replay(
             break
 
     if not enforcer.phase.is_terminal:
-        if (
+        if footer is not None and footer.terminal_status in {"STALLED", "TIMEOUT"}:
+            replayed_status = footer.terminal_status
+        elif (
             enforcer.difficulty_gate_flags
             and enforcer.current_difficulty in enforcer.diablo_killed_difficulties
         ):
@@ -286,6 +294,7 @@ def verify_replay(
         else:
             replayed_status = "ABORTED"
 
+    term_reason = footer.termination_reason if footer is not None else ""
     last_tick = ticks[-1].tick if ticks else 0
     last_diff = int(ticks[-1].frame.gnDifficulty) if ticks else 0
     last_lvl = int(ticks[-1].frame.currlevel) if ticks else 0
@@ -313,6 +322,7 @@ def verify_replay(
         engine_version=header.engine_name,
         is_simulator=header.is_simulator,
         difficulty_gate_flags=enforcer.difficulty_gate_flags,
+        termination_reason=term_reason,
     )
     autopsy = CausalAutopsyEngine.analyze_tracker(
         tracker,
@@ -324,6 +334,7 @@ def verify_replay(
         engine_version=header.engine_name,
         is_simulator=header.is_simulator,
         difficulty_gate_flags=enforcer.difficulty_gate_flags,
+        termination_reason=term_reason,
     )
 
     # Cross-check against replay footer

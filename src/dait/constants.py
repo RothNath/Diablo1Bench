@@ -23,6 +23,13 @@ INV_GRID_CELLS = INV_GRID_COLS * INV_GRID_ROWS
 LEVELS_PER_DIFFICULTY = 16
 MAX_DAIT_DEPTH = 48
 
+# Anti-stall watchdog, run time caps, and town window caps (P1 defaults)
+DEFAULT_STALL_MAX_SECONDS = 300.0        # 5 minutes without XP, new tiles, or floor change
+DEFAULT_STALL_MAX_TICKS = 6000           # 6,000 game ticks without XP, new tiles, or floor change
+DEFAULT_MAX_RUN_WALL_SECONDS = 10800.0   # 3-hour total wall-clock cap (configurable 2-4 hours)
+DEFAULT_MAX_THINK_TIME_SECONDS = 1200.0  # 20-minute cumulative socket wait think-time bank
+DEFAULT_MAX_TOWN_WINDOW_TICKS = 6000     # Town window tick cap (Rules #2 / #5)
+
 # Authoritative DAIT Engine specification
 EXPECTED_ENGINE_NAME = "DevilutionX"
 SIMULATOR_ENGINE_NAME = "DAIT-Simulator"

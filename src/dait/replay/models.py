@@ -29,6 +29,7 @@ class ReplayHeader(BaseModel):
     diabdat_mpq_sha256: str = ""
     config_ini_sha256: str = ""
     attestation_sha256: str = ""
+    max_town_window_ticks: int | None = None
 
 
 class ReplayFooter(BaseModel):
@@ -43,6 +44,7 @@ class ReplayFooter(BaseModel):
     engine_name: str = "DevilutionX"
     is_simulator: bool = False
     proximate_cause: str = ""
+    termination_reason: str = ""
 
 
 class ReplayKeyMoment(BaseModel):

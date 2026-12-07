@@ -925,6 +925,7 @@ class DecayTelemetryTracker:
         engine_version: str | None = None,
         is_simulator: bool | None = None,
         difficulty_gate_flags: list[str] | None = None,
+        termination_reason: str = "",
     ) -> None:
         """Emit the final `RUN_TERMINATED` event containing offline autopsy metadata."""
         if self._terminated:
@@ -964,6 +965,7 @@ class DecayTelemetryTracker:
                     "agent_id": self.agent_id,
                     "hero_class": self.hero_class_name,
                     "terminal_status": terminal_status,
+                    "termination_reason": termination_reason,
                     "engine_version": eng,
                     "is_simulator": sim,
                     "difficulty_gate_flags": gate_flags,

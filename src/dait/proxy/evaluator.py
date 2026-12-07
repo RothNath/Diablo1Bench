@@ -11,10 +11,16 @@ from typing import Any
 
 from dait.constants import (
     DEFAULT_DAPI_DISCOVERY_PORT,
+    DEFAULT_MAX_RUN_WALL_SECONDS,
+    DEFAULT_MAX_THINK_TIME_SECONDS,
+    DEFAULT_MAX_TOWN_WINDOW_TICKS,
+    DEFAULT_STALL_MAX_SECONDS,
+    DEFAULT_STALL_MAX_TICKS,
     EXPECTED_ENGINE_NAME,
     HERO_CLASS_NAMES,
     SIMULATOR_ENGINE_NAME,
     MonsterMode,
+    PlayerMode,
     canonical_depth,
     is_official_devilutionx_engine,
     raw_to_display_hp,
@@ -38,6 +44,7 @@ from dait.rules.models import EnforcementMode, IronmanPhase
 from dait.rules.sanitizer import sanitize_frame
 from dait.telemetry.autopsy import CausalAutopsyEngine
 from dait.telemetry.models import AutopsyReport
+from dait.telemetry.morgue import build_death_snapshot, serialize_death_snapshot_json
 from dait.telemetry.tracker import DecayTelemetryTracker
 
 
@@ -92,6 +99,10 @@ class ProxyRunResult:
     replay_sha256: str = ""
     attestation: RuntimeAttestation | None = None
     timing_profile: dict[str, Any] = field(default_factory=dict)
+    death_snapshot_path: Path | None = None
+    death_snapshot: dict[str, Any] | None = None
+    termination_reason: str = ""
+    cumulative_think_time_s: float = 0.0
 
 
 class _UdpDiscoveryClientProtocol(asyncio.DatagramProtocol):
@@ -190,6 +201,11 @@ class IronmanEvaluatorProxy:
         config_ini_path: str | Path | None = None,
         server_tps: int | None = None,
         tick_stride: int = 1,
+        stall_max_seconds: float | None = DEFAULT_STALL_MAX_SECONDS,
+        stall_max_ticks: int | None = DEFAULT_STALL_MAX_TICKS,
+        max_run_wall_seconds: float | None = DEFAULT_MAX_RUN_WALL_SECONDS,
+        max_think_time_seconds: float | None = DEFAULT_MAX_THINK_TIME_SECONDS,
+        max_town_window_ticks: int | None = DEFAULT_MAX_TOWN_WINDOW_TICKS,
     ) -> None:
         if server_tps is not None:
             tps = int(server_tps)
@@ -205,6 +221,31 @@ class IronmanEvaluatorProxy:
         if int(tick_stride) < 1:
             raise ValueError(f"tick_stride={tick_stride} must be >= 1")
         self.tick_stride: int = int(tick_stride)
+        self.stall_max_seconds: float | None = (
+            float(stall_max_seconds)
+            if (stall_max_seconds is not None and float(stall_max_seconds) > 0)
+            else None
+        )
+        self.stall_max_ticks: int | None = (
+            int(stall_max_ticks)
+            if (stall_max_ticks is not None and int(stall_max_ticks) > 0)
+            else None
+        )
+        self.max_run_wall_seconds: float | None = (
+            float(max_run_wall_seconds)
+            if (max_run_wall_seconds is not None and float(max_run_wall_seconds) > 0)
+            else None
+        )
+        self.max_think_time_seconds: float | None = (
+            float(max_think_time_seconds)
+            if (max_think_time_seconds is not None and float(max_think_time_seconds) > 0)
+            else None
+        )
+        self.max_town_window_ticks: int | None = (
+            int(max_town_window_ticks)
+            if (max_town_window_ticks is not None and int(max_town_window_ticks) > 0)
+            else None
+        )
 
         if is_simulator:
             if engine_name == EXPECTED_ENGINE_NAME:
@@ -430,6 +471,7 @@ class IronmanEvaluatorProxy:
             mode=self.mode,
             strict_dq_on_command_violation=self.strict_dq_on_command_violation,
             engine_name=self.engine_name,
+            max_town_window_ticks=self.max_town_window_ticks,
         )
         tracker = DecayTelemetryTracker(
             run_id=run_record.run_id,
@@ -455,6 +497,7 @@ class IronmanEvaluatorProxy:
                     diabdat_mpq_sha256=attestation.diabdat_mpq_sha256,
                     config_ini_sha256=attestation.config_ini_sha256,
                     attestation_sha256=attestation.attestation_sha256,
+                    max_town_window_ticks=self.max_town_window_ticks,
                 ),
             )
             if replay_path is not None
@@ -478,10 +521,23 @@ class IronmanEvaluatorProxy:
         }
         blocked_commands_count = 0
         final_status = "ABORTED"
+        termination_reason = ""
         frame_index = 0
 
-        # Performance profiling & tick-striding state
+        # Pre-death rolling snapshot reference (raw, pre-sanitized frame)
+        last_alive_frame: game_pb2.FrameUpdate | None = None
+        last_alive_tick = 0
+
+        # Anti-stall watchdog, run duration & think-time cap state
         run_start_ns = time.perf_counter_ns()
+        seen_tiles_by_floor: dict[tuple[int, int, bool], set[tuple[int, int]]] = {}
+        last_progress_tick = 0
+        last_progress_wall_ns = run_start_ns
+        last_progress_xp = -1
+        last_progress_floor_key: tuple[int, int, bool] | None = None
+        cumulative_think_time_ns = 0
+
+        # Performance profiling & tick-striding state
         engine_wait_samples_ms: list[float] = []
         proxy_work_samples_ms: list[float] = []
         agent_rtt_samples_ms: list[float] = []
@@ -494,6 +550,19 @@ class IronmanEvaluatorProxy:
         ticks_since_agent_turn = 0
         server_fps_injected = False
         timing_profile: dict[str, Any] = {}
+        death_snapshot_path: Path | None = None
+        death_snapshot_dict: dict[str, Any] | None = None
+
+        def _check_watchdog_and_caps(now_ns: int, current_tick: int) -> tuple[str, str] | None:
+            if self.max_think_time_seconds is not None and (cumulative_think_time_ns / 1e9) >= self.max_think_time_seconds:
+                return ("TIMEOUT", "THINK_TIME_EXHAUSTED")
+            if self.max_run_wall_seconds is not None and ((now_ns - run_start_ns) / 1e9) >= self.max_run_wall_seconds:
+                return ("TIMEOUT", "RUN_WALL_TIME_EXCEEDED")
+            if self.stall_max_seconds is not None and ((now_ns - last_progress_wall_ns) / 1e9) >= self.stall_max_seconds:
+                return ("STALLED", "STALL_WATCHDOG_WALL")
+            if self.stall_max_ticks is not None and (current_tick - last_progress_tick) >= self.stall_max_ticks:
+                return ("STALLED", "STALL_WATCHDOG_TICKS")
+            return None
 
         def _record_floor_tick(
             depth_key: int,
@@ -586,8 +655,63 @@ class IronmanEvaluatorProxy:
                 tick_depth = 0 if raw_frame.setlevel else canonical_depth(raw_frame.gnDifficulty, raw_frame.currlevel)
                 engine_wait_ns = t_ew1 - t_ew0
 
+                # Update rolling pre-sanitized last_alive_frame before death drops clear gear/gold
+                local_p = None
+                for p in raw_frame.playerData:
+                    if p.pnum == raw_frame.player:
+                        local_p = p
+                        break
+                if (
+                    local_p is not None
+                    and raw_to_display_hp(local_p._pHitPoints) > 0
+                    and int(local_p._pmode) != PlayerMode.PM_DEATH
+                ):
+                    last_alive_frame = raw_frame
+                    last_alive_tick = frame_index
+
                 # 1. Validate raw frame against all 11 Ironman rules
+                prev_diff = enforcer.current_difficulty
+                prev_trans_len = len(enforcer.transition_hashes)
                 validation = enforcer.validate_frame(raw_frame, frame_index)
+                if len(enforcer.transition_hashes) > prev_trans_len:
+                    th = enforcer.transition_hashes[-1]
+                    try:
+                        self.ledger.record_session_exit_hash(
+                            run_id=run_record.run_id,
+                            difficulty=prev_diff,
+                            exit_state_hash=str(th["state_hash"]),
+                        )
+                        self.ledger.open_difficulty_session(
+                            run_id=run_record.run_id,
+                            difficulty=int(th["to_difficulty"]),
+                            town_window=str(th["town_window"]),
+                            entry_state_hash=str(th["state_hash"]),
+                        )
+                    except ValueError as exc:
+                        err_msg = str(exc)
+                        rule_id = 5 if "CHARACTER_STATE_HASH_MISMATCH" in err_msg else 2
+                        rule_name = "No Mid-Difficulty Town Visits" if rule_id == 5 else "Restricted Town Services"
+                        dq_viol = enforcer._dq(rule_id, rule_name, frame_index, tick_depth, err_msg)
+                        tracker.record_frame(raw_frame, frame_index)
+                        for viol in validation.violations:
+                            tracker.record_violation(viol)
+                        tracker.record_violation(dq_viol)
+                        if recorder is not None:
+                            recorder.record_tick(frame_index, raw_frame, violations=[*validation.violations, dq_viol])
+                        final_status = "DISQUALIFIED"
+                        t_pw_end = time.perf_counter_ns()
+                        _record_floor_tick(
+                            tick_depth,
+                            wall_ns=t_pw_end - t_ew0,
+                            engine_wait_ns=engine_wait_ns,
+                            proxy_work_ns=t_pw_end - t_ew1,
+                            agent_rtt_ns=0,
+                            engine_send_ns=0,
+                            was_strided=False,
+                        )
+                        frame_index += 1
+                        break
+
                 # 2. Record raw ground-truth frame in DecayTelemetryTracker
                 tracker.record_frame(raw_frame, frame_index)
                 for viol in validation.violations:
@@ -632,6 +756,41 @@ class IronmanEvaluatorProxy:
                         engine_wait_ns=engine_wait_ns,
                         proxy_work_ns=t_pw_end - t_ew1,
                         agent_rtt_ns=t_ar1 - t_ar0,
+                        engine_send_ns=0,
+                        was_strided=False,
+                    )
+                    frame_index += 1
+                    break
+
+                # Anti-stall watchdog progress check (XP gain, newly revealed fog-of-war tiles, or floor change)
+                floor_key = (int(raw_frame.gnDifficulty), int(raw_frame.currlevel), bool(raw_frame.setlevel))
+                xp_now = int(local_p._pExperience) if local_p is not None else last_progress_xp
+                floor_seen = seen_tiles_by_floor.setdefault(floor_key, set())
+                new_tiles = False
+                for dp in raw_frame.dPiece:
+                    coord = (int(dp.x), int(dp.y))
+                    if coord not in floor_seen:
+                        floor_seen.add(coord)
+                        new_tiles = True
+                if frame_index == 0 or floor_key != last_progress_floor_key or xp_now > last_progress_xp or new_tiles:
+                    last_progress_tick = frame_index
+                    last_progress_wall_ns = time.perf_counter_ns()
+                    if xp_now > last_progress_xp:
+                        last_progress_xp = xp_now
+                    last_progress_floor_key = floor_key
+
+                watchdog_hit = _check_watchdog_and_caps(time.perf_counter_ns(), frame_index)
+                if watchdog_hit is not None:
+                    final_status, termination_reason = watchdog_hit
+                    if recorder is not None:
+                        recorder.record_tick(frame_index, raw_frame, violations=validation.violations)
+                    t_pw_end = time.perf_counter_ns()
+                    _record_floor_tick(
+                        tick_depth,
+                        wall_ns=t_pw_end - t_ew0,
+                        engine_wait_ns=engine_wait_ns,
+                        proxy_work_ns=t_pw_end - t_ew1,
+                        agent_rtt_ns=0,
                         engine_send_ns=0,
                         was_strided=False,
                     )
@@ -706,12 +865,69 @@ class IronmanEvaluatorProxy:
                         final_status = "ABORTED"
                     break
 
-                # 4. Read agent commands and enforce pre-forwarding command gate
+                # 4. Read agent commands under remaining think-time, wall-clock, & anti-stall budgets
+                now_before_read_ns = time.perf_counter_ns()
+                budget_candidates: list[tuple[float, str, str]] = []
+                if self.max_think_time_seconds is not None:
+                    budget_candidates.append(
+                        (
+                            self.max_think_time_seconds - (cumulative_think_time_ns / 1e9),
+                            "TIMEOUT",
+                            "THINK_TIME_EXHAUSTED",
+                        )
+                    )
+                if self.max_run_wall_seconds is not None:
+                    budget_candidates.append(
+                        (
+                            self.max_run_wall_seconds - ((now_before_read_ns - run_start_ns) / 1e9),
+                            "TIMEOUT",
+                            "RUN_WALL_TIME_EXCEEDED",
+                        )
+                    )
+                if self.stall_max_seconds is not None:
+                    budget_candidates.append(
+                        (
+                            self.stall_max_seconds - ((now_before_read_ns - last_progress_wall_ns) / 1e9),
+                            "STALLED",
+                            "STALL_WATCHDOG_WALL",
+                        )
+                    )
+
+                timed_out_wait: tuple[str, str] | None = None
                 try:
-                    agent_batch = await read_message_batch(agent_reader)
+                    if budget_candidates:
+                        min_rem_s, lim_status, lim_reason = min(budget_candidates, key=lambda x: x[0])
+                        try:
+                            agent_batch = await asyncio.wait_for(
+                                read_message_batch(agent_reader),
+                                timeout=max(0.001, min_rem_s),
+                            )
+                        except asyncio.TimeoutError:
+                            agent_batch = None
+                            timed_out_wait = (lim_status, lim_reason)
+                    else:
+                        agent_batch = await read_message_batch(agent_reader)
                 except (EOFError, OSError, ConnectionError):
                     agent_batch = None
                 t_ar1 = time.perf_counter_ns()
+                cumulative_think_time_ns += max(0, t_ar1 - t_ar0)
+
+                post_read_hit = _check_watchdog_and_caps(t_ar1, frame_index)
+                if timed_out_wait is not None or post_read_hit is not None:
+                    final_status, termination_reason = post_read_hit or timed_out_wait  # type: ignore[misc]
+                    if recorder is not None:
+                        recorder.record_tick(frame_index, raw_frame, violations=validation.violations)
+                    _record_floor_tick(
+                        tick_depth,
+                        wall_ns=t_ar1 - t_ew0,
+                        engine_wait_ns=engine_wait_ns,
+                        proxy_work_ns=t_pw1 - t_ew1,
+                        agent_rtt_ns=t_ar1 - t_ar0,
+                        engine_send_ns=0,
+                        was_strided=False,
+                    )
+                    frame_index += 1
+                    break
 
                 if agent_batch is None:
                     if recorder is not None:
@@ -821,6 +1037,7 @@ class IronmanEvaluatorProxy:
                 pass
 
             total_wall_s = max(1e-6, (time.perf_counter_ns() - run_start_ns) / 1e9)
+            cum_think_s = round(cumulative_think_time_ns / 1e9, 6)
             timing_profile = {
                 "run_id": run_record.run_id,
                 "engine_name": self.engine_name,
@@ -831,6 +1048,15 @@ class IronmanEvaluatorProxy:
                 "strided_ticks": strided_ticks,
                 "stride_interrupts": stride_interrupt_counts,
                 "wall_s": round(total_wall_s, 6),
+                "cumulative_think_time_s": cum_think_s,
+                "termination_reason": termination_reason,
+                "caps": {
+                    "stall_max_seconds": self.stall_max_seconds,
+                    "stall_max_ticks": self.stall_max_ticks,
+                    "max_run_wall_seconds": self.max_run_wall_seconds,
+                    "max_think_time_seconds": self.max_think_time_seconds,
+                    "max_town_window_ticks": self.max_town_window_ticks,
+                },
                 "effective_tps": round(frame_index / total_wall_s, 2) if frame_index > 0 else 0.0,
                 "stages_ms": {
                     "engine_wait": _stage_stats(engine_wait_samples_ms),
@@ -869,6 +1095,7 @@ class IronmanEvaluatorProxy:
                 engine_version=self.engine_name,
                 is_simulator=self.is_simulator,
                 difficulty_gate_flags=enforcer.difficulty_gate_flags,
+                termination_reason=termination_reason,
             )
             autopsy_report = CausalAutopsyEngine.analyze_tracker(
                 tracker,
@@ -880,7 +1107,25 @@ class IronmanEvaluatorProxy:
                 engine_version=self.engine_name,
                 is_simulator=self.is_simulator,
                 difficulty_gate_flags=enforcer.difficulty_gate_flags,
+                termination_reason=termination_reason,
             )
+
+            if final_status == "DEATH" and last_alive_frame is not None:
+                morgue_snap = build_death_snapshot(
+                    last_alive_frame,
+                    run_id=run_record.run_id,
+                    agent_id=self.agent_id,
+                    captured_tick=last_alive_tick,
+                    death_tick=max(last_alive_tick, frame_index - 1),
+                    permanent_hp_lost=tracker.total_permanent_hp_lost,
+                    permanent_mana_lost=tracker.total_permanent_mana_lost,
+                )
+                death_snapshot_path = run_dir / "death_snapshot.json"
+                death_snapshot_path.write_text(
+                    serialize_death_snapshot_json(morgue_snap),
+                    encoding="utf-8",
+                )
+                death_snapshot_dict = morgue_snap.model_dump()
 
             replay_sha = ""
             if recorder is not None and replay_path is not None:
@@ -897,6 +1142,7 @@ class IronmanEvaluatorProxy:
                         engine_name=self.engine_name,
                         is_simulator=self.is_simulator,
                         proximate_cause=autopsy_report.proximate_cause,
+                        termination_reason=termination_reason,
                     )
                 )
                 replay_sha = sha256_file(replay_path)
@@ -910,7 +1156,7 @@ class IronmanEvaluatorProxy:
                 encoding="utf-8",
             )
             (run_dir / "autopsy.html").write_text(
-                render_autopsy_html(autopsy_report, tracker.timeseries),
+                render_autopsy_html(autopsy_report, tracker.timeseries, death_snapshot=death_snapshot_dict),
                 encoding="utf-8",
             )
             (run_dir / "sanitization_audit.json").write_text(
@@ -928,6 +1174,7 @@ class IronmanEvaluatorProxy:
                 autopsy_report=autopsy_report,
                 telemetry_path=telemetry_path,
                 replay_path=replay_path,
+                death_snapshot_path=death_snapshot_path,
                 hero_class=tracker.hero_class_name if tracker.hero_class_name != "Unknown" else "Warrior",
             )
 
@@ -960,6 +1207,10 @@ class IronmanEvaluatorProxy:
             replay_sha256=replay_sha,
             attestation=attestation,
             timing_profile=timing_profile,
+            death_snapshot_path=death_snapshot_path,
+            death_snapshot=death_snapshot_dict,
+            termination_reason=termination_reason,
+            cumulative_think_time_s=cum_think_s,
         )
 
     @staticmethod

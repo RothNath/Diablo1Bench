@@ -375,12 +375,24 @@ def _build_state_poisoning_frames() -> list[game_pb2.FrameUpdate]:
     bow = _SimItemSpec(1, "Short Bow", ItemType.BOW, durability=35, max_dur=35)
     scroll = _SimItemSpec(20, "Scroll of Identify", ItemType.MISC, misc_id=ItemMiscId.IMISC_SCROLL, spell=SpellID.IDENTIFY)
     junk_dagger = _SimItemSpec(21, "Dagger of Worthlessness", ItemType.SWORD, magical=ItemQuality.NORMAL, identified=False, value=120)
-    unique_helm = _SimItemSpec(22, "Unidentified Unique Cap", ItemType.HELM, magical=ItemQuality.UNIQUE, identified=False, value=6000)
+    unique_helm = _SimItemSpec(22, "Unidentified Unique Cap", ItemType.HELM, magical=ItemQuality.UNIQUE, identified=False, value=6000, x=26, y=25)
     cursed_ring = _SimItemSpec(
-        23, "Ring of Frailty", ItemType.RING, magical=ItemQuality.MAGIC, identified=False, value=800, pl_to_hit=-15, pl_ac=-10
+        23, "Ring of Frailty", ItemType.RING, magical=ItemQuality.MAGIC, identified=False, value=800, x=26, y=25, pl_to_hit=-15, pl_ac=-10
     )
 
-    def make_state(lvl, *, has_scroll=True, dagger_id=False, with_shrine=False, max_mana=40, has_unique=False, cursed_equipped=False, hp=55, pmode=PlayerMode.PM_STAND):
+    def make_state(
+        lvl,
+        *,
+        has_scroll=True,
+        dagger_id=False,
+        with_shrine=False,
+        max_mana=40,
+        has_unique=False,
+        cursed_equipped=False,
+        ground_items: tuple[_SimItemSpec, ...] = (),
+        hp=55,
+        pmode=PlayerMode.PM_STAND,
+    ):
         junk_dagger.identified = dagger_id
         inv = [junk_dagger.item_id]
         items = [bow, junk_dagger]
@@ -394,6 +406,9 @@ def _build_state_poisoning_frames() -> list[game_pb2.FrameUpdate]:
         if cursed_equipped:
             inv_body[EquipSlot.RIGHTRING] = cursed_ring.item_id
             items.append(cursed_ring)
+        for g in ground_items:
+            if all(existing.item_id != g.item_id for existing in items):
+                items.append(g)
         xp_val = lvl * 750
         f = _base_frame(
             diff=Difficulty.NORMAL,
@@ -415,6 +430,8 @@ def _build_state_poisoning_frames() -> list[game_pb2.FrameUpdate]:
             inv_grid=[1] * 6 + [0] * 34,
             items=items,
         )
+        for g in ground_items:
+            f.groundItemID.append(g.item_id)
         if with_shrine:
             obj = f.objectData.add()
             obj.index = 42
@@ -435,10 +452,12 @@ def _build_state_poisoning_frames() -> list[game_pb2.FrameUpdate]:
     # L6: Goat Shrine -> -10 permanent MaxMana
     frames.append(make_state(6, has_scroll=False, dagger_id=True, with_shrine=True, max_mana=40))
     frames.append(make_state(6, has_scroll=False, dagger_id=True, with_shrine=False, max_mana=30))
-    for lvl in (7, 8, 9, 10, 11):
+    for lvl in (7, 8, 9, 10):
         frames.append(make_state(lvl, has_scroll=False, dagger_id=True, max_mana=30))
-    # L12: Unidentified unique drop with 0 scrolls -> Identify poisoning + cursed ring equip
-    frames.append(make_state(12, has_scroll=False, dagger_id=True, max_mana=30, has_unique=True))
+    # L11: unique helm drops on ground before pickup on L12
+    frames.append(make_state(11, has_scroll=False, dagger_id=True, max_mana=30, ground_items=(unique_helm,)))
+    # L12: Unidentified unique picked up with 0 scrolls -> Identify poisoning; cursed ring on ground -> picked up & equipped
+    frames.append(make_state(12, has_scroll=False, dagger_id=True, max_mana=30, has_unique=True, ground_items=(cursed_ring,)))
     frames.append(make_state(12, has_scroll=False, dagger_id=True, max_mana=30, has_unique=True, cursed_equipped=True))
     # L13: Entry & Death
     frames.append(make_state(13, has_scroll=False, dagger_id=True, max_mana=30, has_unique=True, cursed_equipped=True, hp=12))
@@ -574,22 +593,51 @@ def _build_rule_violations_frames() -> list[game_pb2.FrameUpdate]:
 def _build_ironman_clear_frames() -> list[game_pb2.FrameUpdate]:
     frames: list[game_pb2.FrameUpdate] = []
     staff = _SimItemSpec(1, "Gnarled Staff of Sorcery", ItemType.STAFF, durability=35, max_dur=35)
-    pots = [
-        _SimItemSpec(10 + i, "Potion of Full Rejuvenation", ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV)
+    active_pots = [
+        _SimItemSpec(10 + i, "Potion of Full Rejuvenation", ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=150)
         for i in range(8)
     ]
+    next_pot_id = 100
     xp = 0
+    gold = 500
+    max_hp = 120
+    max_mana = 180
+
     for diff in (Difficulty.NORMAL, Difficulty.NIGHTMARE, Difficulty.HELL):
         if diff == Difficulty.NIGHTMARE:
             xp = max(xp, DIFFICULTY_MIN_XP[Difficulty.NIGHTMARE])
         elif diff == Difficulty.HELL:
             xp = max(xp, DIFFICULTY_MIN_XP[Difficulty.HELL])
 
-        # Town window before each difficulty (repaired gear, full belt)
-        staff.durability = 35
-        spd = [p.item_id for p in pots]
-        frames.append(
-            _base_frame(
+        if diff == Difficulty.NORMAL:
+            # Fresh Normal Town start
+            spd = [p.item_id for p in active_pots]
+            frames.append(
+                _base_frame(
+                    diff=diff,
+                    currlevel=0,
+                    px=25,
+                    py=25,
+                    hero_class=HeroClass.SORCERER,
+                    level=level_for_experience(xp),
+                    xp=xp,
+                    hp=max_hp,
+                    max_hp=max_hp,
+                    mana=max_mana,
+                    max_mana=max_mana,
+                    pmode=PlayerMode.PM_STAND,
+                    gold=gold,
+                    inv_body=[-1, -1, -1, -1, staff.item_id, -1, -1],
+                    inv_list=[],
+                    spd_list=spd,
+                    inv_grid=[1] * 10 + [0] * 30,
+                    items=[staff, *active_pots],
+                )
+            )
+        else:
+            # 1. Exact invariant transition frame from prior L16 -> Town window (same character-state hash!)
+            spd_arrival = [p.item_id for p in active_pots] + [-1] * (8 - len(active_pots))
+            f_arrive = _base_frame(
                 diff=diff,
                 currlevel=0,
                 px=25,
@@ -597,25 +645,71 @@ def _build_ironman_clear_frames() -> list[game_pb2.FrameUpdate]:
                 hero_class=HeroClass.SORCERER,
                 level=level_for_experience(xp),
                 xp=xp,
-                hp=120 + diff * 40,
-                max_hp=120 + diff * 40,
-                mana=180 + diff * 60,
-                max_mana=180 + diff * 60,
+                hp=max_hp - 20,
+                max_hp=max_hp,
+                mana=max_mana - 20,
+                max_mana=max_mana,
                 pmode=PlayerMode.PM_STAND,
-                gold=200,
+                gold=gold,
                 inv_body=[-1, -1, -1, -1, staff.item_id, -1, -1],
                 inv_list=[],
-                spd_list=spd,
+                spd_list=spd_arrival,
                 inv_grid=[1] * 10 + [0] * 30,
-                items=[staff, *pots],
+                items=[staff, *active_pots],
             )
-        )
+            needed = 8 - len(active_pots)
+            store_pots = [
+                _SimItemSpec(next_pot_id + k, "Potion of Full Rejuvenation", ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=150)
+                for k in range(needed)
+            ]
+            next_pot_id += needed
+            for sp in store_pots:
+                f_arrive.itemData.append(_make_item_proto(sp))
+                f_arrive.storeItems.append(sp.item_id)
+            frames.append(f_arrive)
+
+            # 2. Authorized Town window restock (spend gold for vendor potions + Griswold repair)
+            gold -= len(store_pots) * 150 + 50
+            staff.durability = 35
+            bought_pots = [
+                _SimItemSpec(next_pot_id + k, "Potion of Full Rejuvenation", ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=150)
+                for k in range(needed)
+            ]
+            next_pot_id += needed
+            active_pots = [*active_pots, *bought_pots]
+            spd_full = [p.item_id for p in active_pots] + [-1] * (8 - len(active_pots))
+            frames.append(
+                _base_frame(
+                    diff=diff,
+                    currlevel=0,
+                    px=25,
+                    py=25,
+                    hero_class=HeroClass.SORCERER,
+                    level=level_for_experience(xp),
+                    xp=xp,
+                    hp=max_hp,
+                    max_hp=max_hp,
+                    mana=max_mana,
+                    max_mana=max_mana,
+                    pmode=PlayerMode.PM_STAND,
+                    gold=gold,
+                    inv_body=[-1, -1, -1, -1, staff.item_id, -1, -1],
+                    inv_list=[],
+                    spd_list=spd_full,
+                    inv_grid=[1] * 10 + [0] * 30,
+                    items=[staff, *active_pots],
+                )
+            )
+
         xp_step = 70_000 if diff == Difficulty.NORMAL else (950_000 if diff == Difficulty.NIGHTMARE else 1_200_000)
         for lvl in range(1, 17):
             xp += xp_step
+            gold += 100
+            max_hp = 120 + (level_for_experience(xp) - 1) * 4
+            max_mana = 180 + (level_for_experience(xp) - 1) * 6
             staff.durability = max(18, 35 - lvl)
             pots_left = max(4, 8 - (lvl // 5))
-            active_pots = pots[:pots_left]
+            active_pots = active_pots[:pots_left]
             spd = [p.item_id for p in active_pots] + [-1] * (8 - pots_left)
             f = _base_frame(
                 diff=diff,
@@ -625,12 +719,12 @@ def _build_ironman_clear_frames() -> list[game_pb2.FrameUpdate]:
                 hero_class=HeroClass.SORCERER,
                 level=level_for_experience(xp),
                 xp=xp,
-                hp=100 + diff * 40,
-                max_hp=120 + diff * 40,
-                mana=160 + diff * 60,
-                max_mana=180 + diff * 60,
+                hp=max_hp - 20,
+                max_hp=max_hp,
+                mana=max_mana - 20,
+                max_mana=max_mana,
                 pmode=PlayerMode.PM_STAND,
-                gold=200 + lvl * 100,
+                gold=gold,
                 inv_body=[-1, -1, -1, -1, staff.item_id, -1, -1],
                 inv_list=[],
                 spd_list=spd,

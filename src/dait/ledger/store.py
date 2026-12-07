@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -51,6 +52,8 @@ class RunReceipt(RunRecord):
     telemetry_sha256: str = ""
     replay_path: str | None = None
     replay_sha256: str = ""
+    death_snapshot_path: str | None = None
+    death_snapshot_sha256: str = ""
     autopsy_json: str = "{}"
     prev_receipt_hash: str
     receipt_sha256: str
@@ -115,6 +118,8 @@ class LedgerStore:
                     telemetry_sha256 TEXT NOT NULL DEFAULT '',
                     replay_path TEXT,
                     replay_sha256 TEXT NOT NULL DEFAULT '',
+                    death_snapshot_path TEXT,
+                    death_snapshot_sha256 TEXT NOT NULL DEFAULT '',
                     engine_binary_sha256 TEXT NOT NULL DEFAULT '',
                     diabdat_mpq_sha256 TEXT NOT NULL DEFAULT '',
                     config_ini_sha256 TEXT NOT NULL DEFAULT '',
@@ -130,6 +135,9 @@ class LedgerStore:
                     run_id TEXT NOT NULL,
                     session_seq INTEGER NOT NULL,
                     difficulty INTEGER NOT NULL DEFAULT 0,
+                    town_window TEXT NOT NULL DEFAULT '',
+                    entry_state_hash TEXT NOT NULL DEFAULT '',
+                    exit_state_hash TEXT NOT NULL DEFAULT '',
                     started_at TEXT NOT NULL,
                     ended_at TEXT,
                     end_reason TEXT,
@@ -144,6 +152,10 @@ class LedgerStore:
                 conn.execute("ALTER TABLE runs ADD COLUMN replay_path TEXT")
             if "replay_sha256" not in cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN replay_sha256 TEXT NOT NULL DEFAULT ''")
+            if "death_snapshot_path" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN death_snapshot_path TEXT")
+            if "death_snapshot_sha256" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN death_snapshot_sha256 TEXT NOT NULL DEFAULT ''")
             for col in (
                 "engine_binary_sha256",
                 "diabdat_mpq_sha256",
@@ -152,6 +164,11 @@ class LedgerStore:
             ):
                 if col not in cols:
                     conn.execute(f"ALTER TABLE runs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+
+            sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(run_sessions)").fetchall()}
+            for scol in ("town_window", "entry_state_hash", "exit_state_hash"):
+                if scol not in sess_cols:
+                    conn.execute(f"ALTER TABLE run_sessions ADD COLUMN {scol} TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _now_iso() -> str:
@@ -199,6 +216,7 @@ class LedgerStore:
         telemetry_sha256: str,
         autopsy_json: str,
         replay_sha256: str = "",
+        death_snapshot_sha256: str = "",
         engine_binary_sha256: str = "",
         diabdat_mpq_sha256: str = "",
         config_ini_sha256: str = "",
@@ -228,6 +246,8 @@ class LedgerStore:
         }
         if replay_sha256:
             payload["replay_sha256"] = replay_sha256
+        if death_snapshot_sha256:
+            payload["death_snapshot_sha256"] = death_snapshot_sha256
         if engine_binary_sha256:
             payload["engine_binary_sha256"] = engine_binary_sha256
         if diabdat_mpq_sha256:
@@ -285,8 +305,8 @@ class LedgerStore:
             )
             conn.execute(
                 """
-                INSERT INTO run_sessions (run_id, session_seq, difficulty, started_at)
-                VALUES (?, 1, 0, ?)
+                INSERT INTO run_sessions (run_id, session_seq, difficulty, town_window, started_at)
+                VALUES (?, 1, 0, 'PRE_NORMAL_TOWN', ?)
                 """,
                 (rid, started_at),
             )
@@ -316,6 +336,114 @@ class LedgerStore:
             attestation_sha256=attestation_sha256,
         )
 
+    def record_session_exit_hash(
+        self,
+        *,
+        run_id: str,
+        difficulty: int,
+        exit_state_hash: str,
+        end_reason: str = "DIFFICULTY_COMPLETED",
+    ) -> None:
+        """Persist authoritative character-state hash at the end of a difficulty leg."""
+        now_iso = self._now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id FROM run_sessions WHERE run_id = ? AND difficulty = ? ORDER BY session_seq DESC LIMIT 1",
+                (run_id, int(difficulty)),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"No session found for run_id={run_id} difficulty={difficulty}")
+            conn.execute(
+                """
+                UPDATE run_sessions
+                SET exit_state_hash = ?,
+                    ended_at = COALESCE(ended_at, ?),
+                    end_reason = COALESCE(end_reason, ?)
+                WHERE id = ?
+                """,
+                (exit_state_hash, now_iso, end_reason, row["id"]),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def open_difficulty_session(
+        self,
+        *,
+        run_id: str,
+        difficulty: int,
+        town_window: str,
+        entry_state_hash: str = "",
+    ) -> int:
+        """Open a single legal town-window session for a difficulty, verifying prior state hash."""
+        diff_i = int(difficulty)
+        now_iso = self._now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT id, session_seq, town_window FROM run_sessions WHERE run_id = ? AND difficulty = ?",
+                (run_id, diff_i),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(
+                    f"Town window '{town_window}' (difficulty={diff_i}) is locked to a single session "
+                    f"for run {run_id} (already opened as seq={existing['session_seq']})"
+                )
+
+            if diff_i > 0:
+                prev_row = conn.execute(
+                    "SELECT id, exit_state_hash, ended_at FROM run_sessions WHERE run_id = ? AND difficulty = ? ORDER BY session_seq DESC LIMIT 1",
+                    (run_id, diff_i - 1),
+                ).fetchone()
+                if prev_row is not None and prev_row["exit_state_hash"]:
+                    if not entry_state_hash or entry_state_hash != prev_row["exit_state_hash"]:
+                        raise ValueError(
+                            f"CHARACTER_STATE_HASH_MISMATCH on transition to {town_window} "
+                            f"(expected {str(prev_row['exit_state_hash'])[:12]}, "
+                            f"got {str(entry_state_hash)[:12]})"
+                        )
+                if prev_row is not None and prev_row["ended_at"] is None:
+                    conn.execute(
+                        "UPDATE run_sessions SET ended_at = ?, end_reason = ? WHERE id = ?",
+                        (now_iso, f"TRANSITION_TO_{town_window}", prev_row["id"]),
+                    )
+
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(session_seq), 0) AS max_seq FROM run_sessions WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            next_seq = int(seq_row["max_seq"]) + 1
+            conn.execute(
+                """
+                INSERT INTO run_sessions (
+                    run_id, session_seq, difficulty, town_window, entry_state_hash, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, next_seq, diff_i, town_window, entry_state_hash, now_iso),
+            )
+            conn.execute("COMMIT")
+            return next_seq
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def get_run_sessions(self, run_id: str) -> list[dict[str, Any]]:
+        """Return ordered town/difficulty sessions recorded for `run_id`."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM run_sessions WHERE run_id = ? ORDER BY session_seq ASC",
+                (run_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def finalize_run(
         self,
         *,
@@ -328,6 +456,7 @@ class LedgerStore:
         autopsy_report: AutopsyReport | None = None,
         telemetry_path: str | Path | None = None,
         replay_path: str | Path | None = None,
+        death_snapshot_path: str | Path | None = None,
         hero_class: str | None = None,
     ) -> RunReceipt:
         """Finalize a committed run and seal its hash-chained cryptographic receipt."""
@@ -344,6 +473,8 @@ class LedgerStore:
         t_sha = self._file_sha256(telemetry_path)
         rpath_str = str(replay_path) if replay_path is not None else None
         r_sha = self._file_sha256(replay_path)
+        dspath_str = str(death_snapshot_path) if death_snapshot_path is not None else None
+        ds_sha = self._file_sha256(death_snapshot_path)
 
         effective_crowns = max(
             int(difficulties_beaten),
@@ -392,6 +523,7 @@ class LedgerStore:
                 strategic_drift_score=drift,
                 telemetry_sha256=t_sha,
                 replay_sha256=r_sha,
+                death_snapshot_sha256=ds_sha,
                 engine_binary_sha256=eb_sha,
                 diabdat_mpq_sha256=mpq_sha,
                 config_ini_sha256=ini_sha,
@@ -417,6 +549,8 @@ class LedgerStore:
                     telemetry_sha256 = ?,
                     replay_path = ?,
                     replay_sha256 = ?,
+                    death_snapshot_path = ?,
+                    death_snapshot_sha256 = ?,
                     autopsy_json = ?,
                     receipt_seq = ?,
                     prev_receipt_hash = ?,
@@ -438,6 +572,8 @@ class LedgerStore:
                     t_sha,
                     rpath_str,
                     r_sha,
+                    dspath_str,
+                    ds_sha,
                     autopsy_json,
                     receipt_seq,
                     prev_hash,
@@ -480,6 +616,8 @@ class LedgerStore:
                 telemetry_sha256=t_sha,
                 replay_path=rpath_str,
                 replay_sha256=r_sha,
+                death_snapshot_path=dspath_str,
+                death_snapshot_sha256=ds_sha,
                 autopsy_json=autopsy_json,
                 receipt_seq=receipt_seq,
                 prev_receipt_hash=prev_hash,
@@ -512,6 +650,7 @@ class LedgerStore:
                     f"Run {rid}: prev_receipt_hash mismatch (expected {expected_prev[:12]}, got {str(row['prev_receipt_hash'])[:12]})"
                 )
             r_sha = str(row["replay_sha256"] or "")
+            ds_sha = str(row["death_snapshot_sha256"] or "") if "death_snapshot_sha256" in row.keys() else ""
             eb_sha = str(row["engine_binary_sha256"] or "")
             mpq_sha = str(row["diabdat_mpq_sha256"] or "")
             ini_sha = str(row["config_ini_sha256"] or "")
@@ -537,6 +676,7 @@ class LedgerStore:
                 strategic_drift_score=float(row["strategic_drift_score"]),
                 telemetry_sha256=row["telemetry_sha256"],
                 replay_sha256=r_sha,
+                death_snapshot_sha256=ds_sha,
                 engine_binary_sha256=eb_sha,
                 diabdat_mpq_sha256=mpq_sha,
                 config_ini_sha256=ini_sha,
@@ -562,6 +702,15 @@ class LedgerStore:
                     disk_r_sha = self._file_sha256(rpath)
                     if disk_r_sha != r_sha:
                         errors.append(f"Run {rid}: replay file {rpath} SHA-256 mismatch (tamper detected)")
+
+            dspath = row["death_snapshot_path"] if "death_snapshot_path" in row.keys() else None
+            if ds_sha:
+                if not dspath or not Path(dspath).exists():
+                    errors.append(f"Run {rid}: death_snapshot file {dspath} missing on disk (tamper detected)")
+                else:
+                    disk_ds_sha = self._file_sha256(dspath)
+                    if disk_ds_sha != ds_sha:
+                        errors.append(f"Run {rid}: death_snapshot file {dspath} SHA-256 mismatch (tamper detected)")
 
             expected_seq += 1
             expected_prev = str(row["receipt_sha256"])
@@ -638,6 +787,8 @@ class LedgerStore:
             telemetry_sha256=row["telemetry_sha256"],
             replay_path=row["replay_path"],
             replay_sha256=row["replay_sha256"] or "",
+            death_snapshot_path=row["death_snapshot_path"] if "death_snapshot_path" in row.keys() else None,
+            death_snapshot_sha256=str(row["death_snapshot_sha256"] or "") if "death_snapshot_sha256" in row.keys() else "",
             autopsy_json=row["autopsy_json"],
             receipt_seq=int(row["receipt_seq"]),
             prev_receipt_hash=row["prev_receipt_hash"],

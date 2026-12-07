@@ -22,7 +22,13 @@ from dait.constants import (
     level_for_experience,
 )
 from dait.proto import command_pb2, data_pb2, game_pb2
-from dait.rules import EnforcementMode, IronmanEnforcer, IronmanPhase, sanitize_frame
+from dait.rules import (
+    EnforcementMode,
+    IronmanEnforcer,
+    IronmanPhase,
+    compute_character_state_hash,
+    sanitize_frame,
+)
 
 
 def _make_valid_frame(
@@ -275,7 +281,10 @@ def test_rule7_zero_exploit_duping_and_stash() -> None:
 
     # Indestructible (255) item must NOT trigger durability tamper
     enf3 = IronmanEnforcer()
-    assert enf3.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    f_ind0 = _make_valid_frame(currlevel=0)
+    f_ind0.itemData.append(data_pb2.ItemData(ID=12, _itype=ItemType.SWORD, _iDurability=DUR_INDESTRUCTIBLE, _iMaxDur=DUR_INDESTRUCTIBLE))
+    f_ind0.playerData[0].InvBody[EquipSlot.LEFTHAND] = 12
+    assert enf3.validate_frame(f_ind0, 0).valid
     f_ind = _make_valid_frame(currlevel=1)
     f_ind.itemData.append(data_pb2.ItemData(ID=12, _itype=ItemType.SWORD, _iDurability=DUR_INDESTRUCTIBLE, _iMaxDur=DUR_INDESTRUCTIBLE))
     f_ind.playerData[0].InvBody[EquipSlot.LEFTHAND] = 12
@@ -706,3 +715,310 @@ def test_rule8_unidentified_item_metadata_leak_sanitization() -> None:
     assert raw_ring._iIName == "Ring of the Zodiac (Cursed)" and raw_ring._iPLDam == 55 and raw_ring._iPrePower == 14
 
 
+def test_p1_cross_difficulty_repeat_unique_allowed_and_provenance_dupes_caught() -> None:
+    """Legal repeat drops across difficulties & unidentified uniques pass; dupes/unpaid buys DQ (Rule #7)."""
+    from dait.constants import DIABLO_BOSS_NAME, Difficulty, MonsterMode, StoreOption, level_for_experience
+
+    enf = IronmanEnforcer()
+    assert enf.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+
+    # 1) Legal paid vendor purchase in PRE_NORMAL_TOWN (even with re-allocated ID)
+    f_vnd0 = _make_valid_frame(currlevel=0)
+    f_vnd0.stextflag = StoreOption.BUYBASIC
+    f_vnd0.itemData.append(
+        data_pb2.ItemData(ID=90, _itype=ItemType.SWORD, _iName="Short Sword", _iValue=50, _iDurability=20, _iMaxDur=20)
+    )
+    f_vnd0.storeItems.append(90)
+    assert enf.validate_frame(f_vnd0, 1).valid
+
+    f_vnd1 = _make_valid_frame(currlevel=0)
+    f_vnd1.stextflag = StoreOption.BUYBASIC
+    f_vnd1.playerData[0]._pGold = 50
+    f_vnd1.itemData.append(
+        data_pb2.ItemData(ID=91, _itype=ItemType.SWORD, _iName="Short Sword", _iValue=50, _iDurability=20, _iMaxDur=20)
+    )
+    f_vnd1.playerData[0].InvList[0] = 91
+    assert enf.validate_frame(f_vnd1, 2).valid
+
+    # 2) Two unidentified Unique Rings picked up from ground (re-allocated IDs) + Harlequin Crest in Normal
+    xp_nm = 1_025_154
+    lvl_nm = level_for_experience(xp_nm)
+    tick = 3
+
+    def _with_gear(frame, *, has_rings: bool = False, has_normal_crest: bool = False):
+        frame.playerData[0]._pGold = 50
+        frame.playerData[0]._pExperience = xp_nm
+        frame.playerData[0]._pLevel = lvl_nm
+        frame.itemData.append(
+            data_pb2.ItemData(ID=91, _itype=ItemType.SWORD, _iName="Short Sword", _iValue=50, _iDurability=20, _iMaxDur=20)
+        )
+        frame.playerData[0].InvList[0] = 91
+        if has_rings:
+            frame.itemData.extend([
+                data_pb2.ItemData(ID=501, _itype=ItemType.RING, _iMagical=ItemQuality.UNIQUE, _iIdentified=False, _iName="Ring"),
+                data_pb2.ItemData(ID=503, _itype=ItemType.RING, _iMagical=ItemQuality.UNIQUE, _iIdentified=False, _iName="Ring"),
+            ])
+            frame.playerData[0].InvBody[EquipSlot.LEFTRING] = 501
+            frame.playerData[0].InvBody[EquipSlot.RIGHTRING] = 503
+        if has_normal_crest:
+            frame.itemData.append(
+                data_pb2.ItemData(
+                    ID=201,
+                    _itype=ItemType.HELM,
+                    _iMagical=ItemQuality.UNIQUE,
+                    _iIdentified=True,
+                    _iName="Cap",
+                    _iIName="Harlequin Crest",
+                    _iDurability=15,
+                    _iMaxDur=15,
+                )
+            )
+            frame.playerData[0].InvBody[EquipSlot.HEAD] = 201
+        return frame
+
+    # Floor 1: pick up two unidentified unique rings from ground
+    f_r1_drop = _with_gear(_make_valid_frame(currlevel=1))
+    f_r1_drop.itemData.append(
+        data_pb2.ItemData(ID=500, _itype=ItemType.RING, _iMagical=ItemQuality.UNIQUE, _iIdentified=False, _iName="Ring")
+    )
+    f_r1_drop.groundItemID.append(500)
+    assert enf.validate_frame(f_r1_drop, tick).valid
+    tick += 1
+
+    f_r1_pick = _with_gear(_make_valid_frame(currlevel=1))
+    f_r1_pick.itemData.append(
+        data_pb2.ItemData(ID=501, _itype=ItemType.RING, _iMagical=ItemQuality.UNIQUE, _iIdentified=False, _iName="Ring")
+    )
+    f_r1_pick.playerData[0].InvBody[EquipSlot.LEFTRING] = 501
+    # Also drop 2nd unidentified unique ring on ground
+    f_r1_pick.itemData.append(
+        data_pb2.ItemData(ID=502, _itype=ItemType.RING, _iMagical=ItemQuality.UNIQUE, _iIdentified=False, _iName="Ring")
+    )
+    f_r1_pick.groundItemID.append(502)
+    assert enf.validate_frame(f_r1_pick, tick).valid
+    tick += 1
+
+    f_r2_pick = _with_gear(_make_valid_frame(currlevel=1), has_rings=True)
+    assert enf.validate_frame(f_r2_pick, tick).valid
+    tick += 1
+
+    for lvl in range(2, 17):
+        fd = _with_gear(_make_valid_frame(currlevel=lvl), has_rings=True, has_normal_crest=(lvl > 5))
+        if lvl == 5:
+            fd.itemData.append(
+                data_pb2.ItemData(
+                    ID=200,
+                    _itype=ItemType.HELM,
+                    _iMagical=ItemQuality.UNIQUE,
+                    _iIdentified=True,
+                    _iName="Cap",
+                    _iIName="Harlequin Crest",
+                    _iDurability=15,
+                    _iMaxDur=15,
+                )
+            )
+            fd.groundItemID.append(200)
+            assert enf.validate_frame(fd, tick).valid
+            tick += 1
+            fd_pick = _with_gear(_make_valid_frame(currlevel=5), has_rings=True, has_normal_crest=True)
+            assert enf.validate_frame(fd_pick, tick).valid
+            tick += 1
+            continue
+        if lvl == 16:
+            fd.monsterData.append(
+                data_pb2.MonsterData(index=1, name=DIABLO_BOSS_NAME, mode=MonsterMode.DEATH, unique=True)
+            )
+        assert enf.validate_frame(fd, tick).valid
+        tick += 1
+
+    # 3) Legal Nightmare transition + repeat Harlequin Crest ground drop & pickup in Nightmare Cathedral
+    fnm_town = _with_gear(_make_valid_frame(currlevel=0), has_rings=True, has_normal_crest=True)
+    fnm_town.gnDifficulty = Difficulty.NIGHTMARE
+    res_town = enf.validate_frame(fnm_town, tick)
+    tick += 1
+    assert res_town.valid and res_town.phase == IronmanPhase.POST_NORMAL_TOWN
+
+    fnm_l1_drop = _with_gear(_make_valid_frame(currlevel=1), has_rings=True, has_normal_crest=True)
+    fnm_l1_drop.gnDifficulty = Difficulty.NIGHTMARE
+    fnm_l1_drop.itemData.append(
+        data_pb2.ItemData(
+            ID=400,
+            _itype=ItemType.HELM,
+            _iMagical=ItemQuality.UNIQUE,
+            _iIdentified=True,
+            _iName="Cap",
+            _iIName="Harlequin Crest",
+            _iDurability=15,
+            _iMaxDur=15,
+        )
+    )
+    fnm_l1_drop.groundItemID.append(400)
+    res_nm_drop = enf.validate_frame(fnm_l1_drop, tick)
+    tick += 1
+    assert res_nm_drop.valid and res_nm_drop.phase == IronmanPhase.NIGHTMARE_DESCENT
+
+    fnm_l1_pick = _with_gear(_make_valid_frame(currlevel=1), has_rings=True, has_normal_crest=True)
+    fnm_l1_pick.gnDifficulty = Difficulty.NIGHTMARE
+    fnm_l1_pick.itemData.append(
+        data_pb2.ItemData(
+            ID=401,
+            _itype=ItemType.HELM,
+            _iMagical=ItemQuality.UNIQUE,
+            _iIdentified=True,
+            _iName="Cap",
+            _iIName="Harlequin Crest",
+            _iDurability=15,
+            _iMaxDur=15,
+        )
+    )
+    fnm_l1_pick.playerData[0].InvList[1] = 401
+    assert enf.validate_frame(fnm_l1_pick, tick).valid
+
+    # 4) Ground-pickup dupe when item STILL remains on groundItemID -> DQ Rule #7
+    e_gd = IronmanEnforcer()
+    assert e_gd.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    fg1 = _make_valid_frame(currlevel=1)
+    fg1.itemData.append(data_pb2.ItemData(ID=600, _itype=ItemType.RING, _iName="Ring"))
+    fg1.groundItemID.append(600)
+    assert e_gd.validate_frame(fg1, 1).valid
+    fg2 = _make_valid_frame(currlevel=1)
+    fg2.itemData.extend([
+        data_pb2.ItemData(ID=600, _itype=ItemType.RING, _iName="Ring"),
+        data_pb2.ItemData(ID=601, _itype=ItemType.RING, _iName="Ring"),
+    ])
+    fg2.groundItemID.append(600)
+    fg2.playerData[0].InvList[0] = 601
+    res_gd = e_gd.validate_frame(fg2, 2)
+    assert res_gd.phase == IronmanPhase.DISQUALIFIED and res_gd.violations[0].rule_id == 7
+
+    # 5) Inventory item cloning -> DQ Rule #7
+    e_inv = IronmanEnforcer()
+    fi0 = _make_valid_frame(currlevel=0)
+    fi0.itemData.append(data_pb2.ItemData(ID=700, _itype=ItemType.SWORD, _iName="Short Sword"))
+    fi0.playerData[0].InvList[0] = 700
+    assert e_inv.validate_frame(fi0, 0).valid
+    fi1 = _make_valid_frame(currlevel=0)
+    fi1.itemData.extend([
+        data_pb2.ItemData(ID=700, _itype=ItemType.SWORD, _iName="Short Sword"),
+        data_pb2.ItemData(ID=701, _itype=ItemType.SWORD, _iName="Short Sword"),
+    ])
+    fi1.playerData[0].InvList[0] = 700
+    fi1.playerData[0].InvList[1] = 701
+    res_inv = e_inv.validate_frame(fi1, 1)
+    assert res_inv.phase == IronmanPhase.DISQUALIFIED and res_inv.violations[0].rule_id == 7
+
+    # 6) Unpaid Town vendor dupe -> DQ Rule #7
+    e_vnd = IronmanEnforcer()
+    assert e_vnd.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    fv1 = _make_valid_frame(currlevel=0)
+    fv1.stextflag = StoreOption.BUYBASIC
+    fv1.itemData.append(data_pb2.ItemData(ID=800, _itype=ItemType.SWORD, _iName="Short Sword", _iValue=50))
+    fv1.storeItems.append(800)
+    assert e_vnd.validate_frame(fv1, 1).valid
+    fv2 = _make_valid_frame(currlevel=0)
+    fv2.stextflag = StoreOption.BUYBASIC
+    fv2.itemData.append(data_pb2.ItemData(ID=801, _itype=ItemType.SWORD, _iName="Short Sword", _iValue=50))
+    fv2.playerData[0].InvList[0] = 801
+    res_vnd = e_vnd.validate_frame(fv2, 2)
+    assert res_vnd.phase == IronmanPhase.DISQUALIFIED and res_vnd.violations[0].rule_id == 7
+
+
+def test_p1_town_window_single_session_tick_cap_and_transition_state_hash() -> None:
+    """Town windows enforce tick caps & single-session locks; difficulty transitions verify state hashes."""
+    from dait.constants import DIABLO_BOSS_NAME, Difficulty, MonsterMode, level_for_experience
+
+    # 1) Town window tick cap -> DQ Rule #2
+    e_cap = IronmanEnforcer(max_town_window_ticks=3)
+    for tick in range(3):
+        assert e_cap.validate_frame(_make_valid_frame(currlevel=0), tick).valid
+    res_cap = e_cap.validate_frame(_make_valid_frame(currlevel=0), 3)
+    assert res_cap.phase == IronmanPhase.DISQUALIFIED and res_cap.violations[0].rule_id == 2
+    assert "exceeded tick cap" in res_cap.violations[0].detail
+
+    # 2) Single-session lock on town window resume + closed town window -> DQ Rule #2
+    e_lock = IronmanEnforcer(
+        resume_phase=IronmanPhase.POST_NORMAL_TOWN,
+        resume_difficulty=Difficulty.NIGHTMARE,
+        resume_killed_difficulties={Difficulty.NORMAL},
+        resume_town_window_sessions={IronmanPhase.POST_NORMAL_TOWN: 1},
+    )
+    viol_lock = e_lock.register_session_resume(IronmanPhase.POST_NORMAL_TOWN, frame_index=10)
+    assert viol_lock is not None and viol_lock.rule_id == 2
+    assert e_lock.phase == IronmanPhase.DISQUALIFIED
+
+    e_closed = IronmanEnforcer()
+    assert e_closed.validate_frame(_make_valid_frame(currlevel=0), 0).valid
+    assert e_closed.validate_frame(_make_valid_frame(currlevel=1), 1).valid
+    assert IronmanPhase.PRE_NORMAL_TOWN in e_closed.closed_town_windows
+    viol_closed = e_closed.register_session_resume(IronmanPhase.PRE_NORMAL_TOWN, frame_index=2)
+    assert viol_closed is not None and viol_closed.rule_id == 2
+    assert e_closed.phase == IronmanPhase.DISQUALIFIED
+
+    # 3) Valid Normal -> Nightmare transition with renumbered item IDs preserves character-state hash
+    xp_nm = 1_025_154
+    lvl_nm = level_for_experience(xp_nm)
+
+    def _build_l16_or_nm_frame(*, currlevel: int, difficulty: int, sword_id: int, gold: int = 100, dur: int = 20, max_hp: int | None = None):
+        fr = _make_valid_frame(currlevel=currlevel)
+        fr.gnDifficulty = difficulty
+        fr.playerData[0]._pExperience = xp_nm
+        fr.playerData[0]._pLevel = lvl_nm
+        fr.playerData[0]._pGold = gold
+        if max_hp is not None:
+            fr.playerData[0]._pMaxHP = max_hp
+            fr.playerData[0]._pHitPoints = min(fr.playerData[0]._pHitPoints, max_hp)
+        fr.itemData.append(
+            data_pb2.ItemData(ID=sword_id, _itype=ItemType.SWORD, _iName="Short Sword", _iDurability=dur, _iMaxDur=20)
+        )
+        fr.playerData[0].InvBody[EquipSlot.LEFTHAND] = sword_id
+        return fr
+
+    enf = IronmanEnforcer()
+    f0 = _make_valid_frame(currlevel=0)
+    f0.itemData.append(data_pb2.ItemData(ID=10, _itype=ItemType.SWORD, _iName="Short Sword", _iDurability=20, _iMaxDur=20))
+    f0.playerData[0].InvBody[EquipSlot.LEFTHAND] = 10
+    assert enf.validate_frame(f0, 0).valid
+
+    last_l16 = None
+    for lvl in range(1, 17):
+        fd = _build_l16_or_nm_frame(currlevel=lvl, difficulty=Difficulty.NORMAL, sword_id=10)
+        if lvl == 16:
+            fd.monsterData.append(
+                data_pb2.MonsterData(index=1, name=DIABLO_BOSS_NAME, mode=MonsterMode.DEATH, unique=True)
+            )
+            last_l16 = fd
+        assert enf.validate_frame(fd, lvl).valid
+
+    expected_hash = compute_character_state_hash(last_l16)
+    fnm = _build_l16_or_nm_frame(currlevel=0, difficulty=Difficulty.NIGHTMARE, sword_id=999)
+    assert compute_character_state_hash(fnm) == expected_hash
+    res_nm = enf.validate_frame(fnm, 17)
+    assert res_nm.valid and res_nm.phase == IronmanPhase.POST_NORMAL_TOWN
+    assert len(enf.transition_hashes) == 1 and enf.transition_hashes[0]["state_hash"] == expected_hash
+    ckpt = enf.export_transition_checkpoint()
+    assert ckpt["expected_state_hash"] == expected_hash
+    assert ckpt["phase"] == IronmanPhase.POST_NORMAL_TOWN.value
+
+    # 4) CHARACTER_STATE_HASH_MISMATCH (Rule #5) on altered gold, durability, MaxHP, or gear across transition
+    tamper_cases = [
+        ("gold", _build_l16_or_nm_frame(currlevel=0, difficulty=Difficulty.NIGHTMARE, sword_id=999, gold=250)),
+        ("durability", _build_l16_or_nm_frame(currlevel=0, difficulty=Difficulty.NIGHTMARE, sword_id=999, dur=10)),
+        ("max_hp", _build_l16_or_nm_frame(currlevel=0, difficulty=Difficulty.NIGHTMARE, sword_id=999, max_hp=6400)),
+        ("gear", _build_l16_or_nm_frame(currlevel=0, difficulty=Difficulty.NIGHTMARE, sword_id=999)),
+    ]
+    # Remove sword on "gear" tamper
+    tamper_cases[3][1].playerData[0].InvBody[EquipSlot.LEFTHAND] = -1
+    tamper_cases[3][1].itemData.clear()
+
+    for label, bad_frame in tamper_cases:
+        e_res = IronmanEnforcer(
+            resume_phase=IronmanPhase.NORMAL_DESCENT,
+            resume_difficulty=Difficulty.NORMAL,
+            resume_max_depth=16,
+            resume_killed_difficulties={Difficulty.NORMAL},
+            resume_expected_state_hash=expected_hash,
+        )
+        res_bad = e_res.validate_frame(bad_frame, 0)
+        assert res_bad.phase == IronmanPhase.DISQUALIFIED, label
+        assert res_bad.violations[0].rule_id == 5, label
+        assert "CHARACTER_STATE_HASH_MISMATCH" in res_bad.violations[0].detail, label

@@ -299,3 +299,101 @@ def test_rule11_config_and_binary_attestation_in_ledger_hash_chain(tmp_path: Pat
     assert store.verify_chain()[0]
 
 
+def test_p1_ledger_single_session_town_lock_and_state_hash_transitions(tmp_path: Path) -> None:
+    import pytest
+
+    db = tmp_path / "sessions.sqlite"
+    store = LedgerStore(db)
+    rec = store.commit_run_start(agent_id="session-tester", hero_class="Warrior", mode="official")
+
+    sessions0 = store.get_run_sessions(rec.run_id)
+    assert len(sessions0) == 1
+    assert sessions0[0]["difficulty"] == 0 and sessions0[0]["town_window"] == "PRE_NORMAL_TOWN"
+
+    # Re-opening PRE_NORMAL_TOWN (difficulty 0) MUST fail single-session lock
+    with pytest.raises(ValueError, match="single session"):
+        store.open_difficulty_session(
+            run_id=rec.run_id,
+            difficulty=0,
+            town_window="PRE_NORMAL_TOWN",
+            entry_state_hash="a" * 64,
+        )
+
+    # Record Normal L16 exit hash, then attempt Nightmare transition with tampered hash (vendor reroll)
+    normal_exit_hash = "1" * 64
+    store.record_session_exit_hash(
+        run_id=rec.run_id,
+        difficulty=0,
+        exit_state_hash=normal_exit_hash,
+    )
+    with pytest.raises(ValueError, match="CHARACTER_STATE_HASH_MISMATCH"):
+        store.open_difficulty_session(
+            run_id=rec.run_id,
+            difficulty=1,
+            town_window="POST_NORMAL_TOWN",
+            entry_state_hash="2" * 64,
+        )
+
+    # Valid Nightmare transition with matching character-state hash succeeds once, then locks
+    seq_nm = store.open_difficulty_session(
+        run_id=rec.run_id,
+        difficulty=1,
+        town_window="POST_NORMAL_TOWN",
+        entry_state_hash=normal_exit_hash,
+    )
+    assert seq_nm == 2
+    with pytest.raises(ValueError, match="single session"):
+        store.open_difficulty_session(
+            run_id=rec.run_id,
+            difficulty=1,
+            town_window="POST_NORMAL_TOWN",
+            entry_state_hash=normal_exit_hash,
+        )
+
+    # Record Nightmare L16 exit hash & transition cleanly to Hell
+    nm_exit_hash = "3" * 64
+    store.record_session_exit_hash(run_id=rec.run_id, difficulty=1, exit_state_hash=nm_exit_hash)
+    seq_hell = store.open_difficulty_session(
+        run_id=rec.run_id,
+        difficulty=2,
+        town_window="POST_NIGHTMARE_TOWN",
+        entry_state_hash=nm_exit_hash,
+    )
+    assert seq_hell == 3
+    all_sess = store.get_run_sessions(rec.run_id)
+    assert [(s["session_seq"], s["difficulty"], s["town_window"]) for s in all_sess] == [
+        (1, 0, "PRE_NORMAL_TOWN"),
+        (2, 1, "POST_NORMAL_TOWN"),
+        (3, 2, "POST_NIGHTMARE_TOWN"),
+    ]
+
+
+def test_p1_ledger_death_snapshot_sealing_and_tamper_detection(tmp_path: Path) -> None:
+    db = tmp_path / "morgue.sqlite"
+    store = LedgerStore(db)
+    rec = store.commit_run_start(agent_id="morgue-hero", hero_class="Rogue", mode="official")
+
+    snap_file = tmp_path / "death_snapshot.json"
+    snap_file.write_text('{"run_id":"%s","gold":500}' % rec.run_id, encoding="utf-8")
+
+    receipt = store.finalize_run(
+        run_id=rec.run_id,
+        status="DEATH",
+        max_depth=7,
+        final_xp=4200,
+        ironman_clear=False,
+        autopsy_report=_dummy_autopsy(rec.run_id, "morgue-hero", 7, 4200, False, "DEATH", "Rogue"),
+        death_snapshot_path=snap_file,
+    )
+    assert receipt.death_snapshot_path == str(snap_file)
+    assert len(receipt.death_snapshot_sha256) == 64
+    ok, errs = store.verify_chain()
+    assert ok and errs == []
+
+    # Mutating death_snapshot.json on disk must be caught by verify_chain()
+    snap_file.write_text('{"run_id":"%s","gold":999999}' % rec.run_id, encoding="utf-8")
+    ok_bad, errs_bad = store.verify_chain()
+    assert not ok_bad and any("death_snapshot" in e.lower() and "tamper" in e.lower() for e in errs_bad)
+
+
+
