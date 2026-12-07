@@ -32,3 +32,30 @@ Every evaluated run writes a newline-delimited JSON stream of `DecayEvent` recor
 - **Durability Efficiency Index:** `1.0 - min(1.0, broken_items * 0.40 + excess_durability_burn_penalty)`.
 - **Potion Epsilon Efficiency:** `1.0 - (avoidable_potions / max(1, total_potions_burned))`.
 - **Irreversible Poisoning Score:** Weighted composite (`[0, 1]`) capturing permanent MaxHP loss, permanent MaxMana loss, Identify scroll state poisoning, and blind cursed equips.
+
+---
+
+## 3. Death Inventory "Morgue Snapshot" (`death_snapshot.json`)
+
+Because DevilutionX Multiplayer death (`PM_DEATH`) immediately drops equipped gear onto the floor and halves player gold, `IronmanEvaluatorProxy` maintains a rolling pre-sanitized `last_alive_frame` reference (the latest tick with `raw_to_display_hp(_pHitPoints) > 0` and `_pmode != PM_DEATH`):
+
+- **Captured Payload (`DeathSnapshot`):** Equipped `InvBody` gear + durability/max durability, 10×4 `InvList` + `InvGrid` occupancy, 8-slot `SpdList` belt, `HoldItem`, pre-death gold, spell levels (`_pSplLvl`), Magic/Fire/Lightning resistances, stats, base vs. current `MaxHP`/`MaxMana` (exposing cumulative *Black Death* drain), and true affixes + `_iIName` + `cursed` status of any unidentified items stripped from `agent_net`.
+- **Bounded Serialization (`< 15 KB`):** `serialize_death_snapshot_json()` enforces `MAX_DEATH_SNAPSHOT_BYTES = 15360` via progressive compaction tiers while preserving equipped gear durability/affixes and item counts.
+- **Tamper Evidence & Rendering:** `death_snapshot_path` and `death_snapshot_sha256` are sealed into the SQLite `RunReceipt` hash chain (`LedgerStore.verify_chain()`) and rendered interactively in both `autopsy.html` and the expandable **Inspect Morgue** drawer on `leaderboard.html`.
+
+---
+
+## 4. Stall & Timeout Autopsy Causes
+
+When the proxy Anti-Stall Watchdog (`STALL_WATCHDOG_WALL` / `STALL_WATCHDOG_TICKS`) or hard run/think-time bank caps (`RUN_WALL_TIME_EXCEEDED` / `THINK_TIME_EXHAUSTED`) terminate a run cleanly (`STALLED` or `TIMEOUT`):
+
+- `DecayEventType.RUN_TERMINATED` persists `termination_reason` in `telemetry.jsonl`.
+- `CausalAutopsyEngine` maps `STALLED` runs to proximate cause `STALL_WATCHDOG_TIMEOUT` and `TIMEOUT` runs to `RUN_TIME_CAP_EXCEEDED` / `THINK_TIME_EXHAUSTED` / `RUN_WALL_TIME_EXCEEDED`, emitting corresponding `CausalFactor` diagnostics and recommendations.
+
+---
+
+## 5. Timing Profiles, Attestation & Match Replays
+
+- `timing_profile.json`: Records engine socket wait, sanitization overhead, and agent socket wait latency percentiles (`p50`, `p95`, `p99`), effective TPS, and stride settings.
+- `attestation.json`: Stores SHA-256 checksums for DevilutionX binary, `DIABDAT.MPQ`, and `official_diablo.ini` linked to the SQLite ledger.
+- `replay.dait.gz`: Compact gzip replay archive verified via `dait replay verify` (cross-checking `IronmanEnforcer` and `LedgerStore`), `dait replay inspect`, and `dait replay render`.

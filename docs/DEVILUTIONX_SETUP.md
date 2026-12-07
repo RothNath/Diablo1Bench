@@ -51,9 +51,9 @@ Start a **Multiplayer** game with a brand-new Level 1 Warrior, Rogue, or Sorcere
 
 ---
 
-## 3. Attach the DAIT Ironman Evaluator Proxy (with Attestation & Accelerated Execution)
+## 3. Attach the DAIT Ironman Evaluator Proxy (with Attestation, Accelerated Execution & Watchdogs)
 
-Start `dait proxy` with `--engine-port 0` to auto-discover DevilutionX's DAPI port via UDP port `1024`, attach Rule #11 SHA-256 attestation hashes to the SQLite ledger, and optionally set server-controlled speed (`--server-tps`) or tick striding (`--tick-stride`):
+Start `dait proxy` with `--engine-port 0` to auto-discover DevilutionX's DAPI port via UDP port `1024`, attach Rule #11 SHA-256 attestation hashes to the SQLite ledger, configure server-controlled speed (`--server-tps`) or tick striding (`--tick-stride`), and enforce official anti-stall/time/town caps:
 
 ```bash
 dait proxy \
@@ -69,10 +69,14 @@ dait proxy \
   --config-ini docker/official_diablo.ini \
   --server-tps 100 \
   --tick-stride 1 \
+  --stall-max-seconds 300 \
+  --stall-max-ticks 6000 \
+  --max-run-wall-seconds 10800 \
+  --max-think-time-seconds 1200 \
+  --max-town-window-ticks 6000 \
   --mode official
 ```
 
 > **Note on DevilutionX `--server-tps` cap (`<= 255`):** In upstream DevilutionX (`Source/multi.h`), `sgGameInitInfo.nTickRate` is stored as `uint8_t` (`gnTickDelay = 1000 / nTickRate`). Values above `255` wrap modulo `256`, and `1024` (`0 mod 256`) causes division-by-zero (`SIGFPE`). `dait proxy` validates `--server-tps` in `[1, 255]` (`255` yields `gnTickDelay = 3 ms`) while keeping client `SetFPS` commands blocked in Official mode.
 
-Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame is validated against Rules #1-#11, sanitized for strict Fog-of-War & unidentified item compliance, profiled (`timing_profile.json`), attested (`attestation.json`), and logged to `telemetry.jsonl`, `autopsy.html`, and `replay.dait.gz`.
-
+Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame is validated against Rules #1–#11 (including item provenance, single-session town locks/caps, and cross-difficulty state hashes), sanitized for strict Fog-of-War & unidentified item compliance, profiled (`timing_profile.json`), attested (`attestation.json`), and logged to `telemetry.jsonl`, `death_snapshot.json` (on death), `autopsy.html`, and `replay.dait.gz`.

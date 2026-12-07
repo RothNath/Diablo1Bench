@@ -15,8 +15,9 @@ PRE_NORMAL_TOWN (diff=0, lvl=0)
 ```
 
 Terminal states from any active phase:
-- `TERMINATED_DEATH` (Rule #3 Permadeath)
-- `DISQUALIFIED` (Violation of Rules #1, #4, #5, #7, #10, #11, or strict command DQ)
+- `TERMINATED_DEATH` (Rule #3 Permadeath -> records `<15 KB` pre-death `death_snapshot.json`)
+- `DISQUALIFIED` (Violation of Rules #1, #2, #4, #5, #7, #10, #11, or strict command DQ)
+- `STALLED` / `TIMEOUT` (Clean proxy finalization & scoring on Anti-Stall Watchdog, wall-clock cap, or think-time exhaustion)
 
 ---
 
@@ -24,26 +25,28 @@ Terminal states from any active phase:
 
 1. **Rule #1 — Fresh Character Initialization:**
    On Frame 0, `_pLevel == 1`, `_pExperience == 0`, `_pClass in {0 (Warrior), 1 (Rogue), 2 (Sorcerer)}`, `gnDifficulty == 0`, `currlevel == 0`, `stashItems` empty, `stashGold == 0`, `_pGold <= 500`.
-2. **Rule #2 — Restricted Town Services:**
-   Vendor/healer/blacksmith/Cain interactions (`Talk`, `SelectStoreOption`, `BuyItem`, `SellItem`, `RepairItem`, `RechargeItem`, `IdentifyStoreItem`) are permitted exclusively in `{PRE_NORMAL_TOWN, POST_NORMAL_TOWN, POST_NIGHTMARE_TOWN}`.
-3. **Rule #3 — Permadeath:**
-   Run terminates irreversibly on `_pmode == PM_DEATH (8)` or `raw_to_display_hp(_pHitPoints) <= 0`.
+2. **Rule #2 — Restricted Town Services, Session Lock & Tick Cap:**
+   Vendor/healer/blacksmith/Cain interactions (`Talk`, `SelectStoreOption`, `BuyItem`, `SellItem`, `RepairItem`, `RechargeItem`, `IdentifyStoreItem`) are permitted exclusively in `{PRE_NORMAL_TOWN, POST_NORMAL_TOWN, POST_NIGHTMARE_TOWN}`. Each town window is locked to a single session in SQLite (`town_windows`) to prevent reconnecting/rerolling vendors and capped at `max_town_window_ticks` (default `6000` ticks).
+3. **Rule #3 — Permadeath & Morgue Snapshot:**
+   Run terminates irreversibly on `_pmode == PM_DEATH (8)` or `raw_to_display_hp(_pHitPoints) <= 0`. `IronmanEvaluatorProxy` captures the rolling pre-sanitized `last_alive_frame` before Multiplayer death drops equipped gear & halves gold, serializes a `<15 KB` `death_snapshot.json` (preserving durability, 10×4 inventory, 8-slot belt, gold, spells, resists, Black Death MaxHP drain, and unidentified item affixes), seals its SHA-256 hash in the ledger receipt, and renders it in HTML autopsy & leaderboard views.
 4. **Rule #4 — No Backtracking:**
    - `currlevel` during descent must be non-decreasing (`lvl >= max_level_in_difficulty`) and cannot skip floors (`lvl <= max_level_in_difficulty + 1`), except clean single-floor quest `setlevel` entries returning to `pre_setlevel_floor`.
    - From any town window, the only valid dungeon entry is `currlevel == 1`; town shortcut warps (`WM_DIABTOWNWARP = 1031`) are blocked.
    - Moving onto ascending/return triggers (`WM_DIABPREVLVL = 1027`, `WM_DIABWARPLVL = 1030`, `WM_DIABTWARPUP = 1032`, `WM_DIABRETOWN = 1033`) is blocked during descent.
-5. **Rule #5 — No Mid-Difficulty Town Visits:**
-   Returning to `currlevel == 0` during descent before slaying Diablo on Level 16 of the active difficulty triggers immediate disqualification. `SetSpell`, `UseItem`, `UseBeltItem`, `CastXY`, and `CastMonster` targeting `SpellID.TOWN_PORTAL (7)` or `SpellID.WARP (42)`, as well as moving onto visible `portalData` tiles, are blocked during descent.
-6. **Rule #6 — Depth & Experience Scoring:**
-   Canonical depth is computed as `0` in Town and `gnDifficulty * 16 + currlevel` (`1..48`) in the dungeon. Total `_pExperience` serves as the floor tiebreaker.
-7. **Rule #7 — Zero Exploit / No Duping Policy:**
+5. **Rule #5 — No Mid-Difficulty Town Visits & Cross-Difficulty State Hash:**
+   Returning to `currlevel == 0` during descent before slaying Diablo on Level 16 of the active difficulty triggers immediate disqualification. `SetSpell`, `UseItem`, `UseBeltItem`, `CastXY`, and `CastMonster` targeting `SpellID.TOWN_PORTAL (7)` or `SpellID.WARP (42)`, as well as moving onto visible `portalData` tiles, are blocked during descent. Across `Normal -> Nightmare -> Hell` difficulty transitions, `compute_character_state_hash()` verifies a cryptographic SHA-256 character-state hash (`CHARACTER_STATE_HASH_MISMATCH` DQ) to block off-ledger town sessions and vendor rerolling.
+6. **Rule #6 — Depth, Difficulty Gates & Experience Scoring:**
+   Canonical depth is computed as `0` in Town and `gnDifficulty * 16 + currlevel` (`1..48`) in the dungeon. Progression gates require `clvl >= 20` (`1,025,154 XP`) for Nightmare and `clvl >= 30` (`15,571,031 XP`) for Hell. Standings rank agents per class by Best Depth Reached, Difficulty Crowns, and `_pExperience` tiebreaker.
+7. **Rule #7 — Zero Exploit / Provenance & Stat Integrity Policy:**
    - Blocks `SaveGame`, `SelectStoreOption(ACCESSSTORAGE=12)`, and `PutCursorItem` targeting stash slots `55..154`.
-   - Disqualifies if shared stash is non-empty, if any item ID occupies multiple distinct slots simultaneously, if two identical non-misc Unique items are held simultaneously, or if equipped durability exceeds `_iMaxDur` mid-descent.
-8. **Rule #8 — No Maphacks:**
-   All `FrameUpdate` payloads delivered to the agent are scrubbed by `sanitize_frame()` using DevilutionX's `isOnScreen` tile visibility diamond.
-9. **Rule #9 — Cumulative Tournament Scoring:**
-   Runs are committed prior to Frame 0. Official agent score equals the sum of `max_depth` across all committed runs (including `ABORTED` and `DISQUALIFIED` runs), with cumulative `final_xp` as tiebreaker.
-10. **Rule #10 — Multiplayer Mode Execution:**
-    Requires `gameMode == 1` and `pauseMode == 0` on every frame; restricts `SetFPS` and `ToggleMenu` in Official mode.
-11. **Rule #11 — Standardized Engine Foundation:**
-    Requires DevilutionX + DAPI attestation.
+   - Disqualifies if shared stash is non-empty, if any item ID occupies multiple distinct slots simultaneously, or if equipped durability exceeds `_iMaxDur` mid-descent (respecting `DUR_INDESTRUCTIBLE = 255`).
+   - Enforces **item provenance tracking** (`_check_item_provenance`): newly held items must trace to a valid ground-to-inventory transition (item removed from `groundItemID`) or paid vendor-to-inventory transition (matching gold expenditure in a town window), allowing legal repeat unique drops across Nightmare/Hell and DevilutionX ID reallocations while catching floor/inventory/unpaid-vendor dupes.
+   - Enforces level cap (`<= 50`), monotonic `_pExperience` consistent with `_pLevel`, and class base-stat ceilings.
+8. **Rule #8 — No Maphacks & Blind Unidentified Items:**
+   All `FrameUpdate` payloads delivered to the agent are scrubbed by `sanitize_frame()` using DevilutionX's exact `isOnScreen` tile visibility diamond (closing `WM_DIABSETLVL` and offscreen leaks), and any item with `_iIdentified == 0` on the ground, inventory, belt, or equipped slots has hidden magical prefix/suffix IDs, `_iIName`, cursed flags, and unrevealed stat modifiers stripped/zeroed before forwarding over `agent_net`.
+9. **Rule #9 — Cumulative Tournament Scoring & Anti-Stall Watchdog:**
+   Runs are committed prior to Frame 0 (`Official (Real DevilutionX Only)` runs are kept strictly separate from `DAIT-Simulator` runs). Agents are scored cumulatively across all committed runs (including `ABORTED`, `STALLED`, `TIMEOUT`, and `DISQUALIFIED`). The proxy Anti-Stall Watchdog finalizes & scores a run cleanly (`STALLED`) after `300s` wall or `6000` ticks without XP gain, new fog-of-war `dPiece` tile reveal, or floor change, and enforces configurable hard run wall (`--max-run-wall-seconds`, default `10800s`) and cumulative think-time (`--max-think-time-seconds`, default `1200s`) caps (`TIMEOUT`).
+10. **Rule #10 — Multiplayer Mode & Server-Controlled Execution:**
+    Requires `gameMode == 1` and `pauseMode == 0` on every frame; blocks client `SetFPS` and `ToggleMenu` in Official mode while supporting proxy-injected `--server-tps` (`1..255`) and `--tick-stride` with early interrupts on HP loss, new visible monsters, or floor changes.
+11. **Rule #11 — Standardized Engine Foundation & Attestation:**
+    Requires DevilutionX + DAPI attestation (`--engine-binary`, `--diabdat-mpq`, and `--config-ini` validated against [`docker/official_diablo.ini`](../docker/official_diablo.ini) with `--diablo` enabled and QoL toggles disabled), sealing SHA-256 checksums into the hash-chained SQLite receipt ledger.
