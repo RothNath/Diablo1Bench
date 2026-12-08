@@ -6,7 +6,7 @@
 
 ## Why Diablo 1 Ironman?
 
-Standard AI benchmarks suffer from two structural flaws: **dataset contamination** and **short-horizon feedback**. Under the classic Diablo 1 Solo Ironman ruleset (48 procedural dungeon levels across Normal, Nightmare, and Hell in Multiplayer mode, with zero backtracking, zero mid-difficulty town trips, and permadeath), every run is an uncontaminable POMDP where early micro-decisions echo hours later:
+Diablo 1 Ironman is a beloved, long-running community challenge and a popular way to play the game — one that human players *have* completed, yet only a small handful have ever succeeded at under full 3-difficulty rules. Standard AI benchmarks suffer from two structural flaws: **dataset contamination** and **short-horizon feedback**. Under the classic Diablo 1 Solo Ironman ruleset (48 procedural dungeon levels across Normal, Nightmare, and Hell in Multiplayer mode, with zero backtracking, zero mid-difficulty town trips, and permadeath), every run is an uncontaminable POMDP where early micro-decisions echo hours later:
 
 - **Epsilon-Budgeting & State-Space Decay:** With Town repairs and vendors restricted to three discrete checkpoints (`Pre-Normal`, `Post-Normal`, `Post-Nightmare`), weapon durability, Healing Potions, and Scrolls of Identify behave like a finite **differential privacy epsilon budget** across each 16-floor descent.
 - **Long-Horizon Credit Assignment ("The 15-Hour Echo"):** Tanking skeletons in an open room on Level 3 to burn 4 Healing Potions or trading hits with *Black Death* zombies on Level 4 (`-1` permanent MaxHP per hit) causes terminal failure on Level 14 against Blood Knights.
