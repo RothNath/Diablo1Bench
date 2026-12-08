@@ -114,6 +114,12 @@ USEFUL_BOOK_SPELLS: frozenset[int] = frozenset(
         SpellID.GUARDIAN,
         SpellID.ELEMENTAL,
         SpellID.FLASH,
+        SpellID.FIREWALL,
+        SpellID.FLAME_WAVE,
+        SpellID.NOVA,
+        SpellID.BONE_SPIRIT,
+        SpellID.BLOOD_STAR,
+        SpellID.INFRAVISION,
     }
 )
 
@@ -177,8 +183,15 @@ class KnapsackManager:
                 return cmd_increase_stat(StatCommand.ADDSTR)
             if it._iMinDex > p._pDexterity and (it._iMinDex - p._pDexterity) <= 15 and can_dex:
                 return cmd_increase_stat(StatCommand.ADDDEX)
-            if it._iMinMag > p._pMagic and (it._iMinMag - p._pMagic) <= 15 and can_mag:
-                return cmd_increase_stat(StatCommand.ADDMAG)
+            if it._iMinMag > p._pMagic and can_mag:
+                is_book = it._iMiscId == ItemMiscId.IMISC_BOOK
+                if is_book:
+                    if p._pClass == HeroClass.SORCERER and (it._iMinMag - p._pMagic) <= 15:
+                        return cmd_increase_stat(StatCommand.ADDMAG)
+                    if int(it._iSpell) == SpellID.HEALING and (it._iMinMag - p._pMagic) <= 12:
+                        return cmd_increase_stat(StatCommand.ADDMAG)
+                elif (it._iMinMag - p._pMagic) <= 15:
+                    return cmd_increase_stat(StatCommand.ADDMAG)
 
         # Cap-aware 48-floor Ironman stat allocation scaling survival & class damage
         if p._pClass == HeroClass.SORCERER:
@@ -202,12 +215,15 @@ class KnapsackManager:
                     None,
                 )
         elif p._pClass == HeroClass.ROGUE:
-            if p._pBaseStr < 45 and can_str:
+            # Maximize DEX (To-Hit + Bow damage for stunlock + Block%) and unlock bow/armor STR reqs; save VIT for later
+            if p._pBaseStr < 30 and can_str:
                 stat = StatCommand.ADDSTR
-            elif p._pBaseVit < int(p._pBaseStr * 0.50) and can_vit:
-                stat = StatCommand.ADDVIT
-            elif p._pBaseDex < int(p._pBaseStr * 0.55) and can_dex:
+            elif p._pBaseDex < 85 and can_dex:
                 stat = StatCommand.ADDDEX
+            elif p._pBaseStr < 45 and can_str:
+                stat = StatCommand.ADDSTR
+            elif p._pLevel >= 25 and p._pBaseVit < 45 and can_vit:
+                stat = StatCommand.ADDVIT
             elif can_dex:
                 stat = StatCommand.ADDDEX
             else:
@@ -224,21 +240,19 @@ class KnapsackManager:
                     None,
                 )
         else:
-            # Warrior: boost early DEX to 28 (Block%/ToHit/AC), VIT to 32, then STR 40 -> DEX 38 -> VIT 45
+            # Warrior: early DEX 28 (Block%/ToHit/AC), then STR 55 -> DEX 45 -> STR 75 -> DEX 60 -> VIT
             if p._pBaseDex < 28 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pBaseVit < 32 and can_vit:
-                stat = StatCommand.ADDVIT
-            elif p._pBaseStr < 40 and can_str:
+            elif p._pBaseStr < 55 and can_str:
                 stat = StatCommand.ADDSTR
-            elif p._pBaseDex < 38 and can_dex:
+            elif p._pBaseDex < 45 and can_dex:
+                stat = StatCommand.ADDDEX
+            elif p._pBaseStr < 75 and can_str:
+                stat = StatCommand.ADDSTR
+            elif p._pBaseDex < 60 and can_dex:
                 stat = StatCommand.ADDDEX
             elif p._pBaseVit < 45 and can_vit:
                 stat = StatCommand.ADDVIT
-            elif p._pBaseVit < int(p._pBaseStr * 0.55) and can_vit:
-                stat = StatCommand.ADDVIT
-            elif p._pBaseDex < int(p._pBaseStr * 0.45) and can_dex:
-                stat = StatCommand.ADDDEX
             elif can_str:
                 stat = StatCommand.ADDSTR
             else:
@@ -324,6 +338,67 @@ class KnapsackManager:
             for iid in list(p.SpdList) + list(p.InvList)
             if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
         )
+        held_id_scrolls = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._iMiscId in SCROLL_MISC_IDS
+            and (items_by_id[iid]._iSpell == SpellID.IDENTIFY or "identify" in (items_by_id[iid]._iName or "").lower())
+        )
+        has_fast_block_shield = any(
+            iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._itype == ItemType.SHIELD
+            and (
+                bool(int(items_by_id[iid]._iFlags) & 0x00008000)
+                or "blocking" in ((items_by_id[iid]._iIName or "") + " " + (items_by_id[iid]._iName or "")).lower()
+                or "stormshield" in ((items_by_id[iid]._iIName or "") + " " + (items_by_id[iid]._iName or "")).lower()
+            )
+            for iid in list(p.InvBody) + list(p.InvList)
+        )
+        has_mag_swap = any(
+            iid >= 0 and iid in items_by_id and items_by_id[iid]._iPLMag > 0
+            for iid in p.InvList
+        )
+        held_heals = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
+        )
+        held_id_scrolls = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._iMiscId in SCROLL_MISC_IDS
+            and (items_by_id[iid]._iSpell == SpellID.IDENTIFY or "identify" in (items_by_id[iid]._iName or "").lower())
+        )
+        held_staff_items = [
+            items_by_id[iid]
+            for iid in list(p.InvBody) + list(p.InvList)
+            if iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._itype == ItemType.STAFF
+            and (
+                items_by_id[iid]._iCharges > 0
+                or items_by_id[iid]._iMaxCharges == 0
+                or (int(items_by_id[iid]._iMagical) > 0 and not items_by_id[iid]._iIdentified)
+            )
+        ]
+        held_staff_count = len(held_staff_items)
+        held_staff_spells = {int(st._iSpell) for st in held_staff_items if int(st._iSpell) > 0}
+        _sorc_combat_staff_spells = {
+            int(SpellID.FIREBOLT),
+            int(SpellID.FIREBALL),
+            int(SpellID.LIGHTNING),
+            int(SpellID.CHAIN_LIGHTNING),
+            int(SpellID.CHARGED_BOLT),
+            int(SpellID.HOLY_BOLT),
+            int(SpellID.BONE_SPIRIT),
+            int(SpellID.BLOOD_STAR),
+            int(SpellID.STONE_CURSE),
+        }
 
         def _cathedral_mult(itype: int) -> float:
             if 1 <= frame.currlevel <= 4:
@@ -390,7 +465,7 @@ class KnapsackManager:
                 else:
                     continue
             elif it._iMiscId in SCROLL_MISC_IDS and (it._iSpell == SpellID.IDENTIFY or "identify" in lname):
-                if not free_inv:
+                if not free_inv or held_id_scrolls >= 4:
                     continue
                 score = 95.0
             elif it._iMiscId in SCROLL_MISC_IDS and (it._iSpell == SpellID.HEALING or "healing" in lname):
@@ -400,40 +475,105 @@ class KnapsackManager:
             elif it._itype in WEAPON_ITEM_TYPES:
                 if not free_inv:
                     continue
-                cand_eff = infer_ground_weapon_avg(it) * _cathedral_mult(int(it._itype))
-                if backup_weapon_count == 0:
-                    score = 90.0
-                elif cand_eff > eq_weapon_eff + 1.0:
-                    score = 85.0
-                elif it._iMagical > 0 and fill_ratio < 0.75:
-                    score = 75.0 if it._iValue >= 600 else 64.0
-                elif backup_weapon_count == 1:
-                    score = 72.0
-                elif fill_ratio < 0.45:
-                    score = 50.0
+                if p._pClass == HeroClass.WARRIOR and it._itype not in {ItemType.SWORD, ItemType.MACE, ItemType.AXE}:
+                    if not (
+                        it._itype == ItemType.STAFF
+                        and (int(it._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER} or "healing" in lname)
+                        and (it._iCharges > 0 or it._iMaxCharges == 0 or (int(it._iMagical) > 0 and not it._iIdentified))
+                        and not any(int(st._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER} for st in held_staff_items)
+                    ):
+                        continue
+                if p._pClass == HeroClass.ROGUE and it._itype != ItemType.BOW and not (
+                    has_fast_block_shield and it._itype in {ItemType.SWORD, ItemType.MACE} and backup_weapon_count < 2
+                ):
+                    if not (
+                        it._itype == ItemType.STAFF
+                        and (int(it._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER} or "healing" in lname)
+                        and (it._iCharges > 0 or it._iMaxCharges == 0 or (int(it._iMagical) > 0 and not it._iIdentified))
+                        and not any(int(st._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER} for st in held_staff_items)
+                    ):
+                        continue
+                if p._pClass != HeroClass.SORCERER and it._itype == ItemType.STAFF:
+                    score = 84.0
+                elif p._pClass == HeroClass.SORCERER and it._itype not in {ItemType.STAFF, ItemType.SWORD, ItemType.MACE}:
+                    continue
+                if p._pClass == HeroClass.SORCERER and it._itype == ItemType.STAFF:
+                    sp = int(it._iSpell)
+                    is_unid_mag = int(it._iMagical) > 0 and not it._iIdentified
+                    is_heal_staff = sp in {int(SpellID.HEALING), int(SpellID.HEAL_OTHER)} or "healing" in lname
+                    is_dmg_staff = sp in _sorc_combat_staff_spells
+                    has_charges = it._iCharges > 0 or it._iMaxCharges == 0
+                    if not has_charges and not is_unid_mag:
+                        continue
+                    if held_staff_count < 4 and (is_heal_staff or is_dmg_staff or is_unid_mag):
+                        if is_heal_staff and (sp not in held_staff_spells or held_staff_count < 3):
+                            score = 94.0
+                        elif is_dmg_staff and sp not in held_staff_spells:
+                            score = 90.0
+                        elif is_unid_mag and fill_ratio < 0.78:
+                            score = 84.0
+                        elif is_dmg_staff and fill_ratio < 0.70:
+                            score = 76.0
+                        else:
+                            continue
+                    else:
+                        continue
+                else:
+                    cand_eff = infer_ground_weapon_avg(it) * _cathedral_mult(int(it._itype))
+                    if backup_weapon_count == 0:
+                        score = 90.0
+                    elif cand_eff > eq_weapon_eff + 0.5:
+                        score = 85.0
+                    elif it._iMagical > 0 and cand_eff >= eq_weapon_eff - 1.0 and fill_ratio < 0.65:
+                        score = 72.0
+                    else:
+                        continue
+            elif it._itype == ItemType.SHIELD and free_inv and (
+                (not is_two_handed and p._pClass != HeroClass.ROGUE)
+                or (
+                    p._pClass == HeroClass.ROGUE
+                    and not has_fast_block_shield
+                    and (
+                        bool(int(it._iFlags) & 0x00008000)
+                        or "blocking" in ((it._iIName or "") + " " + lname).lower()
+                        or "stormshield" in ((it._iIName or "") + " " + lname).lower()
+                    )
+                )
+            ):
+                cand_ac = infer_ground_ac(it)
+                is_fb_ground = (
+                    bool(int(it._iFlags) & 0x00008000)
+                    or "blocking" in ((it._iIName or "") + " " + lname).lower()
+                    or "stormshield" in ((it._iIName or "") + " " + lname).lower()
+                )
+                if shield_needed or (p._pClass == HeroClass.ROGUE and is_fb_ground):
+                    score = 86.0
+                elif cand_ac > eq_shield_ac or is_fb_ground:
+                    score = 82.0 if is_fb_ground else 80.0
+                elif it._iMagical > 0 and cand_ac >= eq_shield_ac and fill_ratio < 0.70:
+                    score = 66.0
                 else:
                     continue
-            elif it._itype == ItemType.SHIELD and free_inv and not is_two_handed:
-                cand_ac = infer_ground_ac(it)
-                score = (
-                    86.0
-                    if shield_needed
-                    else (80.0 if cand_ac > eq_shield_ac + 1 else (66.0 if it._iMagical > 0 else 0.0))
-                )
             elif it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR} and free_inv:
                 cand_ac = infer_ground_ac(it)
-                score = (
-                    86.0
-                    if armor_needed
-                    else (80.0 if cand_ac > eq_armor_ac + 1 else (66.0 if it._iMagical > 0 else 0.0))
-                )
+                if armor_needed:
+                    score = 86.0
+                elif cand_ac > eq_armor_ac:
+                    score = 80.0
+                elif it._iMagical > 0 and cand_ac >= eq_armor_ac and fill_ratio < 0.70:
+                    score = 66.0
+                else:
+                    continue
             elif it._itype == ItemType.HELM and free_inv:
                 cand_ac = infer_ground_ac(it)
-                score = (
-                    84.0
-                    if helm_needed
-                    else (78.0 if cand_ac > eq_helm_ac + 1 else (64.0 if it._iMagical > 0 else 0.0))
-                )
+                if helm_needed:
+                    score = 84.0
+                elif cand_ac > eq_helm_ac:
+                    score = 78.0
+                elif it._iMagical > 0 and cand_ac >= eq_helm_ac and fill_ratio < 0.70:
+                    score = 64.0
+                else:
+                    continue
             elif it._iMiscId in POTION_MISC_IDS:
                 if not free_belt and not free_inv:
                     continue
@@ -449,8 +589,11 @@ class KnapsackManager:
                 if fill_ratio >= config.skip_gold_knapsack_ratio:
                     continue
                 score = 55.0 if p._pGold < 600 else 28.0
-            elif it._iMagical > 0 and free_inv:
-                score = 72.0
+            elif it._iMagical > 0 and free_inv and (
+                it._itype in {ItemType.RING, ItemType.AMULET}
+                or (int(it._iPLMag) > 0 and not has_mag_swap and fill_ratio < 0.70)
+            ):
+                score = 76.0 if int(it._iPLMag) > 0 and not has_mag_swap else 72.0
             else:
                 continue
 
@@ -467,6 +610,13 @@ class KnapsackManager:
             if dist <= 1:
                 return cmd_get_item(target_id)
             path = mapper.astar_path(mem, (int(p._px), int(p._py)), tpos, allow_closed_doors=True)
+            if path is None:
+                for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    adj = (tpos[0] + ox, tpos[1] + oy)
+                    if mapper.is_safe_walkable(mem, adj):
+                        path = mapper.astar_path(mem, (int(p._px), int(p._py)), adj, allow_closed_doors=True)
+                        if path is not None:
+                            break
             if path is not None and len(path) >= 2:
                 first_door = mem.doors.get(path[1])
                 if first_door is not None and first_door[1] == 0:
@@ -474,5 +624,7 @@ class KnapsackManager:
                 nxt = mapper.pick_move_target(mem, path, max_stride=config.move_step_stride)
                 if nxt is not None:
                     return cmd_move(nxt[0], nxt[1])
+            if dist <= 2:
+                return cmd_get_item(target_id)
             return None
         return None

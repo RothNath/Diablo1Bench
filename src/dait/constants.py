@@ -518,6 +518,7 @@ class ObjectId(IntEnum):
 
     OBJ_L1LDOOR = 1
     OBJ_L1RDOOR = 2
+    OBJ_LEVER = 3
     OBJ_CHEST1 = 5
     OBJ_CHEST2 = 6
     OBJ_CHEST3 = 7
@@ -541,6 +542,7 @@ class ObjectId(IntEnum):
     OBJ_ARMORSTANDN = 78
     OBJ_GOATSHRINE = 79
     OBJ_CAULDRON = 80
+    OBJ_SWITCHSKL = 82
     OBJ_WEAPONRACK = 92
     OBJ_WEAPONRACKN = 93
     OBJ_POD = 99
@@ -583,6 +585,12 @@ DOOR_OBJECT_IDS: frozenset[int] = frozenset(
         ObjectId.OBJ_L3RDOOR,
         ObjectId.OBJ_L5LDOOR,
         ObjectId.OBJ_L5RDOOR,
+    }
+)
+LEVER_OBJECT_IDS: frozenset[int] = frozenset(
+    {
+        ObjectId.OBJ_LEVER,
+        ObjectId.OBJ_SWITCHSKL,
     }
 )
 

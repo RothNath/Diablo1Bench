@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dait.constants import (
     BLACK_DEATH_SUBSTR,
+    HEALING_POTION_MISC_IDS,
+    EquipSlot,
     HeroClass,
     ItemType,
     MonsterMode,
@@ -46,6 +48,67 @@ SQUISHY_FAST_KILL_SUBSTRS: tuple[str, ...] = (
     "plague eater",
 )
 
+UNDEAD_SPELL_SUBSTRS: tuple[str, ...] = (
+    "skeleton",
+    "zombie",
+    "ghoul",
+    "rotting carcass",
+    "black death",
+    "corpse",
+    "burning dead",
+    "horror",
+    "lich",
+    "knight",
+    "lord",
+)
+
+FIRE_IMMUNE_SUBSTRS: tuple[str, ...] = (
+    "burning dead",
+    "magma demon",
+    "lava lord",
+    "balrog",
+    "hell spawn",
+    "obsidian lord",
+    "soul burner",
+    "advocate",
+    "diablo",
+)
+
+LIGHTNING_IMMUNE_SUBSTRS: tuple[str, ...] = (
+    "storm rider",
+    "vortex lord",
+    "lightning demon",
+    "steel lord",
+    "blood knight",
+    "snow witch",
+    "azure drake",
+)
+
+MAGIC_IMMUNE_SUBSTRS: tuple[str, ...] = (
+    "advocate",
+    "cabalist",
+    "magistrate",
+    "counsellor",
+)
+
+_SPELL_MANA_COSTS: dict[int, int] = {
+    int(SpellID.FIREBOLT): 6,
+    int(SpellID.CHARGED_BOLT): 6,
+    int(SpellID.HOLY_BOLT): 7,
+    int(SpellID.LIGHTNING): 10,
+    int(SpellID.FIREBALL): 16,
+    int(SpellID.FIREWALL): 16,
+    int(SpellID.FLAME_WAVE): 22,
+    int(SpellID.BONE_SPIRIT): 24,
+    int(SpellID.BLOOD_STAR): 25,
+    int(SpellID.NOVA): 25,
+    int(SpellID.CHAIN_LIGHTNING): 30,
+}
+
+_FIRE_SPELLS: set[int] = {int(SpellID.FIREBOLT), int(SpellID.FIREBALL), int(SpellID.FIREWALL), int(SpellID.FLAME_WAVE)}
+_LIGHTNING_SPELLS: set[int] = {int(SpellID.CHARGED_BOLT), int(SpellID.LIGHTNING), int(SpellID.CHAIN_LIGHTNING), int(SpellID.NOVA)}
+_MAGIC_SPELLS: set[int] = {int(SpellID.BONE_SPIRIT), int(SpellID.BLOOD_STAR)}
+
 
 class TacticalCombatController:
     """Micro-positioning & threat prioritization linked to macro Ironman survival."""
@@ -69,12 +132,100 @@ class TacticalCombatController:
         self._swings_on_target: int = 0
         self._last_combat_xp: int = 0
         self._stalemate_avoid: dict[int, int] = {}
+        self._stone_curse_cooldown: int = 0
 
     def _local_player(self, frame: game_pb2.FrameUpdate):
         for p in frame.playerData:
             if p.pnum == frame.player:
                 return p
         return None
+
+    def _ranged_spell_choice(
+        self,
+        p,
+        *,
+        items_by_id: dict[int, data_pb2.ItemData],
+        target=None,
+        nearby_pack: int = 1,
+    ) -> tuple[int, int] | None:
+        """Return `(spell_id, spell_type)` matched to target immunities, pack size, and mana/charges."""
+        mana = raw_to_display_hp(p._pMana)
+        mem_mask = int(p._pMemSpells)
+        tname = (target.name or "").lower() if target is not None else ""
+        is_undead = any(sub in tname for sub in UNDEAD_SPELL_SUBSTRS)
+        fire_res = any(sub in tname for sub in FIRE_IMMUNE_SUBSTRS)
+        light_res = any(sub in tname for sub in LIGHTNING_IMMUNE_SUBSTRS)
+        magic_res = any(sub in tname for sub in MAGIC_IMMUNE_SUBSTRS)
+        is_boss = bool(target is not None and getattr(target, "unique", False))
+
+        def _spell_score(sp_id: int, is_charge: bool) -> float | None:
+            if sp_id == SpellID.HOLY_BOLT:
+                if target is not None and not is_undead:
+                    return None
+                return 8.5 if (is_undead and not fire_res) else (9.5 if is_undead else 2.0)
+            if sp_id in _FIRE_SPELLS:
+                if fire_res:
+                    return 0.5
+                if sp_id == SpellID.FIREBALL:
+                    return 10.5 if (nearby_pack >= 2 or is_boss) else 7.5
+                if sp_id in {SpellID.FIREWALL, SpellID.FLAME_WAVE}:
+                    return 9.0 if (nearby_pack >= 2 or is_boss) else 5.0
+                return 6.0 if not is_charge else 6.5
+            if sp_id in _LIGHTNING_SPELLS:
+                if light_res:
+                    return 0.5
+                if sp_id == SpellID.CHAIN_LIGHTNING:
+                    return 11.0 if nearby_pack >= 2 else 7.0
+                if sp_id == SpellID.NOVA:
+                    return 9.5 if nearby_pack >= 3 else 4.5
+                if sp_id == SpellID.LIGHTNING:
+                    return 8.5 if (fire_res or is_boss) else 7.2
+                return 5.5
+            if sp_id in _MAGIC_SPELLS:
+                if magic_res:
+                    return 0.5
+                return 9.0 if (fire_res and light_res) else 6.8
+            return 5.0 if is_charge else None
+
+        candidates: list[tuple[float, int, int]] = []
+        if len(p.InvBody) > EquipSlot.LEFTHAND and p.InvBody[EquipSlot.LEFTHAND] >= 0:
+            st = items_by_id.get(p.InvBody[EquipSlot.LEFTHAND])
+            if st is not None and st._itype == ItemType.STAFF and st._iCharges > 0 and st._iSpell > 0:
+                sc = _spell_score(int(st._iSpell), is_charge=True)
+                if sc is not None:
+                    # Prefer staff charges when mana is low/moderate so mana stays banked for Heal/emergencies
+                    bonus = 1.6 if mana < 24 else 0.3
+                    candidates.append((sc + bonus, int(st._iSpell), int(SpellType.CHARGES)))
+
+        mana_pct = mana / float(max(1, raw_to_display_hp(p._pMaxMana)))
+        has_cheap_bolt = any(
+            (mem_mask & (1 << (sp_id - 1))) and mana >= cost
+            and (
+                (sp_id == SpellID.HOLY_BOLT and is_undead)
+                or (sp_id in _FIRE_SPELLS and not fire_res)
+                or (sp_id in _LIGHTNING_SPELLS and not light_res)
+            )
+            for sp_id, cost in ((int(SpellID.FIREBOLT), 6), (int(SpellID.CHARGED_BOLT), 6), (int(SpellID.HOLY_BOLT), 7), (int(SpellID.LIGHTNING), 10))
+        )
+        for sp_id, cost in _SPELL_MANA_COSTS.items():
+            if not (mem_mask & (1 << (sp_id - 1))):
+                continue
+            if mana < cost:
+                continue
+            # Avoid blowing huge mana on AoE for a single trash mob unless immune to cheaper spells
+            if cost >= 16 and nearby_pack < 2 and not is_boss and not fire_res and not light_res and mana < cost + 16:
+                continue
+            sc = _spell_score(sp_id, is_charge=False)
+            if sc is not None:
+                if cost >= 16 and nearby_pack < 2 and not is_boss and has_cheap_bolt and mana_pct < 0.70:
+                    sc -= 3.5
+                candidates.append((sc, sp_id, int(SpellType.SPELL)))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, best_id, best_type = candidates[0]
+        return (best_id, best_type)
 
     def _has_ranged_option(
         self,
@@ -83,7 +234,7 @@ class TacticalCombatController:
         *,
         items_by_id: dict[int, data_pb2.ItemData] | None = None,
     ) -> tuple[bool, bool]:
-        """Return `(has_bow, can_cast_firebolt)`."""
+        """Return `(has_bow, can_cast_ranged_spell)`."""
         if items_by_id is None:
             items_by_id = {it.ID: it for it in frame.itemData}
         has_bow = False
@@ -92,9 +243,42 @@ class TacticalCombatController:
                 it = items_by_id.get(p.InvBody[slot])
                 if it is not None and it._itype == ItemType.BOW and (it._iDurability > 0 or it._iMaxDur == 255):
                     has_bow = True
-        mana = raw_to_display_hp(p._pMana)
-        has_firebolt = bool(p._pMemSpells & (1 << (SpellID.FIREBOLT - 1))) and mana >= 6
-        return has_bow, has_firebolt
+        can_cast_spell = self._ranged_spell_choice(p, items_by_id=items_by_id) is not None
+        return has_bow, can_cast_spell
+
+    def _is_butcher_ready(
+        self,
+        p,
+        items_by_id: dict[int, data_pb2.ItemData],
+        *,
+        has_bow: bool,
+        can_cast_ranged: bool,
+    ) -> bool:
+        """Return True if hero has sufficient stats, gear, and potions to safely fight The Butcher."""
+        heal_pots = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
+        )
+        max_hp = raw_to_display_hp(p._pMaxHP)
+        total_ac = sum(
+            max(0, int(items_by_id[p.InvBody[sl]]._iAC)) + max(0, int(items_by_id[p.InvBody[sl]]._iPLAC))
+            for sl in (EquipSlot.HEAD, EquipSlot.BODY, EquipSlot.RIGHTHAND)
+            if sl < len(p.InvBody) and p.InvBody[sl] >= 0 and p.InvBody[sl] in items_by_id
+        )
+        weap = (
+            items_by_id.get(p.InvBody[EquipSlot.LEFTHAND])
+            if len(p.InvBody) > EquipSlot.LEFTHAND
+            else None
+        )
+        weap_avg = (weap._iMinDam + weap._iMaxDam) / 2.0 if weap is not None else 1.0
+        if p._pClass == HeroClass.SORCERER:
+            mana = raw_to_display_hp(p._pMana)
+            staff_charges = int(weap._iCharges) if (weap is not None and weap._itype == ItemType.STAFF) else 0
+            return can_cast_ranged and (mana >= 24 or staff_charges >= 16) and heal_pots >= 2
+        if p._pClass == HeroClass.ROGUE:
+            return (has_bow and p._pDexterity >= 45 and heal_pots >= 3) or (p._pLevel >= 4 and heal_pots >= 4)
+        return p._pLevel >= 4 or (total_ac >= 22 and weap_avg >= 6.0 and heal_pots >= 3 and max_hp >= 75)
 
     def _reset_combat_timers(self) -> None:
         self._choke_hold_ticks = 0
@@ -132,6 +316,7 @@ class TacticalCombatController:
             else:
                 self._stalemate_avoid[mid] -= 1
         self._retreat_cooldown = max(0, self._retreat_cooldown - 1)
+        self._stone_curse_cooldown = max(0, self._stone_curse_cooldown - 1)
 
         p = self._local_player(frame)
         if p is None:
@@ -163,6 +348,22 @@ class TacticalCombatController:
 
         has_bow, can_cast_firebolt = self._has_ranged_option(frame, p, items_by_id=items_by_id)
         has_ranged = has_bow or can_cast_firebolt
+
+        # Optional Butcher readiness gate: skip The Butcher when unprepared unless already adjacent
+        if any("butcher" in (m.name or "").lower() for m in candidate_monsters):
+            if items_by_id is None:
+                items_by_id = {it.ID: it for it in frame.itemData}
+            if not self._is_butcher_ready(p, items_by_id, has_bow=has_bow, can_cast_ranged=can_cast_firebolt):
+                filtered = []
+                for m in candidate_monsters:
+                    if "butcher" in (m.name or "").lower() and max(abs(m.x - px), abs(m.y - py)) > 1:
+                        self._ignored_monsters[m.index] = 120
+                    else:
+                        filtered.append(m)
+                candidate_monsters = filtered
+                if not candidate_monsters:
+                    self._reset_combat_timers()
+                    return None
 
         adjacent_monsters = [m for m in candidate_monsters if max(abs(m.x - px), abs(m.y - py)) <= 1]
         aggro_monsters = [m for m in candidate_monsters if max(abs(m.x - px), abs(m.y - py)) <= 7]
@@ -267,42 +468,60 @@ class TacticalCombatController:
         can_retreat_now = (
             self._retreat_cooldown == 0 or hp_pct < 0.40 or len(adjacent_monsters) >= 3
         )
+        safe_to_pull = (
+            len(adjacent_monsters) == 0
+            or len(adjacent_monsters) >= 2
+        )
+        has_nearby_shaman = any(
+            "shaman" in m.name.lower() and open_path_len.get(m.index, 99) <= 6
+            for m in reachable_aggro
+        )
+        in_door_gap = ((px - 1, py) in mem.solid and (px + 1, py) in mem.solid) or (
+            (px, py - 1) in mem.solid and (px, py + 1) in mem.solid
+        )
         should_pull_to_choke = (
             config.use_doorway_kiting
             and not in_choke
+            and not (in_door_gap and len(adjacent_monsters) <= 1 and hp_pct >= 0.45)
             and not single_healthy_straggler
+            and not (has_nearby_shaman and len(adjacent_monsters) <= 1 and hp_pct >= 0.45)
             and can_retreat_now
+            and safe_to_pull
             and self._retreat_streak < 5
             and (
                 (
                     not has_ranged
                     and (
                         len(reachable_nearby) >= 2
-                        or p._pmode == PlayerMode.PM_GOTHIT
                         or len(reachable_aggro) >= 2
                         or (config.avoid_black_death_melee and len(bd_aggro) >= 1 and len(reachable_aggro) >= 2)
                     )
                 )
-                or (has_ranged and len(reachable_nearby) >= 3)
+                or (has_ranged and (len(reachable_nearby) >= 3 or (frame.currlevel >= 5 and len(reachable_aggro) >= 4)))
             )
         )
         if should_pull_to_choke:
             choke_tile = mapper.find_nearest_doorway_choke(mem, px, py, monster_positions)
             if choke_tile is not None and choke_tile != (px, py):
                 path = mapper.astar_path(mem, (px, py), choke_tile, monster_positions=monster_positions)
-                if path is not None and 2 <= len(path) <= 7 and path[1] not in mem.forbidden_adjacent:
-                    self._active_choke_goal = choke_tile
-                    self._choke_commit_ticks = 14
-                    self._retreat_streak += 1
-                    self.is_retreating = True
-                    nxt = mapper.pick_move_target(
-                        mem,
-                        path,
-                        max_stride=min(2, config.move_step_stride),
-                        monster_positions=monster_positions,
+                max_pull_len = 4 if adjacent_monsters else 7
+                if path is not None and 2 <= len(path) <= max_pull_len and path[1] not in mem.forbidden_adjacent:
+                    step1_adj = sum(
+                        1 for mx, my in monster_positions if max(abs(mx - path[1][0]), abs(my - path[1][1])) <= 1
                     )
-                    step = nxt if nxt is not None else path[1]
-                    return cmd_move(step[0], step[1])
+                    if not adjacent_monsters or step1_adj < len(adjacent_monsters):
+                        self._active_choke_goal = choke_tile
+                        self._choke_commit_ticks = 14
+                        self._retreat_streak += 1
+                        self.is_retreating = True
+                        nxt = mapper.pick_move_target(
+                            mem,
+                            path,
+                            max_stride=min(2, config.move_step_stride),
+                            monster_positions=monster_positions,
+                        )
+                        step = nxt if nxt is not None else path[1]
+                        return cmd_move(step[0], step[1])
         self._retreat_streak = 0
 
         # Active surround escape when cornered in open space (never retreats blindly into fog)
@@ -327,6 +546,8 @@ class TacticalCombatController:
             and not has_ranged
             and in_choke
             and not adjacent_monsters
+            and not has_nearby_shaman
+            and not all(any(sub in m.name.lower() for sub in HIGH_PRIORITY_MOB_SUBSTRS) for m in reachable_aggro)
             and (
                 len(reachable_aggro) >= 2
                 or (mapper.is_true_doorway(mem, px, py) and len(reachable_aggro) >= 1 and hp_pct < 0.75)
@@ -351,7 +572,7 @@ class TacticalCombatController:
             self._last_choke_min_dist = None
             self._choke_stall_ticks = 0
 
-        # 2. Bounded Ranged Kiting: only kite adjacent Black Death or multi-enemy melee surrounds when hurt
+        # 2. Bounded Ranged Kiting: kite adjacent Black Death or multi-enemy melee surrounds when hurt
         if has_ranged and self._bd_kite_cooldown == 0 and (
             (config.avoid_black_death_melee and adj_bd)
             or (len(adjacent_monsters) >= 2 and hp_pct < 0.65)
@@ -412,7 +633,29 @@ class TacticalCombatController:
             focus_prio = 0 if m.index == self._last_target_index else 1
             return (bd_prio, stalemate_prio, boss_prio, caster_prio, eff_dist, focus_prio, m.index)
 
-        if not has_ranged and adjacent_monsters:
+        nearby_shaman = next(
+            (
+                m
+                for m in sorted(reachable_aggro, key=lambda mm: open_path_len.get(mm.index, 99))
+                if "shaman" in m.name.lower() and open_path_len.get(m.index, 99) <= 6
+            ),
+            None,
+        )
+        if (
+            not has_ranged
+            and nearby_shaman is not None
+            and hp_pct >= 0.40
+            and (
+                not adjacent_monsters
+                or (
+                    len(adjacent_monsters) == 1
+                    and "shaman" not in adjacent_monsters[0].name.lower()
+                    and not (config.avoid_black_death_melee and BLACK_DEATH_SUBSTR in adjacent_monsters[0].name.lower())
+                )
+            )
+        ):
+            target = nearby_shaman
+        elif not has_ranged and adjacent_monsters:
             target = min(
                 adjacent_monsters,
                 key=lambda m: (
@@ -441,7 +684,7 @@ class TacticalCombatController:
                 self._chase_target_index = target.index
                 self._chase_best_dist = tdist
                 self._chase_stall_ticks = 0
-            stall_limit = 25 if config.wait_while_busy else 10
+            stall_limit = 55 if config.wait_while_busy else 10
             if self._chase_stall_ticks >= stall_limit:
                 self._ignored_monsters[target.index] = 60
                 self._chase_target_index = None
@@ -457,10 +700,36 @@ class TacticalCombatController:
             self._chase_best_dist = 999
             self._chase_stall_ticks = 0
 
-        # Strict ranged discipline: cast Firebolt or fire Bow rather than melee swinging
-        if can_cast_firebolt and not has_bow and tdist <= 7:
-            if p._pRSpell != SpellID.FIREBOLT:
-                return cmd_set_spell(SpellID.FIREBOLT, SpellType.SPELL)
+        # Cast Stone Curse once on dangerous non-Diablo Uniques/Black Death when mana is plentiful
+        if (
+            p._pClass == HeroClass.SORCERER
+            and self._stone_curse_cooldown == 0
+            and bool(int(p._pMemSpells) & (1 << (SpellID.STONE_CURSE - 1)))
+            and raw_to_display_hp(p._pMana) >= 60
+            and tdist <= 6
+            and "diablo" not in (target.name or "").lower()
+            and (target.unique or BLACK_DEATH_SUBSTR in (target.name or "").lower())
+        ):
+            if p._pRSpell != SpellID.STONE_CURSE or p._pRsplType != SpellType.SPELL:
+                return cmd_set_spell(SpellID.STONE_CURSE, SpellType.SPELL)
+            self._stone_curse_cooldown = 25
+            return cmd_cast_monster(target.index)
+
+        # Strict ranged discipline: cast best element-aware spell / Staff charges or fire Bow rather than melee swinging
+        nearby_pack = sum(
+            1
+            for m in candidate_monsters
+            if max(abs(int(m.x) - int(target.x)), abs(int(m.y) - int(target.y))) <= 3
+        )
+        spell_choice = (
+            self._ranged_spell_choice(p, items_by_id=items_by_id, target=target, nearby_pack=nearby_pack)
+            if can_cast_firebolt
+            else None
+        )
+        if spell_choice is not None and not has_bow and tdist <= 7:
+            sp_id, sp_type = spell_choice
+            if p._pRSpell != sp_id or p._pRsplType != sp_type:
+                return cmd_set_spell(sp_id, sp_type)
             self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
             self._last_target_index = target.index
             return cmd_cast_monster(target.index)
@@ -495,9 +764,10 @@ class TacticalCombatController:
                     self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
                     self._swings_on_target = (self._swings_on_target + 1) if self._last_target_index == m_block.index else 1
                     self._last_target_index = m_block.index
-                    if can_cast_firebolt and not has_bow:
-                        if p._pRSpell != SpellID.FIREBOLT:
-                            return cmd_set_spell(SpellID.FIREBOLT, SpellType.SPELL)
+                    if spell_choice is not None and not has_bow:
+                        sp_id, sp_type = spell_choice
+                        if p._pRSpell != sp_id or p._pRsplType != sp_type:
+                            return cmd_set_spell(sp_id, sp_type)
                         return cmd_cast_monster(m_block.index)
                     return cmd_attack_monster(m_block.index)
             # Direct melee approach in open line-of-sight prevents walk-stop lag next to monsters
@@ -529,9 +799,10 @@ class TacticalCombatController:
 
         self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
         self._last_target_index = target.index
-        if can_cast_firebolt and not has_bow:
-            if p._pRSpell != SpellID.FIREBOLT:
-                return cmd_set_spell(SpellID.FIREBOLT, SpellType.SPELL)
+        if spell_choice is not None and not has_bow:
+            sp_id, sp_type = spell_choice
+            if p._pRSpell != sp_id or p._pRsplType != sp_type:
+                return cmd_set_spell(sp_id, sp_type)
             return cmd_cast_monster(target.index)
         return cmd_attack_monster(target.index)
 
@@ -594,12 +865,7 @@ class TacticalCombatController:
         best_score = -1e9
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
             cand = (px + dx, py + dy)
-            if cand in monster_positions or not (
-                cand in mem.walkable and cand not in mem.forbidden_adjacent
-            ):
-                continue
-            door = mem.doors.get(cand)
-            if door is not None and door[1] == 0:
+            if cand in monster_positions or not mem_is_walkable_step(mem, cand):
                 continue
             adj = sum(1 for mx, my in monster_positions if max(abs(mx - cand[0]), abs(my - cand[1])) <= 1)
             min_dist = min(max(abs(cand[0] - tx), abs(cand[1] - ty)) for tx, ty in threats)
@@ -613,7 +879,13 @@ class TacticalCombatController:
                 and (cand[0] + ox, cand[1] + oy) not in monster_positions
                 and (cand[0] + ox, cand[1] + oy) not in mem.forbidden_adjacent
             )
-            score = min_dist * 4.0 + avg_dist * 1.5 + open_neighbors * 0.8 - adj * 12.0
+            visited_bonus = 2.0 if cand in mem.visited_tiles else 0.0
+            near_fog = any(
+                (cand[0] + ox, cand[1] + oy) not in mem.seen
+                for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+            )
+            fog_pen = 8.0 if near_fog else 0.0
+            score = min_dist * 4.0 + avg_dist * 1.5 + open_neighbors * 0.8 + visited_bonus - fog_pen - adj * 12.0
             if score > best_score:
                 best_score = score
                 best_tile = cand

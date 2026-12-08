@@ -995,4 +995,40 @@ def test_bot_v05_12_improvements_walk_guard_undead_mace_ground_tiers_2d_grid_and
     assert ft_tile is None and ft_door is None
 
 
+@pytest.mark.asyncio
+async def test_warrior_reaches_level_4_in_realistic_devilutionx_sim() -> None:
+    """Warrior with `BotConfig.for_devilutionx()` reaches Cathedral Level 4 in realistic sim."""
+    from dait.constants import PlayerMode
+    from dait.sdk import DAPIClient
+    from examples.ironman_bot.bot import IronmanExampleBot
+    from examples.ironman_bot.config import BotConfig
+
+    async with InteractiveDAPIServer(
+        seed=101,
+        hero_class=HeroClass.WARRIOR,
+        max_ticks=24000,
+        max_depth_cap=6,
+        realistic=True,
+    ) as sim:
+        client = DAPIClient()
+        await client.connect("127.0.0.1", sim.bound_port)
+        bot = IronmanExampleBot(BotConfig.for_devilutionx())
+        max_lvl = 0
+        try:
+            for _ in range(24000):
+                frame = await client.recv_frame()
+                if frame is None:
+                    break
+                max_lvl = max(max_lvl, int(frame.currlevel))
+                p = frame.playerData[0]
+                assert p._pmode != PlayerMode.PM_DEATH, f"Warrior died on L{frame.currlevel}"
+                if max_lvl >= 4:
+                    break
+                await client.send_commands(bot.decide(frame))
+        finally:
+            await client.close()
+        assert max_lvl >= 4
+
+
+
 

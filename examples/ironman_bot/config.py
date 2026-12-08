@@ -51,8 +51,8 @@ class BotConfig:
     @classmethod
     def for_devilutionx(cls) -> BotConfig:
         return cls(
-            max_ticks_per_floor=4800,
-            quick_descend_ticks=3200,
+            max_ticks_per_floor=9000,
+            quick_descend_ticks=6500,
             stall_blacklist_ticks=25,
             move_step_stride=4,
             wait_while_busy=True,

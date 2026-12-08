@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -139,36 +140,30 @@ async def discover_engine_port(
     timeout: float = 5.0,
 ) -> int:
     """Discover a running DevilutionX DAPI instance via UDP broadcast/unicast."""
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future[int] = loop.create_future()
-    protocol = _UdpDiscoveryClientProtocol(future)
-    transport, _ = await loop.create_datagram_endpoint(
-        lambda: protocol,
-        remote_addr=(host, discovery_port),
-        allow_broadcast=True,
-    )
+    payload = pack_udp_broadcast()
 
-    async def _retry_broadcasts() -> None:
-        payload = pack_udp_broadcast()
-        while not future.done():
-            await asyncio.sleep(0.25)
-            if future.done() or protocol.transport is None:
-                break
-            try:
-                protocol.transport.sendto(payload)
-            except OSError:
-                break
+    def _discover_sync() -> int:
+        deadline = time.monotonic() + timeout
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.settimeout(0.25)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for DevilutionX UDP discovery response on {host}:{discovery_port}"
+                    )
+                sock.settimeout(min(0.25, remaining))
+                try:
+                    sock.sendto(payload, (host, discovery_port))
+                    data, _ = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                port = parse_udp_response(data)
+                if port is not None:
+                    return port
 
-    retry_task = asyncio.create_task(_retry_broadcasts())
-    try:
-        return await asyncio.wait_for(future, timeout=timeout)
-    finally:
-        retry_task.cancel()
-        try:
-            await retry_task
-        except asyncio.CancelledError:
-            pass
-        transport.close()
+    return await asyncio.to_thread(_discover_sync)
 
 
 class _UdpProxyResponderProtocol(asyncio.DatagramProtocol):

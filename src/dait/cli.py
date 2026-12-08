@@ -391,6 +391,7 @@ def leaderboard(
 )
 @click.option("--max-ticks", default=2500, type=int, show_default=True, help="Max simulation ticks.")
 @click.option("--inject-leaks", is_flag=True, help="Inject synthetic Fog-of-War leaks to test Sanitizer.")
+@click.option("--realistic", is_flag=True, help="Simulate realistic DevilutionX multi-tick animations, Cathedral L1-L4, and Tristram.")
 def sim_server(
     seed: int,
     host: str,
@@ -398,6 +399,7 @@ def sim_server(
     hero_class: str,
     max_ticks: int,
     inject_leaks: bool,
+    realistic: bool,
 ) -> None:
     """Run an interactive procedural DAPI dungeon server (no MPQ required)."""
     class_map = {
@@ -414,6 +416,7 @@ def sim_server(
             port=port,
             max_ticks=max_ticks,
             inject_leaks=inject_leaks,
+            realistic=realistic,
         )
         bound = await srv.start()
         click.echo(

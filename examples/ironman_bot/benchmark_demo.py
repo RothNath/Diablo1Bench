@@ -131,7 +131,7 @@ def _run_match(
         rm = re.search(
             r"Run (run-[a-f0-9]+) finished(?: \[SIMULATOR [^\]]+\])?: "
             r"engine=(\S+) status=(\w+) depth=(\d+)/48 clvl=(\d+) xp=([\d,]+) "
-            r"CAH=(\d+) cause=(\S+) artifacts=(.+)",
+            r"CAH=(\d+) cause=(\S+).*?artifacts=(.+)",
             stdout_p,
         )
         if not rm:

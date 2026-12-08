@@ -37,6 +37,7 @@ class TownWindowController:
         self.griswold_bought_done = False
         self.cain_done = False
         self.pepin_done = False
+        self.adria_done = False
         self._cain_identified_count: int = 0
 
     def reset_if_new_town_window(self, difficulty: int) -> None:
@@ -46,6 +47,7 @@ class TownWindowController:
             self.griswold_bought_done = False
             self.cain_done = False
             self.pepin_done = False
+            self.adria_done = False
             self._cain_identified_count = 0
 
     @staticmethod
@@ -107,6 +109,13 @@ class TownWindowController:
             if iid >= 0
             and iid in items_by_id
             and items_by_id[iid]._iMiscId in {ItemMiscId.IMISC_REJUV, ItemMiscId.IMISC_FULLREJUV}
+        )
+        mana_pots = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._iMiscId in {ItemMiscId.IMISC_MANA, ItemMiscId.IMISC_FULLMANA}
         )
         id_scrolls = sum(
             1
@@ -222,13 +231,15 @@ class TownWindowController:
         ) or need_id_scroll
 
         pot_reserve = max(0, pot_cap - heal_pots) * 50
-        avail_gold_for_gris = p._pGold - hell_reserve - cain_reserve - repair_reserve - pot_reserve
         body_armor_empty = len(p.InvBody) > 6 and (p.InvBody[6] < 0 or p.InvBody[0] < 0)
+        gris_pot_reserve = 0 if body_armor_empty else pot_reserve
+        avail_gold_for_gris = p._pGold - hell_reserve - cain_reserve - repair_reserve - gris_pot_reserve
+        min_gris_gold = 25 if body_armor_empty else 200
         want_griswold_buy = (
             config.use_town_services
             and not self.griswold_bought_done
             and has_inv_space
-            and avail_gold_for_gris >= 200
+            and avail_gold_for_gris >= min_gris_gold
             and (diff >= 1 or body_armor_empty)
         )
 
@@ -239,6 +250,23 @@ class TownWindowController:
             eq_armor_ac = int(eq_armor._iAC) + max(0, int(eq_armor._iPLAC)) if eq_armor else 0
             eq_helm_ac = int(eq_helm._iAC) + max(0, int(eq_helm._iPLAC)) if eq_helm else 0
             eq_shield_ac = int(eq_shield._iAC) + max(0, int(eq_shield._iPLAC)) if eq_shield else 0
+            has_armor = eq_armor is not None
+            has_helm = eq_helm is not None
+            has_shield = eq_shield is not None
+            for iid in p.InvList:
+                inv_it = items_by_id.get(iid)
+                if inv_it is None:
+                    continue
+                inv_ac = int(inv_it._iAC) + max(0, int(inv_it._iPLAC))
+                if inv_it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}:
+                    has_armor = True
+                    eq_armor_ac = max(eq_armor_ac, inv_ac)
+                elif inv_it._itype == ItemType.HELM:
+                    has_helm = True
+                    eq_helm_ac = max(eq_helm_ac, inv_ac)
+                elif inv_it._itype == ItemType.SHIELD:
+                    has_shield = True
+                    eq_shield_ac = max(eq_shield_ac, inv_ac)
             two_handed = cur_w is not None and cur_w._itype in {ItemType.BOW, ItemType.STAFF}
 
             best_buy: tuple[float, int] | None = None
@@ -254,23 +282,33 @@ class TownWindowController:
                 gain = 0.0
                 if sit._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}:
                     ac = int(sit._iAC) + max(0, int(sit._iPLAC))
-                    if (eq_armor is None and ac >= 5) or ac >= eq_armor_ac + 4:
-                        gain = (ac - eq_armor_ac) * 2.0
+                    if (not has_armor and ac >= 1) or ac >= eq_armor_ac + 4:
+                        gain = (ac - eq_armor_ac) * 2.0 + (4.0 if not has_armor else 0.0)
                 elif sit._itype == ItemType.HELM:
                     ac = int(sit._iAC) + max(0, int(sit._iPLAC))
-                    if (eq_helm is None and ac >= 3) or ac >= eq_helm_ac + 3:
-                        gain = (ac - eq_helm_ac) * 1.8
+                    if (not has_helm and ac >= 1) or ac >= eq_helm_ac + 3:
+                        gain = (ac - eq_helm_ac) * 1.8 + (3.0 if not has_helm else 0.0)
                 elif sit._itype == ItemType.SHIELD and not two_handed:
                     ac = int(sit._iAC) + max(0, int(sit._iPLAC))
-                    if (eq_shield is None and ac >= 3) or ac >= eq_shield_ac + 3:
+                    if (not has_shield and ac >= 3) or ac >= eq_shield_ac + 3:
                         gain = (ac - eq_shield_ac) * 1.6
-                elif sit._itype in WEAPON_ITEM_TYPES and not two_handed:
+                elif sit._itype in WEAPON_ITEM_TYPES and not two_handed and not body_armor_empty:
                     dam = _w_avg_dam(sit)
                     if dam >= cur_w_dam + 2.5:
                         gain = (dam - cur_w_dam) * 2.5
                 if gain > 0.0 and (best_buy is None or gain > best_buy[0]):
                     best_buy = (gain, sit.ID)
             return best_buy[1] if best_buy is not None else None
+
+        avail_gold_for_adria = p._pGold - hell_reserve - cain_reserve - repair_reserve - pot_reserve
+        want_adria = (
+            config.use_town_services
+            and not getattr(self, "adria_done", False)
+            and p._pClass == HeroClass.SORCERER
+            and has_pot_space
+            and mana_pots < (2 if diff == 0 else 4)
+            and avail_gold_for_adria >= 60
+        )
 
         # Handle active NPC store menu first
         if frame.stextflag > 0:
@@ -299,6 +337,13 @@ class TownWindowController:
                 if config.use_town_services and want_cain:
                     return cmd_select_store_option(StoreOption.IDENTIFYANITEM)
                 self.cain_done = True
+                return cmd_select_store_option(StoreOption.EXIT)
+
+            # Adria root menu (Witch)
+            if StoreOption.BUYITEMS in opts and StoreOption.HEAL not in opts and StoreOption.REPAIR not in opts:
+                if config.use_town_services and want_adria:
+                    return cmd_select_store_option(StoreOption.BUYITEMS)
+                self.adria_done = True
                 return cmd_select_store_option(StoreOption.EXIT)
 
             # Submenu active (storeItems populated + BACK available)
@@ -353,6 +398,18 @@ class TownWindowController:
                         if buy_id is not None:
                             return cmd_buy_item(buy_id)
                         self.griswold_bought_done = True
+                    if want_adria and not (store_set & owned_set):
+                        mana_choices = [
+                            items_by_id[sid]
+                            for sid in frame.storeItems
+                            if sid in items_by_id
+                            and items_by_id[sid]._iMiscId in {ItemMiscId.IMISC_MANA, ItemMiscId.IMISC_FULLMANA}
+                            and avail_gold_for_adria >= max(50, items_by_id[sid]._iValue)
+                        ]
+                        if mana_choices:
+                            mana_choices.sort(key=lambda it: it._iValue)
+                            return cmd_buy_item(mana_choices[0].ID)
+                        self.adria_done = True
 
                 # Done in submenu -> mark current errand complete and go back
                 is_pepin_stock = any(
@@ -406,6 +463,21 @@ class TownWindowController:
                 return self._step_toward_town_point(
                     mapper, mem, cur_pos, (int(gris_tw._tx), int(gris_tw._ty)), towner_positions, config.move_step_stride
                 )
+            if gris_needed and diff == 0 and mem.ticks_on_floor < 600:
+                gris_goal = mapper.find_directed_frontier(
+                    mem, cur_pos, (62, 63), monster_positions=towner_positions
+                )
+                if gris_goal is not None:
+                    path = mapper.astar_path(mem, cur_pos, gris_goal, monster_positions=towner_positions)
+                    if path is not None and len(path) >= 2:
+                        nxt = mapper.pick_move_target(
+                            mem,
+                            path,
+                            max_stride=config.move_step_stride,
+                            monster_positions=towner_positions,
+                        )
+                        if nxt is not None:
+                            return cmd_move(nxt[0], nxt[1])
 
             # 3. Free Pepin Heal & conservative potion stock after Cain/Griswold
             pepin_tw = _find_towner("pepin") if ((needs_free_heal or can_buy_pot) and not self.pepin_done) else None
@@ -423,7 +495,7 @@ class TownWindowController:
                 and 0 < heal_pots < pot_cap
                 and avail_gold_for_pepin >= 50
                 and not self.pepin_done
-                and mem.ticks_on_floor < 350
+                and mem.ticks_on_floor < 600
             ):
                 pepin_goal = mapper.find_directed_frontier(
                     mem, cur_pos, (55, 79), monster_positions=towner_positions
@@ -439,6 +511,15 @@ class TownWindowController:
                         )
                         if nxt is not None:
                             return cmd_move(nxt[0], nxt[1])
+
+            # 3b. Sorcerer Mana potions at Adria if present & affordable
+            adria_tw = _find_towner("adria") if want_adria else None
+            if adria_tw is not None:
+                if max(abs(adria_tw._tx - p._px), abs(adria_tw._ty - p._py)) <= 2:
+                    return cmd_talk(adria_tw._tx, adria_tw._ty)
+                return self._step_toward_town_point(
+                    mapper, mem, cur_pos, (int(adria_tw._tx), int(adria_tw._ty)), towner_positions, config.move_step_stride
+                )
 
         # 4. Walk into Cathedral Level 1 entrance (never WM_DIABTOWNWARP!)
         cathedral_pos = mem.down_stairs

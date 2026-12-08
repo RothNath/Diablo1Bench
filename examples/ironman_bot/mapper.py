@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 
 from dait.constants import (
     DOOR_OBJECT_IDS,
+    LEVER_OBJECT_IDS,
     LOOT_CONTAINER_OBJECT_IDS,
     ObjectId,
     SHRINE_OBJECT_IDS,
@@ -43,6 +44,8 @@ class FloorMemory:
     visited_shrines: set[tuple[int, int]] = field(default_factory=set)
     containers: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)  # (x,y)->(index, otype)
     opened_containers: set[tuple[int, int]] = field(default_factory=set)
+    levers: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)  # (x,y)->(index, otype)
+    pulled_levers: set[tuple[int, int]] = field(default_factory=set)
     down_stairs: tuple[int, int] | None = None
     forbidden_tiles: set[tuple[int, int]] = field(default_factory=set)
     forbidden_adjacent: set[tuple[int, int]] = field(default_factory=set)
@@ -107,86 +110,92 @@ class FogOfWarMapper:
         lp = next((p for p in frame.playerData if p.pnum == frame.player), None)
         if lp is not None:
             mem.visited_tiles.add((int(lp._px), int(lp._py)))
+        door_sig = tuple(
+            (int(o.x), int(o.y), int(o.doorState), bool(o.selectable))
+            for o in frame.objectData
+            if o.type in DOOR_OBJECT_IDS or o.type in LEVER_OBJECT_IDS
+        )
         dpiece_key = (
-            (int(lp._px), int(lp._py), bool(frame.chrflag) ^ bool(frame.invflag))
+            (int(lp._px), int(lp._py), bool(frame.chrflag) ^ bool(frame.invflag), door_sig)
             if lp is not None
             else None
         )
-        seen = mem.seen
-        walkable = mem.walkable
-        solid = mem.solid
-        stop_missile = mem.stop_missile
-        changed_tiles: list[tuple[int, int]] = []
-        solid_flipped = False
-        for td in frame.dPiece:
-            pos = (int(td.x), int(td.y))
-            if pos in seen:
-                if td.solid and pos not in solid:
-                    solid.add(pos)
-                    walkable.discard(pos)
-                    mem.frontier_candidates.discard(pos)
-                    changed_tiles.append(pos)
-                    solid_flipped = True
-                elif (not td.solid) and pos not in walkable:
-                    walkable.add(pos)
-                    solid.discard(pos)
-                    changed_tiles.append(pos)
-                    solid_flipped = True
-            else:
-                seen.add(pos)
-                changed_tiles.append(pos)
-                if td.solid:
-                    solid.add(pos)
-                    walkable.discard(pos)
-                    mem.frontier_candidates.discard(pos)
+        if dpiece_key is None or dpiece_key != mem.last_dpiece_key:
+            seen = mem.seen
+            walkable = mem.walkable
+            solid = mem.solid
+            stop_missile = mem.stop_missile
+            changed_tiles: list[tuple[int, int]] = []
+            solid_flipped = False
+            for td in frame.dPiece:
+                pos = (int(td.x), int(td.y))
+                if pos in seen:
+                    if td.solid and pos not in solid:
+                        solid.add(pos)
+                        walkable.discard(pos)
+                        mem.frontier_candidates.discard(pos)
+                        changed_tiles.append(pos)
+                        solid_flipped = True
+                    elif (not td.solid) and pos not in walkable:
+                        walkable.add(pos)
+                        solid.discard(pos)
+                        changed_tiles.append(pos)
+                        solid_flipped = True
                 else:
-                    walkable.add(pos)
-                    solid.discard(pos)
-            if td.stopMissile:
-                stop_missile.add(pos)
-            else:
-                stop_missile.discard(pos)
+                    seen.add(pos)
+                    changed_tiles.append(pos)
+                    if td.solid:
+                        solid.add(pos)
+                        walkable.discard(pos)
+                        mem.frontier_candidates.discard(pos)
+                    else:
+                        walkable.add(pos)
+                        solid.discard(pos)
+                if td.stopMissile:
+                    stop_missile.add(pos)
+                else:
+                    stop_missile.discard(pos)
 
-        if changed_tiles:
-            mem.choke_cache.clear()
-            mem.true_doorway_cache.clear()
-            mem.open8_cache.clear()
-            if solid_flipped:
-                mem.cached_path_goal = None
-                mem.cached_path = []
-            fc = mem.frontier_candidates
-            for pos in changed_tiles:
-                if (
-                    pos in walkable
-                    and pos not in mem.forbidden_adjacent
-                    and pos not in mem.solid_objects
-                ):
-                    px0, py0 = pos
+            if changed_tiles:
+                mem.choke_cache.clear()
+                mem.true_doorway_cache.clear()
+                mem.open8_cache.clear()
+                if solid_flipped:
+                    mem.cached_path_goal = None
+                    mem.cached_path = []
+                fc = mem.frontier_candidates
+                for pos in changed_tiles:
                     if (
-                        (px0 + 1, py0) not in seen
-                        or (px0 - 1, py0) not in seen
-                        or (px0, py0 + 1) not in seen
-                        or (px0, py0 - 1) not in seen
+                        pos in walkable
+                        and pos not in mem.forbidden_adjacent
+                        and pos not in mem.solid_objects
                     ):
-                        fc.add(pos)
-            for pos in changed_tiles:
-                px0, py0 = pos
-                for npos in ((px0 + 1, py0), (px0 - 1, py0), (px0, py0 + 1), (px0, py0 - 1)):
-                    if npos in fc:
-                        nx0, ny0 = npos
+                        px0, py0 = pos
                         if (
-                            npos not in walkable
-                            or npos in mem.forbidden_adjacent
-                            or npos in mem.solid_objects
-                            or (
-                                (nx0 + 1, ny0) in seen
-                                and (nx0 - 1, ny0) in seen
-                                and (nx0, ny0 + 1) in seen
-                                and (nx0, ny0 - 1) in seen
-                            )
+                            (px0 + 1, py0) not in seen
+                            or (px0 - 1, py0) not in seen
+                            or (px0, py0 + 1) not in seen
+                            or (px0, py0 - 1) not in seen
                         ):
-                            fc.discard(npos)
-        mem.last_dpiece_key = dpiece_key
+                            fc.add(pos)
+                for pos in changed_tiles:
+                    px0, py0 = pos
+                    for npos in ((px0 + 1, py0), (px0 - 1, py0), (px0, py0 + 1), (px0, py0 - 1)):
+                        if npos in fc:
+                            nx0, ny0 = npos
+                            if (
+                                npos not in walkable
+                                or npos in mem.forbidden_adjacent
+                                or npos in mem.solid_objects
+                                or (
+                                    (nx0 + 1, ny0) in seen
+                                    and (nx0 - 1, ny0) in seen
+                                    and (nx0, ny0 + 1) in seen
+                                    and (nx0, ny0 - 1) in seen
+                                )
+                            ):
+                                fc.discard(npos)
+            mem.last_dpiece_key = dpiece_key
 
         for obj in frame.objectData:
             pos = (int(obj.x), int(obj.y))
@@ -198,6 +207,17 @@ class FogOfWarMapper:
                     mem.shrines[pos] = (int(obj.index), int(obj.type), int(obj.shrineType))
                     if not obj.selectable:
                         mem.visited_shrines.add(pos)
+                elif obj.type in LEVER_OBJECT_IDS or (
+                    int(frame.currlevel) == 16
+                    and obj.type not in SHRINE_OBJECT_IDS
+                    and obj.type not in LOOT_CONTAINER_OBJECT_IDS
+                    and obj.selectable
+                ):
+                    if obj.selectable and pos not in mem.pulled_levers:
+                        mem.levers[pos] = (int(obj.index), int(obj.type))
+                    else:
+                        mem.pulled_levers.add(pos)
+                        mem.levers.pop(pos, None)
                 elif obj.type in LOOT_CONTAINER_OBJECT_IDS:
                     if obj.selectable and pos not in mem.opened_containers:
                         mem.containers[pos] = (int(obj.index), int(obj.type))
@@ -342,6 +362,13 @@ class FogOfWarMapper:
                 nxt = (cx + dx, cy + dy)
                 if not passable(nxt):
                     continue
+                if dx != 0 and dy != 0:
+                    c1 = (cx + dx, cy)
+                    c2 = (cx, cy + dy)
+                    c1_blk = c1 not in walkable or c1 in solid_objects or (not allow_closed_doors and doors.get(c1) is not None and doors[c1][1] == 0)
+                    c2_blk = c2 not in walkable or c2 in solid_objects or (not allow_closed_doors and doors.get(c2) is not None and doors[c2][1] == 0)
+                    if c1_blk and c2_blk:
+                        continue
                 step_cost = 25 if (nxt != goal and nxt in forbidden_adj) else 1
                 ng = g + step_cost
                 if ng < best_g.get(nxt, 10**9):
@@ -663,6 +690,13 @@ class FogOfWarMapper:
                     door = doors.get(nxt)
                     if door is not None and door[1] == 0:
                         continue
+                    if dx != 0 and dy != 0:
+                        c1 = (cx + dx, cy)
+                        c2 = (cx, cy + dy)
+                        c1_blk = c1 not in walkable or c1 in solid_objects or (doors.get(c1) is not None and doors[c1][1] == 0)
+                        c2_blk = c2 not in walkable or c2 in solid_objects or (doors.get(c2) is not None and doors[c2][1] == 0)
+                        if c1_blk and c2_blk:
+                            continue
                     visited.add(nxt)
                     q.append((nxt, dist + 1))
             if best_tile is not None:
