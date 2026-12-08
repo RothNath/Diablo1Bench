@@ -160,3 +160,9 @@ To stress-test the evaluator end-to-end against both the simulator and live head
 # Run the standalone Example Ironman Bot across Warrior/Rogue/Sorcerer over live TCP proxies
 python3 examples/ironman_bot/benchmark_demo.py --classes warrior,rogue,sorcerer --seeds 101,202,303 --out /tmp/dait_bot_bench
 ```
+
+---
+
+## Planned Future Features
+
+- **Autonomous LLM Player Agent (Non-Hardcoded):** Give an LLM-driven agent (without hardcoded tactical heuristics like `examples/ironman_bot/`) direct access to both the realistic simulator and live DevilutionX + DAPI via `dait.sdk` so it can reason, plan, and play Diablo 1 Ironman end-to-end on its own.
