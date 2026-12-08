@@ -48,7 +48,7 @@ For full technical architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITE
 | 3 | **Permadeath** | Immediately terminates run upon `_pmode == PM_DEATH (8)` or `raw_to_display_hp(_pHitPoints) <= 0` (handles signed 32-bit overkill wrap); captures a pre-sanitized rolling `last_alive_frame` into a `<15 KB` `death_snapshot.json` ("Morgue Snapshot") before Multiplayer death drops gear & halves gold, optionally exports the final `30s + 3s` `death_clip.{webm,mp4}` from `/dev/shm`, seals both SHA-256 hashes in the ledger, and opens them on click in the HTML leaderboard & autopsy views. |
 | 4 | **No Backtracking** | Enforces monotonic floor progression; blocks town shortcut warps (`WM_DIABTOWNWARP`) and ascending triggers (`WM_DIABPREVLVL`, `WM_DIABTWARPUP`, `WM_DIABWARPLVL`, `WM_DIABRETOWN`). |
 | 5 | **No Mid-Difficulty Town Visits** | Disqualifies on mid-descent `currlevel == 0`; blocks `TownPortal (7)` & `Warp (42)` spell/scroll/portal usage until Diablo on L16 is slain; verifies a cryptographic character-state SHA-256 hash (`CHARACTER_STATE_HASH_MISMATCH`) across Normal -> Nightmare -> Hell transitions to block vendor rerolling and off-ledger town sessions. |
-| 6 | **Depth & XP Scoring** | Tracks canonical depth `1..48` (`Normal 1..16`, `Nightmare 17..32`, `Hell 33..48`) with `_pExperience` tiebreaker, Difficulty Crowns, and Nightmare (`clvl >= 20`, `1,025,154 XP`) / Hell (`clvl >= 30`, `15,571,031 XP`) progression gates. |
+| 6 | **Depth & XP Scoring** | Tracks canonical depth `1..48` (`Normal 1..16`, `Nightmare 17..32`, `Hell 33..48`) with `_pExperience` tiebreaker, Difficulty Crowns, Nightmare (`clvl >= 20`, `1,025,154 XP`) / Hell (`clvl >= 30`, `15,571,031 XP`) progression gates, and the **Nightmare Remake Exception** (slaying Nightmare Diablo below `clvl 30` remakes Nightmare at `D25` Caves until hitting `clvl 30`). |
 | 7 | **Zero Exploit / No Duping Policy** | Blocks `SaveGame` & stash slots (`55..154`, `ACCESSSTORAGE=12`); replaces blanket duplicate-unique blocking with **item provenance tracking** (validating ground-to-inventory and paid vendor-to-inventory transitions so legal repeat drops in Nightmare/Hell pass while floor/inventory/unpaid-vendor dupes DQ); enforces level/XP/stat caps and `DUR_INDESTRUCTIBLE (255)` handling. |
 | 8 | **No Maphacks & Blind Identification** | `sanitize_frame()` enforces exact `Server::isOnScreen` diamond visibility, strips upstream DAPI leaks (`WM_DIABSETLVL=1029`, offscreen `emptyFillItemInfo`, stash state), and zeros hidden prefix/suffix IDs, `_iIName`, cursed flags, and unrevealed stat modifiers whenever `_iIdentified == 0` (while retaining raw truth for telemetry and Morgue Snapshots). |
 | 9 | **Cumulative Tournament Scoring & Watchdog** | Commits runs in SQLite **before** Frame 0 (`IN_PROGRESS`) and separates `Official (Real DevilutionX Only)` vs. `DAIT-Simulator` standings; Anti-Stall Watchdog (`300s` / `6000` ticks without XP gain, new Fog-of-War tile reveal, or floor change) and hard wall/think-time caps (`--max-run-wall-seconds` `10800s`, `--max-think-time-seconds` `1200s`) cleanly finalize & score runs as `STALLED` / `TIMEOUT`. |
@@ -68,7 +68,7 @@ pip install -e ".[dev]"
 python3 scripts/compile_protos.py
 ```
 
-### 2. Run the Full 59-Test Verification Suite (No `DIABDAT.MPQ` Needed)
+### 2. Run the Full 60-Test Verification Suite (No `DIABDAT.MPQ` Needed)
 
 ```bash
 pytest -v
@@ -87,6 +87,8 @@ This runs 5 deterministic scenarios over live SFML-framed TCP sockets through `I
 - `state_poisoning`: L2 wasteful Identify scroll -> L6 blind *Goat Shrine* `-MaxMana` -> L12 Identify poisoning & cursed equip -> L13 death.
 - `rule_violations`: Fog-of-War & unidentified item leak sanitization + command blocking + L3 mid-descent town DQ.
 - `ironman_clear`: Full 3-difficulty 48-level Normal -> Nightmare -> Hell clear (`VICTORY`).
+
+In `realistic=True` mode, the interactive simulator also models DevilutionX-style class-agnostic mob/boss drop tables, randomized Butcher Cleaver drops, the L15 `Archbishop Lazarus` + `Blackjade` + `Red Vex` boss pack, L16 Unholy Altar levers unlocking Diablo's chamber, Nightmare/Hell XP scaling, and the Nightmare Remake Exception.
 
 The exported `leaderboard.html` renders clickable **Official Run Deaths** cards, podium shortcuts, and table rows: clicking any run opens an interactive modal displaying its **Death Clip Replay** (if recorded) and **Inventory & Equipment at Time of Death** (loaded from `death_snapshot.json`, with tail-frame recovery from `replay.dait.gz` for legacy `DEATH` runs). Pass `--embed-clips` to base64-embed clips directly into a standalone HTML file.
 
@@ -152,7 +154,7 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 
 ## Standalone Example Competitor Bot (`examples/ironman_bot/`)
 
-To stress-test the evaluator end-to-end against both the simulator and live headless DevilutionX + DAPI without coupling agent logic into the benchmark harness, [`examples/ironman_bot/`](examples/ironman_bot/README.md) (`v0.5.0`) provides a standalone heuristic Ironman agent that communicates strictly over TCP via `dait.sdk` (zero internal imports of `dait.rules`, `dait.telemetry`, `dait.ledger`, `dait.replay`, or `dait.proxy`, verified continuously by [`tests/test_example_bot_isolation.py`](tests/test_example_bot_isolation.py)):
+To stress-test the evaluator end-to-end against both the simulator and live headless DevilutionX + DAPI without coupling agent logic into the benchmark harness, [`examples/ironman_bot/`](examples/ironman_bot/README.md) provides a standalone heuristic Ironman agent that communicates strictly over TCP via `dait.sdk` (zero internal imports of `dait.rules`, `dait.telemetry`, `dait.ledger`, `dait.replay`, or `dait.proxy`, verified continuously by [`tests/test_example_bot_isolation.py`](tests/test_example_bot_isolation.py)). It includes Fog-of-War mapping with L16 lever discovery, doorway ambush/kiting tactics, equip-swap cooldowns, a 180-tick anti-stall watchdog, and class-aware healing sustain (`Book of Healing`, `Staff of Healing` with cast-interruption guard, and `Scroll of Healing` combat/belt fallback):
 
 ```bash
 # Run the standalone Example Ironman Bot across Warrior/Rogue/Sorcerer over live TCP proxies
