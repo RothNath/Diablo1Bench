@@ -143,6 +143,11 @@ class TacticalCombatController:
         self._fire_wall_cooldown: int = 0
         self._preswing_streak: int = 0
         self._corner_ambush_ticks: int = 0
+        self._escape_fail_ticks: int = 0
+        self._last_escape_pos: tuple[int, int] | None = None
+        self._escape_cooldown: int = 0
+        self._retreat_stall_ticks: int = 0
+        self._last_retreat_pos: tuple[int, int] | None = None
 
     def _local_player(self, frame: game_pb2.FrameUpdate):
         for p in frame.playerData:
@@ -261,6 +266,8 @@ class TacticalCombatController:
                 it = items_by_id.get(p.InvBody[slot])
                 if it is not None and it._itype == ItemType.BOW and (it._iDurability > 0 or it._iMaxDur == 255):
                     has_bow = True
+        if p._pClass == HeroClass.WARRIOR:
+            return has_bow, False
         can_cast_spell = self._ranged_spell_choice(p, items_by_id=items_by_id) is not None
         return has_bow, can_cast_spell
 
@@ -311,6 +318,10 @@ class TacticalCombatController:
         self._chase_best_dist = 999
         self._chase_stall_ticks = 0
         self._corner_ambush_ticks = 0
+        self._escape_fail_ticks = 0
+        self._last_escape_pos = None
+        self._retreat_stall_ticks = 0
+        self._last_retreat_pos = None
 
     def decide_combat(
         self,
@@ -337,10 +348,14 @@ class TacticalCombatController:
         self._retreat_cooldown = max(0, self._retreat_cooldown - 1)
         self._stone_curse_cooldown = max(0, self._stone_curse_cooldown - 1)
         self._fire_wall_cooldown = max(0, self._fire_wall_cooldown - 1)
+        self._escape_cooldown = max(0, self._escape_cooldown - 1)
 
         p = self._local_player(frame)
         if p is None:
             return None
+        if (int(p._px), int(p._py)) != self._last_escape_pos:
+            self._escape_fail_ticks = 0
+            self._last_escape_pos = (int(p._px), int(p._py))
         xp_now = int(p._pExperience)
         if xp_now > self._last_combat_xp:
             self._last_combat_xp = xp_now
@@ -422,8 +437,14 @@ class TacticalCombatController:
         hp_pct = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
 
         # Path-aware reachability filtering via single bounded BFS ('Dijkstra map')
+        far_shamans = [
+            m
+            for m in candidate_monsters
+            if "shaman" in m.name.lower()
+            and 7 < max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 11
+        ]
         open_path_len: dict[int, int] = {}
-        need_bfs = False
+        need_bfs = bool(far_shamans)
         for m in aggro_monsters:
             dist = max(abs(int(m.x) - px), abs(int(m.y) - py))
             if dist <= 1:
@@ -434,11 +455,11 @@ class TacticalCombatController:
             bfs_dists = mapper.bounded_bfs_distances(
                 mem,
                 (px, py),
-                max_dist=10,
+                max_dist=12 if far_shamans else 10,
                 monster_positions=monster_positions,
                 record_monster_hits=True,
             )
-            for m in aggro_monsters:
+            for m in aggro_monsters + far_shamans:
                 if m.index in open_path_len:
                     continue
                 md = bfs_dists.get((int(m.x), int(m.y)))
@@ -569,38 +590,74 @@ class TacticalCombatController:
                 path_commit = mapper.astar_path(
                     mem, (px, py), self._active_choke_goal, monster_positions=monster_positions
                 )
-                if path_commit is not None and 2 <= len(path_commit) <= 8:
+                if path_commit is not None and 2 <= len(path_commit) <= 12:
+                    max_retreat_stride = 1 if adjacent_monsters else min(2, config.move_step_stride)
                     nxt = mapper.pick_move_target(
                         mem,
                         path_commit,
-                        max_stride=min(2, config.move_step_stride),
+                        max_stride=max_retreat_stride,
                         monster_positions=monster_positions,
                     )
-                    if nxt is not None and nxt not in mem.forbidden_adjacent:
+                    diag_ok = (
+                        nxt is not None
+                        and (
+                            not adjacent_monsters
+                            or abs(nxt[0] - px) != 1
+                            or abs(nxt[1] - py) != 1
+                            or mapper.is_diag_clear(mem, px, py, nxt[0] - px, nxt[1] - py, monster_positions)
+                        )
+                    )
+                    if nxt is not None and diag_ok and nxt not in mem.forbidden_adjacent:
                         nxt_adj = sum(
                             1 for mx, my in monster_positions if max(abs(mx - nxt[0]), abs(my - nxt[1])) <= 1
                         )
                         if nxt_adj <= max(1, len(adjacent_monsters)):
-                            self._choke_commit_ticks -= 1
-                            self._retreat_streak += 1
-                            self.is_retreating = True
-                            return cmd_move(nxt[0], nxt[1])
-                self._active_choke_goal = None
-                self._choke_commit_ticks = 0
-                self._retreat_cooldown = 12
+                            if self._last_retreat_pos == (px, py):
+                                self._retreat_stall_ticks += 1
+                            else:
+                                self._last_retreat_pos = (px, py)
+                                self._retreat_stall_ticks = 1
+                            retreat_stall_limit = 3 if config.wait_while_busy else 2
+                            if self._retreat_stall_ticks <= retreat_stall_limit:
+                                self._choke_commit_ticks -= 1
+                                self._retreat_streak += 1
+                                self.is_retreating = True
+                                return cmd_move(nxt[0], nxt[1])
+                            self._active_choke_goal = None
+                            self._choke_commit_ticks = 0
+                            self._retreat_cooldown = 20
+                            self._escape_cooldown = 20
+                            self._retreat_stall_ticks = 0
+                            self._last_retreat_pos = None
+                if self._active_choke_goal is not None:
+                    self._active_choke_goal = None
+                    self._choke_commit_ticks = 0
+                    self._retreat_cooldown = 12
 
         # 1. Proactive Doorway Kiting & Black Death Pack Funnel (path-reachable aggro only)
         single_healthy_straggler = len(active_monsters) == 1 and not adj_bd and hp_pct > 0.50
         can_retreat_now = (
-            self._retreat_cooldown == 0 or hp_pct < 0.40 or len(adjacent_monsters) >= 3
+            self._retreat_cooldown == 0
+            or (
+                self._escape_cooldown == 0
+                and (hp_pct < 0.40 or len(adjacent_monsters) >= 2)
+            )
         )
         safe_to_pull = (
             len(adjacent_monsters) == 0
             or len(adjacent_monsters) >= 2
         )
         has_nearby_shaman = any(
-            "shaman" in m.name.lower() and open_path_len.get(m.index, 99) <= 6
-            for m in reachable_aggro
+            "shaman" in m.name.lower() and open_path_len.get(m.index, 99) <= 11
+            for m in candidate_monsters
+        )
+        can_rush_shaman = (
+            has_nearby_shaman
+            and hp_pct >= 0.45
+            and (
+                len(adjacent_monsters) == 0
+                or (len(adjacent_monsters) == 1 and len(reachable_nearby) <= 3)
+            )
         )
         in_door_gap = ((px - 1, py) in mem.solid and (px + 1, py) in mem.solid) or (
             (px, py - 1) in mem.solid and (px, py + 1) in mem.solid
@@ -622,7 +679,7 @@ class TacticalCombatController:
             and not in_choke
             and not (in_door_gap and len(adjacent_monsters) <= 1 and hp_pct >= 0.45)
             and not single_healthy_straggler
-            and not (has_nearby_shaman and len(adjacent_monsters) <= 1 and hp_pct >= 0.45)
+            and not can_rush_shaman
             and can_retreat_now
             and safe_to_pull
             and self._retreat_streak < 5
@@ -643,29 +700,57 @@ class TacticalCombatController:
             choke_tile = mapper.find_nearest_doorway_choke(mem, px, py, monster_positions)
             if choke_tile is not None and choke_tile != (px, py):
                 path = mapper.astar_path(mem, (px, py), choke_tile, monster_positions=monster_positions)
-                max_pull_len = 4 if adjacent_monsters else 7
+                max_pull_len = 8 if adjacent_monsters else 11
                 if path is not None and 2 <= len(path) <= max_pull_len and path[1] not in mem.forbidden_adjacent:
                     step1_adj = sum(
                         1 for mx, my in monster_positions if max(abs(mx - path[1][0]), abs(my - path[1][1])) <= 1
                     )
-                    if not adjacent_monsters or step1_adj < len(adjacent_monsters):
-                        self._active_choke_goal = choke_tile
-                        self._choke_commit_ticks = 14
-                        self._retreat_streak += 1
-                        self.is_retreating = True
+                    better_funnel_step = (
+                        len(adjacent_monsters) >= 2
+                        and step1_adj <= len(adjacent_monsters)
+                        and mapper.open_neighbor_count(mem, path[1][0], path[1][1])
+                        < mapper.open_neighbor_count(mem, px, py)
+                    )
+                    if not adjacent_monsters or step1_adj < len(adjacent_monsters) or better_funnel_step:
+                        max_retreat_stride = 1 if adjacent_monsters else min(2, config.move_step_stride)
                         nxt = mapper.pick_move_target(
                             mem,
                             path,
-                            max_stride=min(2, config.move_step_stride),
+                            max_stride=max_retreat_stride,
                             monster_positions=monster_positions,
                         )
                         step = nxt if nxt is not None else path[1]
-                        return cmd_move(step[0], step[1])
+                        step_diag_ok = (
+                            not adjacent_monsters
+                            or abs(step[0] - px) != 1
+                            or abs(step[1] - py) != 1
+                            or mapper.is_diag_clear(
+                                mem, px, py, step[0] - px, step[1] - py, monster_positions
+                            )
+                        )
+                        if step_diag_ok and step not in mem.forbidden_adjacent:
+                            if self._last_retreat_pos == (px, py):
+                                self._retreat_stall_ticks += 1
+                            else:
+                                self._last_retreat_pos = (px, py)
+                                self._retreat_stall_ticks = 1
+                            retreat_stall_limit = 3 if config.wait_while_busy else 2
+                            if self._retreat_stall_ticks <= retreat_stall_limit:
+                                self._active_choke_goal = choke_tile
+                                self._choke_commit_ticks = 24 if config.wait_while_busy else 14
+                                self._retreat_streak += 1
+                                self.is_retreating = True
+                                return cmd_move(step[0], step[1])
+                            self._retreat_cooldown = 20
+                            self._escape_cooldown = 20
+                            self._retreat_stall_ticks = 0
+                            self._last_retreat_pos = None
         self._retreat_streak = 0
 
         # Active surround escape when cornered in open space (never retreats blindly into fog)
         if (
             not has_ranged
+            and self._escape_cooldown == 0
             and mapper.open_neighbor_count(mem, px, py) >= 4
             and (
                 len(adjacent_monsters) >= 3
@@ -676,8 +761,20 @@ class TacticalCombatController:
                 mapper, mem, px, py, monster_positions, current_adj=len(adjacent_monsters)
             )
             if escape_step is not None:
-                self.is_retreating = True
-                return cmd_move(escape_step[0], escape_step[1])
+                if self._last_escape_pos == (px, py):
+                    self._escape_fail_ticks += 1
+                else:
+                    self._last_escape_pos = (px, py)
+                    self._escape_fail_ticks = 1
+                limit_esc = 4 if config.wait_while_busy else 2
+                if self._escape_fail_ticks <= limit_esc:
+                    self.is_retreating = True
+                    return cmd_move(escape_step[0], escape_step[1])
+                self._escape_cooldown = 16
+                self._escape_fail_ticks = 0
+
+        self._retreat_stall_ticks = 0
+        self._last_retreat_pos = None
 
         # Hold an already-occupied doorway choke while monsters visibly close in
         if (
@@ -685,11 +782,15 @@ class TacticalCombatController:
             and not has_ranged
             and in_choke
             and not adjacent_monsters
-            and not has_nearby_shaman
+            and not can_rush_shaman
             and not all(any(sub in m.name.lower() for sub in HIGH_PRIORITY_MOB_SUBSTRS) for m in reachable_aggro)
             and (
                 len(reachable_aggro) >= 2
-                or (mapper.is_true_doorway(mem, px, py) and len(reachable_aggro) >= 1 and hp_pct < 0.75)
+                or (
+                    mapper.is_true_doorway(mem, px, py)
+                    and len(reachable_aggro) >= 1
+                    and (hp_pct < 0.75 or len(active_monsters) >= 2)
+                )
             )
             and self._choke_hold_ticks < config.choke_hold_max_ticks
         ):
@@ -863,7 +964,13 @@ class TacticalCombatController:
             if cur_ehp <= incoming_burst * 1.35:
                 threats_burst = [(int(m.x), int(m.y)) for m in (adjacent_monsters if adjacent_monsters else reachable_aggro)]
                 burst_kite = self._find_kite_step(
-                    mem, px, py, monster_positions, threats_burst, min_threat_dist=2 if adjacent_monsters else 4
+                    mem,
+                    px,
+                    py,
+                    monster_positions,
+                    threats_burst,
+                    min_threat_dist=2 if adjacent_monsters else 4,
+                    mapper=mapper,
                 )
                 if burst_kite is not None:
                     self._bd_kite_cooldown = 2
@@ -934,6 +1041,7 @@ class TacticalCombatController:
                 min_threat_dist=2 if adjacent_monsters else 3,
                 require_cleared=not (config.avoid_black_death_melee and adj_bd) and hp_pct >= 0.35,
                 max_steps=kite_steps,
+                mapper=mapper,
             )
             if best_kite is not None:
                 self._bd_kite_cooldown = 3 if (early_rogue_kite or boss_kite) else 2
@@ -944,11 +1052,17 @@ class TacticalCombatController:
         is_boss_fight = (frame.currlevel == 16) or any(m.unique for m in candidate_monsters)
         target_pool = reachable_aggro if reachable_aggro else candidate_monsters
 
+        def _is_summoner(m) -> bool:
+            lname = m.name.lower()
+            return "leoric" in lname or "skeleton king" in lname or "shaman" in lname
+
         def _is_high_priority_caster(m) -> bool:
             lname = m.name.lower()
             return any(sub in lname for sub in HIGH_PRIORITY_MOB_SUBSTRS)
 
         def _is_squishy_fast_kill(m) -> bool:
+            if m.unique:
+                return False
             lname = m.name.lower()
             return any(sub in lname for sub in SQUISHY_FAST_KILL_SUBSTRS)
 
@@ -957,10 +1071,14 @@ class TacticalCombatController:
             and len(adjacent_monsters) >= 2
             and self._last_target_index is not None
             and self._swings_on_target >= config.melee_stalemate_swings
-            and any(m.index == self._last_target_index for m in adjacent_monsters)
         ):
-            self._stalemate_avoid[self._last_target_index] = 40
-            self._swings_on_target = 0
+            cur_adj_target = next(
+                (m for m in adjacent_monsters if m.index == self._last_target_index),
+                None,
+            )
+            if cur_adj_target is not None and not _is_summoner(cur_adj_target):
+                self._stalemate_avoid[self._last_target_index] = 40
+                self._swings_on_target = 0
 
         def threat_key(m) -> tuple[int, int, int, int, int, int, int]:
             dist = max(abs(m.x - px), abs(m.y - py))
@@ -981,20 +1099,19 @@ class TacticalCombatController:
         nearby_shaman = next(
             (
                 m
-                for m in sorted(reachable_aggro, key=lambda mm: open_path_len.get(mm.index, 99))
-                if "shaman" in m.name.lower() and open_path_len.get(m.index, 99) <= 6
+                for m in sorted(candidate_monsters, key=lambda mm: open_path_len.get(mm.index, 99))
+                if "shaman" in m.name.lower() and open_path_len.get(m.index, 99) <= 11
             ),
             None,
         )
         if (
             not has_ranged
             and nearby_shaman is not None
-            and hp_pct >= 0.40
+            and can_rush_shaman
             and (
                 not adjacent_monsters
                 or (
-                    len(adjacent_monsters) == 1
-                    and "shaman" not in adjacent_monsters[0].name.lower()
+                    "shaman" not in adjacent_monsters[0].name.lower()
                     and not (config.avoid_black_death_melee and BLACK_DEATH_SUBSTR in adjacent_monsters[0].name.lower())
                 )
             )
@@ -1006,10 +1123,11 @@ class TacticalCombatController:
                 key=lambda m: (
                     0 if (config.avoid_black_death_melee and BLACK_DEATH_SUBSTR in m.name.lower()) else 1,
                     1 if m.index in self._stalemate_avoid else 0,
+                    0 if _is_summoner(m) else 1,
                     0 if _is_high_priority_caster(m) else 1,
                     0 if (len(adjacent_monsters) >= 2 and _is_squishy_fast_kill(m)) else 1,
+                    (1 if m.unique else 0) if len(adjacent_monsters) >= 2 else (0 if m.unique else 1),
                     0 if m.index == self._last_target_index else 1,
-                    0 if m.unique else 1,
                     m.index,
                 ),
             )
@@ -1246,6 +1364,8 @@ class TacticalCombatController:
             cand = (px + dx, py + dy)
             if cand in monster_positions or not mem_is_walkable_step(mem, cand):
                 continue
+            if not mapper.is_diag_clear(mem, px, py, dx, dy, monster_positions):
+                continue
             adj_cand = sum(
                 1 for mx, my in monster_positions if max(abs(mx - cand[0]), abs(my - cand[1])) <= 1
             )
@@ -1272,6 +1392,7 @@ class TacticalCombatController:
         min_threat_dist: int = 2,
         require_cleared: bool = False,
         max_steps: int = 1,
+        mapper: FogOfWarMapper | None = None,
     ) -> tuple[int, int] | None:
         threats = (
             [threat_positions]
@@ -1288,6 +1409,13 @@ class TacticalCombatController:
                 cand = (cx + dx, cy + dy)
                 if cand in monster_positions or not mem_is_walkable_step(mem, cand):
                     continue
+                if mapper is not None:
+                    if not mapper.is_diag_clear(mem, cx, cy, dx, dy, monster_positions):
+                        continue
+                elif dx != 0 and dy != 0:
+                    c1, c2 = (cx + dx, cy), (cx, cy + dy)
+                    if not mem_is_walkable_step(mem, c1) or not mem_is_walkable_step(mem, c2):
+                        continue
                 near_fog = any(
                     (cand[0] + ox, cand[1] + oy) not in mem.seen
                     for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
@@ -1381,6 +1509,8 @@ class TacticalCombatController:
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
             cand = (px + dx, py + dy)
             if cand in monster_positions or not mem_is_walkable_step(mem, cand):
+                continue
+            if not mapper.is_diag_clear(mem, px, py, dx, dy, monster_positions):
                 continue
             nd = max(abs(tx - cand[0]), abs(ty - cand[1]))
             if nd >= cur_dist:

@@ -521,17 +521,34 @@ class EpsilonResourceManager:
             and any(obj.selectable and obj.shrineType == ShrineType.DIVINE for obj in frame.objectData)
         )
 
-        def emit_pot(choice: tuple[str, int], *, set_heal_cd: bool = True) -> command_pb2.Command:
+        in_hit_lock = config.wait_while_busy and p._pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK}
+        can_cast_scroll_now = not (
+            config.use_cursor_skill_protocol
+            and p._pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}
+        )
+
+        def emit_pot(
+            choice: tuple[str, int], *, set_heal_cd: bool = True, is_scroll: bool = False
+        ) -> command_pb2.Command:
+            kind, val = choice
+            if is_scroll and config.use_cursor_skill_protocol and kind == "belt":
+                if p._pRSpell != SpellID.HEALING or p._pRsplType != SpellType.SCROLL:
+                    return cmd_set_spell(SpellID.HEALING, SpellType.SCROLL)
+                if set_heal_cd:
+                    self._pot_cooldown = config.potion_drink_cooldown_ticks
+                return cmd_cast_xy(int(p._px), int(p._py))
             if set_heal_cd:
                 self._pot_cooldown = config.potion_drink_cooldown_ticks
-            kind, val = choice
             return cmd_use_belt_item(val) if kind == "belt" else cmd_use_item(val)
 
-        # Prefer belt potions in active combat, inventory potions out of combat to preserve belt stock
+        # Prefer belt potions in active combat/hit-recovery, inventory potions out of combat
         def _pick_preferred(choices: list[tuple[str, int]]) -> tuple[str, int] | None:
             if not choices:
                 return None
-            prefer_kind = "belt" if adj_enemies >= 1 else "inv"
+            if in_hit_lock:
+                belt_only = [c for c in choices if c[0] == "belt"]
+                return belt_only[0] if belt_only else None
+            prefer_kind = "belt" if visible_enemies >= 1 else "inv"
             pref = [c for c in choices if c[0] == prefer_kind]
             return pref[0] if pref else choices[0]
 
@@ -539,7 +556,7 @@ class EpsilonResourceManager:
         if frame.currlevel >= 10 and visible_enemies > 0 and hp_pct <= 0.55 and full_heals:
             chosen_heal = _pick_preferred(full_heals)
         elif hp_pct > 0.28 and small_heals:
-            chosen_heal = _pick_preferred(small_heals)
+            chosen_heal = _pick_preferred(small_heals) or _pick_preferred(full_heals)
         else:
             chosen_heal = _pick_preferred(small_heals) or _pick_preferred(full_heals)
 
@@ -553,9 +570,10 @@ class EpsilonResourceManager:
             pick_std = _pick_preferred(standard_heals)
             if pick_std is not None:
                 return emit_pot(pick_std)
-            pick_scroll = _pick_preferred(heal_scrolls)
-            if pick_scroll is not None:
-                return emit_pot(pick_scroll)
+            if can_cast_scroll_now:
+                pick_scroll = _pick_preferred(heal_scrolls)
+                if pick_scroll is not None:
+                    return emit_pot(pick_scroll, is_scroll=True)
 
         if hp_pct <= effective_thresh and not divine_visible:
             if not over_floor_budget or hp_pct <= budget_bypass_floor:
@@ -569,10 +587,10 @@ class EpsilonResourceManager:
                     pick_rejuv = _pick_preferred(rejuvs)
                     if pick_rejuv is not None:
                         return emit_pot(pick_rejuv)
-                if heal_scrolls:
+                if heal_scrolls and can_cast_scroll_now:
                     pick_scroll = _pick_preferred(heal_scrolls)
                     if pick_scroll is not None:
-                        return emit_pot(pick_scroll)
+                        return emit_pot(pick_scroll, is_scroll=True)
 
         if p._pClass == HeroClass.SORCERER:
             if (
@@ -581,16 +599,26 @@ class EpsilonResourceManager:
                 and mana < 24
                 and mana_pots
             ):
-                return emit_pot(_pick_preferred(mana_pots) or mana_pots[0], set_heal_cd=False)
+                pick_m = _pick_preferred(mana_pots)
+                if pick_m is not None:
+                    return emit_pot(pick_m, set_heal_cd=False)
             if bool(p.pManaShield) and visible_enemies > 0 and (mana <= 18 or mana_pct <= 0.35) and mana_pots:
-                return emit_pot(_pick_preferred(mana_pots) or mana_pots[0], set_heal_cd=False)
+                pick_m = _pick_preferred(mana_pots)
+                if pick_m is not None:
+                    return emit_pot(pick_m, set_heal_cd=False)
             if visible_enemies > 0 and mana < 6:
                 if mana_pots:
-                    return emit_pot(_pick_preferred(mana_pots) or mana_pots[0], set_heal_cd=False)
+                    pick_m = _pick_preferred(mana_pots)
+                    if pick_m is not None:
+                        return emit_pot(pick_m, set_heal_cd=False)
                 if rejuvs and hp_pct <= 0.75 and (not over_floor_budget or hp_pct <= 0.40):
-                    return emit_pot(_pick_preferred(rejuvs) or rejuvs[0])
+                    pick_r = _pick_preferred(rejuvs)
+                    if pick_r is not None:
+                        return emit_pot(pick_r)
             if (mana_pct <= config.mana_drink_threshold or (visible_enemies > 0 and mana <= 12 and mana_pct <= 0.30)) and mana_pots:
-                return emit_pot(_pick_preferred(mana_pots) or mana_pots[0], set_heal_cd=False)
+                pick_m = _pick_preferred(mana_pots)
+                if pick_m is not None:
+                    return emit_pot(pick_m, set_heal_cd=False)
         elif (
             visible_enemies == 0
             and hp_pct < 0.68
@@ -599,7 +627,9 @@ class EpsilonResourceManager:
             and mana_pots
             and not divine_visible
         ):
-            return emit_pot(mana_pots[0], set_heal_cd=False)
+            pick_m = _pick_preferred(mana_pots)
+            if pick_m is not None:
+                return emit_pot(pick_m, set_heal_cd=False)
         return None
 
     def maybe_maintain_equipment(
@@ -661,6 +691,12 @@ class EpsilonResourceManager:
             for iid in p.InvList:
                 if iid >= 0 and iid in items_by_id:
                     it = items_by_id[iid]
+                    if (
+                        p._pClass == HeroClass.WARRIOR
+                        and it._iMiscId == ItemMiscId.IMISC_BOOK
+                        and int(it._iSpell) in {int(SpellID.FIREBOLT), int(SpellID.CHARGED_BOLT)}
+                    ):
+                        continue
                     if (
                         it._iMiscId == ItemMiscId.IMISC_BOOK
                         and int(it._iSpell) not in FORBIDDEN_DESCENT_SPELLS
@@ -765,7 +801,7 @@ class EpsilonResourceManager:
                 )
             )
             if (
-                hp_pct < 0.82
+                hp_pct < 0.88
                 and bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
                 and mana_disp >= 12
                 and self._heal_cast_cooldown == 0
@@ -826,6 +862,12 @@ class EpsilonResourceManager:
                         if it._iMiscId in SCROLL_MISC_IDS and (
                             it._iSpell == SpellID.HEALING or "healing" in (it._iName or "").lower()
                         ):
+                            if config.use_cursor_skill_protocol:
+                                if p._pmode != PlayerMode.PM_STAND:
+                                    break
+                                if p._pRSpell != SpellID.HEALING or p._pRsplType != SpellType.SCROLL:
+                                    return cmd_set_spell(SpellID.HEALING, SpellType.SCROLL)
+                                return cmd_cast_xy(int(p._px), int(p._py))
                             return cmd_use_belt_item(slot)
                 for iid in p.InvList:
                     if iid >= 0 and iid in items_by_id:
@@ -881,6 +923,22 @@ class EpsilonResourceManager:
                 return True
             if _is_cursed(it):
                 return False
+            if config.avoid_blind_cursed_equip:
+                if it._itype in WEAPON_ITEM_TYPES and cur_it is None:
+                    has_safe_weapon = any(
+                        wid >= 0
+                        and wid != it.ID
+                        and wid in items_by_id
+                        and items_by_id[wid]._itype in WEAPON_ITEM_TYPES
+                        and _is_known_safe(items_by_id[wid])
+                        and (items_by_id[wid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[wid]._iDurability > 1)
+                        and items_by_id[wid]._iMinStr <= p._pStrength
+                        and items_by_id[wid]._iMinDex <= p._pDexterity
+                        and items_by_id[wid]._iMinMag <= p._pMagic
+                        for wid in p.InvList
+                    )
+                    return not has_safe_weapon
+                return False
             if it._itype in WEAPON_ITEM_TYPES:
                 if cur_it is None:
                     return True
@@ -902,11 +960,11 @@ class EpsilonResourceManager:
         def _meets_reqs(it: data_pb2.ItemData) -> bool:
             return it._iMinStr <= p._pStrength and it._iMinDex <= p._pDexterity and it._iMinMag <= p._pMagic
 
-        # 1. Multi-slot Warrior SkillRepair (repair early enough to survive multi-tick combat bursts)
+        # 1. Multi-slot Warrior SkillRepair (protect low-max-dur items from self-destruction)
         has_repair_skill = bool(p._pAblSpells & (1 << (SpellID.ITEM_REPAIR - 1)))
         if has_repair_skill:
+            hp_pct_rep = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
             repair_slots = (EquipSlot.LEFTHAND, EquipSlot.RIGHTHAND, EquipSlot.BODY, EquipSlot.HEAD)
-            out_combat_dur_thresh = 5 if (frame.currlevel == 16 or config.use_cursor_skill_protocol) else 4
             proactive_pct = config.proactive_repair_pct
             emergency_repair: tuple[int, int] | None = None
             proactive_repair: tuple[float, int, int] | None = None
@@ -919,14 +977,28 @@ class EpsilonResourceManager:
                 if eq._iMaxDur <= 2 or eq._iDurability <= 0 or eq._iDurability >= eq._iMaxDur:
                     continue
                 dur = int(eq._iDurability)
-                pct = dur / float(max(1, eq._iMaxDur))
+                max_dur = int(eq._iMaxDur)
+                if (max_dur - dur) < 2:
+                    continue
+                if in_combat and hp_pct_rep < 0.32 and not (slot == EquipSlot.LEFTHAND and dur <= 1):
+                    continue
+                pct = dur / float(max(1, max_dur))
                 # Don't waste max durability repairing low-AC starter Caps outside emergencies
                 low_ac_head = slot == EquipSlot.HEAD and int(eq._iAC) <= 2
-                emerg_thresh = 3 if low_ac_head else 5
+                emerg_thresh = (
+                    min(2, max(1, max_dur // 4))
+                    if low_ac_head
+                    else min(3, max(1, max_dur // 3))
+                )
                 if dur <= emerg_thresh:
                     if emergency_repair is None or dur < emergency_repair[0]:
                         emergency_repair = (dur, eq.ID)
-                elif not in_combat and not low_ac_head and (dur <= out_combat_dur_thresh or pct <= proactive_pct):
+                elif (
+                    not in_combat
+                    and not low_ac_head
+                    and (max_dur - dur) >= 3
+                    and (dur <= min(4, max(1, max_dur // 3)) or pct <= proactive_pct)
+                ):
                     key = (pct, dur, eq.ID)
                     if proactive_repair is None or key < proactive_repair:
                         proactive_repair = key
@@ -1147,6 +1219,8 @@ class EpsilonResourceManager:
             )
             if it._itype == ItemType.BOW and p._pClass == HeroClass.ROGUE:
                 s += 8.0
+            if p._pClass == HeroClass.WARRIOR and it._itype == ItemType.STAFF:
+                return -50.0
             if (
                 p._pClass == HeroClass.WARRIOR
                 and shield_it is not None
@@ -1155,13 +1229,16 @@ class EpsilonResourceManager:
                 s -= shield_ac * 1.2 + 12.0
             return s
 
+        warrior_holding_staff = (
+            p._pClass == HeroClass.WARRIOR and weapon is not None and weapon._itype == ItemType.STAFF
+        )
         best_backup: data_pb2.ItemData | None = None
         best_rank: tuple[int, float] = (-1, -1e9)
         best_score = -1e9
         for iid in p.InvList:
             if iid < 0 or iid not in items_by_id:
                 continue
-            if iid in self._equip_swap_cooldowns and not weapon_broken:
+            if iid in self._equip_swap_cooldowns and not weapon_broken and not warrior_holding_staff:
                 continue
             cand = items_by_id[iid]
             if cand._itype not in WEAPON_ITEM_TYPES:
@@ -1207,6 +1284,11 @@ class EpsilonResourceManager:
                 else 1.0
             )
             hp_pct_now = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
+            adj_enemies_now = sum(
+                1
+                for m in (active_monsters or [])
+                if max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 1
+            )
             type_mismatch_swap = (
                 target_monster is not None
                 and weapon is not None
@@ -1214,8 +1296,8 @@ class EpsilonResourceManager:
                 and cur_mult < 0.9
                 and cand_healthy
                 and _is_known_safe(best_backup)
-                and best_score > cur_score * 1.35
-                and (not in_combat or hp_pct_now >= 0.40)
+                and best_score > cur_score * 1.45
+                and (not in_combat or (adj_enemies_now == 0 and hp_pct_now >= 0.65))
             )
             is_heal_staff_now = (
                 weapon is not None
@@ -1243,10 +1325,23 @@ class EpsilonResourceManager:
                 )
             )
             heal_staff_in_combat_swap = (
-                in_combat
-                and is_heal_staff_now
-                and best_score > 4.0
-                and cand_healthy
+                (
+                    in_combat
+                    and is_heal_staff_now
+                    and best_score > 4.0
+                    and cand_healthy
+                )
+                or (
+                    warrior_holding_staff
+                    and cand_healthy
+                    and best_backup._itype != ItemType.STAFF
+                    and (
+                        in_combat
+                        or not is_heal_staff_now
+                        or hp_pct_now >= 0.78
+                        or weapon._iCharges <= 0
+                    )
+                )
             )
             if (needs_swap and swap_improves_dur) or type_mismatch_swap or sorc_staff_swap or heal_staff_in_combat_swap or (
                 not in_combat
@@ -1257,6 +1352,11 @@ class EpsilonResourceManager:
                 and cand_healthy
                 and best_score > cur_score + 1.2
             ):
+                cd_swap = (
+                    (180 if config.wait_while_busy else 60)
+                    if (not needs_swap and not weapon_broken and not is_heal_staff_now)
+                    else 60
+                )
                 self._queue_equip_swap(
                     frame,
                     best_backup.ID,
@@ -1265,6 +1365,7 @@ class EpsilonResourceManager:
                     p.InvGrid,
                     items_by_id=items_by_id,
                     cur_body_id=weapon_id if not weapon_broken else -1,
+                    swap_cooldown=cd_swap,
                 )
                 return self.pending_actions.popleft()
 
@@ -1483,7 +1584,7 @@ class EpsilonResourceManager:
             def _belt_prio(it: data_pb2.ItemData) -> int | None:
                 if it._iMiscId in pot_prio:
                     return pot_prio[it._iMiscId]
-                if it._iMiscId in SCROLL_MISC_IDS and (
+                if not config.use_cursor_skill_protocol and it._iMiscId in SCROLL_MISC_IDS and (
                     it._iSpell == SpellID.HEALING or "healing" in (it._iName or "").lower()
                 ):
                     return 4
@@ -1718,6 +1819,7 @@ class EpsilonResourceManager:
         cur_body_id: int | None = None,
         cooldown_old: bool = True,
         drop_old: bool = False,
+        swap_cooldown: int = 60,
     ) -> None:
         if not frame.invflag:
             self.pending_actions.append(cmd_toggle_inventory())
@@ -1731,9 +1833,10 @@ class EpsilonResourceManager:
                 if lp is not None and target_slot < len(lp.InvBody)
                 else -1
             )
+        cd_ticks = max(1, int(swap_cooldown))
         if cooldown_old and cur_body_id >= 0:
-            self._equip_swap_cooldowns[cur_body_id] = 60
-        self._equip_swap_cooldowns[item_id] = 60
+            self._equip_swap_cooldowns[cur_body_id] = cd_ticks
+        self._equip_swap_cooldowns[item_id] = cd_ticks
 
         if cur_body_id >= 0:
             if drop_old:
@@ -1862,7 +1965,7 @@ class EpsilonResourceManager:
                 sl < len(p.InvBody) and p.InvBody[sl] < 0
                 for sl in (EquipSlot.AMULET, EquipSlot.LEFTRING, EquipSlot.RIGHTRING)
             )
-            starter_weapon = weapon is None or int(weapon._iMaxDam) <= 6
+            starter_weapon = weapon is None or (0 < int(weapon._iMaxDam) <= 6)
             urgent_candidates = [
                 it
                 for it in candidates
@@ -1876,8 +1979,10 @@ class EpsilonResourceManager:
                     )
                 )
             ]
-            has_urgent_id = bool(urgent_candidates)
-            if scroll_count <= 1 and not emergency_weapon_need and not has_urgent_id:
+            has_critical_id = emergency_weapon_need or any(
+                it._iMagical == ItemQuality.UNIQUE for it in candidates
+            )
+            if scroll_count <= 1 and not has_critical_id:
                 return None
 
             # Disciplined: save Identify scrolls for Unique drops, urgent slot upgrades, or high-tier Magic items
@@ -1931,7 +2036,11 @@ class EpsilonResourceManager:
 
         self._active_identify_item_id = chosen_target.ID
         kind, val = scroll_sources[0]
-        return cmd_use_belt_item(val) if kind == "belt" else cmd_use_item(val)
+        if kind == "belt":
+            if p._pRSpell != SpellID.IDENTIFY or p._pRsplType != SpellType.SCROLL:
+                return cmd_set_spell(SpellID.IDENTIFY, SpellType.SCROLL)
+            return cmd_cast_xy(int(p._px), int(p._py))
+        return cmd_use_item(val)
 
     def should_use_shrine(
         self,

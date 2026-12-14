@@ -194,6 +194,7 @@ async def _run_interactive_match(
     hero_class: int = HeroClass.WARRIOR,
     max_ticks: int = 12000,
     inject_leaks: bool = False,
+    realistic: bool = False,
 ):
     async with InteractiveDAPIServer(
         seed=seed,
@@ -202,6 +203,7 @@ async def _run_interactive_match(
         port=0,
         max_ticks=max_ticks,
         inject_leaks=inject_leaks,
+        realistic=realistic,
     ) as sim:
         proxy = IronmanEvaluatorProxy(
             engine_host="127.0.0.1",
@@ -222,6 +224,7 @@ async def _run_interactive_match(
             host="127.0.0.1",
             port=proxy.bound_port,
             max_ticks=max_ticks,
+            devilutionx=realistic,
         )
         return await proxy_task
 
@@ -1030,5 +1033,217 @@ async def test_warrior_reaches_level_4_in_realistic_devilutionx_sim() -> None:
         assert max_lvl >= 4
 
 
+def test_warrior_shield_repair_guard_blind_equip_belt_scroll_and_escape_fixes() -> None:
+    from dait.constants import PlayerMode
+
+    cfg_dx = BotConfig.for_devilutionx()
+    rm = EpsilonResourceManager()
+
+    # 1. SkillRepair does NOT fire on 5/6 or 4/5 Buckler (prevents max_dur self-destruction)
+    f_dur = _make_bot_frame(currlevel=2, px=20, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f_dur.playerData[0]._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    f_dur.itemData.append(data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iIdentified=True))
+    f_dur.itemData.append(data_pb2.ItemData(ID=2, _itype=ItemType.SHIELD, _iName="Buckler", _iDurability=5, _iMaxDur=6, _iAC=3, _iIdentified=True))
+    f_dur.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_dur.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 2
+    assert rm.maybe_maintain_equipment(f_dur, cfg_dx, in_combat=False) is None
+    f_dur.itemData[1]._iDurability = 4
+    f_dur.itemData[1]._iMaxDur = 5
+    assert rm.maybe_maintain_equipment(f_dur, cfg_dx, in_combat=False) is None
+
+    # SkillRepair does NOT fire at <32% HP in combat for non-weapon slots
+    f_low = _make_bot_frame(currlevel=2, px=20, py=10, hp=20, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f_low.playerData[0]._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    f_low.itemData.append(data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iIdentified=True))
+    f_low.itemData.append(data_pb2.ItemData(ID=2, _itype=ItemType.SHIELD, _iName="Buckler", _iDurability=2, _iMaxDur=16, _iAC=3, _iIdentified=True))
+    f_low.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_low.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 2
+    assert rm.maybe_maintain_equipment(f_low, cfg_dx, in_combat=True) is None
+
+    # 2. avoid_blind_cursed_equip=True refuses unidentified Magic Buckler even when slot is empty
+    f_unid = _make_bot_frame(currlevel=2, px=20, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f_unid.playerData[0].InvGrid[:] = [-1] * 40
+    f_unid.itemData.append(data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iIdentified=True))
+    f_unid.itemData.append(data_pb2.ItemData(ID=99, _itype=ItemType.SHIELD, _iName="Buckler", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iAC=3, _iDurability=16, _iMaxDur=16))
+    f_unid.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_unid.playerData[0].InvList[0] = 99
+    assert rm.maybe_maintain_equipment(f_unid, cfg_dx, in_combat=False) is None
+
+    # 3. Belt Scroll of Healing and Scroll of Identify emit setSpell(..., SCROLL) + castXY (not useBeltItem)
+    rm_sc = EpsilonResourceManager()
+    f_sc = _make_bot_frame(currlevel=2, px=20, py=10, hp=15, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f_sc.itemData.append(data_pb2.ItemData(ID=10, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.HEALING, _iName="Scroll of Healing"))
+    f_sc.playerData[0].SpdList[0] = 10
+    c_sc1 = rm_sc.maybe_drink_potion(f_sc, cfg_dx)
+    assert c_sc1 is not None and c_sc1.WhichOneof("command") == "setSpell"
+    assert c_sc1.setSpell.spellID == SpellID.HEALING and c_sc1.setSpell.spellType == SpellType.SCROLL
+    assert rm_sc._pot_cooldown == 0
+    f_sc.playerData[0]._pRSpell = SpellID.HEALING
+    f_sc.playerData[0]._pRsplType = SpellType.SCROLL
+    c_sc2 = rm_sc.maybe_drink_potion(f_sc, cfg_dx)
+    assert c_sc2 is not None and c_sc2.WhichOneof("command") == "castXY"
+
+    rm_id = EpsilonResourceManager()
+    f_bid = _make_bot_frame(currlevel=2, px=20, py=10, hero_class=HeroClass.WARRIOR)
+    f_bid.itemData.extend([
+        data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iMinDam=8, _iMaxDam=14, _iIdentified=True),
+        data_pb2.ItemData(ID=11, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify"),
+        data_pb2.ItemData(ID=12, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify"),
+        data_pb2.ItemData(ID=13, _itype=ItemType.SWORD, _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=1600),
+    ])
+    f_bid.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_bid.playerData[0].SpdList[0] = 11
+    f_bid.playerData[0].InvList[0] = 12
+    f_bid.playerData[0].InvList[1] = 13
+    c_id1 = rm_id.maybe_use_identify_scroll(f_bid, cfg_dx)
+    assert c_id1 is not None and c_id1.WhichOneof("command") == "setSpell"
+    assert c_id1.setSpell.spellID == SpellID.IDENTIFY and c_id1.setSpell.spellType == SpellType.SCROLL
+    f_bid.playerData[0]._pRSpell = SpellID.IDENTIFY
+    f_bid.playerData[0]._pRsplType = SpellType.SCROLL
+    c_id2 = rm_id.maybe_use_identify_scroll(f_bid, cfg_dx)
+    assert c_id2 is not None and c_id2.WhichOneof("command") == "castXY"
+
+    # 4. Loot pursuit timeout ignores unpickupable item & macro-stall watchdog locks sticky descent
+    bot = IronmanExampleBot(BotConfig.default())
+    f_loop = _make_bot_frame(currlevel=1, px=10, py=10, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 16):
+        for y in range(8, 13):
+            f_loop.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_loop.playerData[0].InvGrid[:] = [-1] * 40
+    f_loop.triggerData.add(lvl=2, x=14, y=10, type=TriggerType.WM_DIABNEXTLVL)
+    f_loop.itemData.append(data_pb2.ItemData(ID=55, _itype=ItemType.LIGHT_ARMOR, _iName="Rags", _iMagical=ItemQuality.MAGIC, _ix=11, _iy=10))
+    f_loop.groundItemID.append(55)
+    for _ in range(4):
+        bot.decide(f_loop)
+    assert 55 in bot._ignored_ground_ids
+    bot._macro_stall_ticks = 90
+    cmds_desc = bot.decide(f_loop)
+    assert bot._commit_descend_floor == (int(Difficulty.NORMAL), 1)
+    assert cmds_desc and cmds_desc[0].WhichOneof("command") == "move"
+
+    # 5. _find_surround_escape_step refuses diagonal squeezing past a solid wall corner
+    mapper = FogOfWarMapper()
+    combat = TacticalCombatController()
+    f_esc = _make_bot_frame(currlevel=2, px=10, py=10, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 13):
+        for y in range(8, 13):
+            # Solid wall at (9, 10) blocks NW diagonal (9, 9) from (10, 10)
+            solid = (x == 9 and y == 10) or (x == 10 and y == 9)
+            f_esc.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_esc.monsterData.add(index=1, name="Skeleton", x=11, y=10)
+    f_esc.monsterData.add(index=2, name="Skeleton", x=10, y=11)
+    f_esc.monsterData.add(index=3, name="Skeleton", x=11, y=11)
+    mem_esc = mapper.update(f_esc)
+    mobs_esc = {(int(m.x), int(m.y)) for m in f_esc.monsterData}
+    esc_step = combat._find_surround_escape_step(mapper, mem_esc, 10, 10, mobs_esc, current_adj=3)
+    assert esc_step != (9, 9)
 
 
+def test_warrior_firebolt_melee_stance_retreat_stall_breakout_and_leoric_focus() -> None:
+    cfg_dx = BotConfig.for_devilutionx()
+
+    # 1. Warrior with Firebolt learned stays melee (_has_ranged_option -> (False, False)) and swings sword
+    mapper_fb = FogOfWarMapper()
+    combat_fb = TacticalCombatController()
+    f_fb = _make_bot_frame(currlevel=2, px=20, py=10, hp=60, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f_fb.playerData[0]._pMemSpells = 1 << (SpellID.FIREBOLT - 1)
+    f_fb.itemData.append(
+        data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iMinDam=6, _iMaxDam=12, _iIdentified=True)
+    )
+    f_fb.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    for x in range(16, 25):
+        for y in range(7, 14):
+            f_fb.dPiece.add(x=x, y=y, solid=False, type=1)
+    for idx, (mx, my) in enumerate(((21, 10), (21, 11), (20, 11)), start=1):
+        f_fb.monsterData.add(index=idx, name="Fallen One", x=mx, y=my)
+    mem_fb = mapper_fb.update(f_fb)
+    assert combat_fb._has_ranged_option(f_fb, f_fb.playerData[0]) == (False, False)
+    combat_fb._retreat_cooldown = 20
+    combat_fb._escape_cooldown = 20
+    cmd_fb = combat_fb.decide_combat(f_fb, mapper_fb, mem_fb, cfg_dx)
+    assert cmd_fb is not None and cmd_fb.WhichOneof("command") == "attackMonster"
+
+    # 2. Retreat-stall breakout clears committed choke retreat after 3 stagnant moves and swings melee
+    mapper_st = FogOfWarMapper()
+    combat_st = TacticalCombatController()
+
+    def _build_choke_room(px: int, py: int) -> game_pb2.FrameUpdate:
+        fr = _make_bot_frame(currlevel=2, px=px, py=py, hp=60, max_hp=74, hero_class=HeroClass.WARRIOR)
+        for x in range(15, 26):
+            for y in range(7, 14):
+                solid = (
+                    (x == 18 and y in (7, 8, 9, 11, 12, 13))
+                    or (x == 15)
+                    or (x == 25)
+                    or (y == 7)
+                    or (y == 13)
+                )
+                fr.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+        return fr
+
+    # Visit doorway at (18, 10) first so mapper recognizes it as a visited doorway choke
+    f_visit = _build_choke_room(18, 10)
+    mapper_st.update(f_visit)
+    f_trap = _build_choke_room(22, 10)
+    f_trap.itemData.append(
+        data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iMinDam=6, _iMaxDam=12, _iIdentified=True)
+    )
+    f_trap.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_trap.monsterData.add(index=1, name="Fallen One", x=23, y=10)
+    f_trap.monsterData.add(index=2, name="Fallen One", x=23, y=11)
+    mem_trap = mapper_st.update(f_trap)
+
+    retreat_moves = []
+    for _ in range(3):
+        c_ret = combat_st.decide_combat(f_trap, mapper_st, mem_trap, cfg_dx)
+        assert c_ret is not None and c_ret.WhichOneof("command") == "move"
+        retreat_moves.append(c_ret)
+    assert len(retreat_moves) == 3
+
+    c_break = combat_st.decide_combat(f_trap, mapper_st, mem_trap, cfg_dx)
+    assert c_break is not None and c_break.WhichOneof("command") == "attackMonster"
+    assert combat_st._active_choke_goal is None
+    assert combat_st._retreat_cooldown == 20
+    assert combat_st._escape_cooldown == 20
+
+    # 3. Adjacent melee priority focuses King Leoric over Skeleton even past melee_stalemate_swings
+    mapper_leo = FogOfWarMapper()
+    combat_leo = TacticalCombatController()
+    f_leo = _make_bot_frame(currlevel=3, px=20, py=10, hp=70, max_hp=80, hero_class=HeroClass.WARRIOR)
+    for x in range(17, 24):
+        for y in range(7, 14):
+            f_leo.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_leo.itemData.append(
+        data_pb2.ItemData(ID=1, _itype=ItemType.MACE, _iDurability=20, _iMaxDur=24, _iMinDam=6, _iMaxDam=12, _iIdentified=True)
+    )
+    f_leo.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_leo.monsterData.add(index=1, name="King Leoric", unique=True, x=21, y=10)
+    f_leo.monsterData.add(index=2, name="Skeleton", x=20, y=11)
+    mem_leo = mapper_leo.update(f_leo)
+    combat_leo._retreat_cooldown = 20
+    combat_leo._escape_cooldown = 20
+    combat_leo._last_target_index = 1
+    combat_leo._swings_on_target = cfg_dx.melee_stalemate_swings + 2
+    cmd_leo = combat_leo.decide_combat(f_leo, mapper_leo, mem_leo, cfg_dx)
+    assert cmd_leo is not None and cmd_leo.WhichOneof("command") == "attackMonster"
+    assert cmd_leo.attackMonster.index == 1
+
+    # 4. Non-summoner Unique (Rotskull) is deprioritized behind normal Skeleton to shed surround DPS
+    mapper_rot = FogOfWarMapper()
+    combat_rot = TacticalCombatController()
+    f_rot = _make_bot_frame(currlevel=1, px=20, py=10, hp=60, max_hp=72, hero_class=HeroClass.WARRIOR)
+    for x in range(17, 24):
+        for y in range(7, 14):
+            f_rot.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_rot.itemData.append(
+        data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iMinDam=2, _iMaxDam=6, _iIdentified=True)
+    )
+    f_rot.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_rot.monsterData.add(index=60, name="Rotskull the Unclean (Skeleton)", unique=True, x=21, y=10)
+    f_rot.monsterData.add(index=46, name="Skeleton", unique=False, x=20, y=11)
+    mem_rot = mapper_rot.update(f_rot)
+    combat_rot._retreat_cooldown = 20
+    combat_rot._escape_cooldown = 20
+    cmd_rot = combat_rot.decide_combat(f_rot, mapper_rot, mem_rot, cfg_dx)
+    assert cmd_rot is not None and cmd_rot.WhichOneof("command") == "attackMonster"
+    assert cmd_rot.attackMonster.index == 46

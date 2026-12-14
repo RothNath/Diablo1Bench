@@ -294,6 +294,36 @@ class FogOfWarMapper:
             return False
         return True
 
+    def is_diag_clear(
+        self,
+        mem: FloorMemory,
+        cx: int,
+        cy: int,
+        dx: int,
+        dy: int,
+        monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+    ) -> bool:
+        """True if moving from `(cx, cy)` by `(dx, dy)` does not clip solid walls or wall+monster corners."""
+        if dx == 0 or dy == 0:
+            return True
+        c1 = (cx + dx, cy)
+        c2 = (cx, cy + dy)
+        c1_solid = (
+            c1 not in mem.walkable
+            or c1 in mem.solid_objects
+            or (c1 in mem.doors and mem.doors[c1][1] == 0)
+        )
+        c2_solid = (
+            c2 not in mem.walkable
+            or c2 in mem.solid_objects
+            or (c2 in mem.doors and mem.doors[c2][1] == 0)
+        )
+        if c1_solid or c2_solid:
+            return False
+        if monster_positions and (c1 in monster_positions and c2 in monster_positions):
+            return False
+        return True
+
     def open_neighbor_count(self, mem: FloorMemory, px: int, py: int) -> int:
         """Count non-solid neighbors in the 8 surrounding tiles (lower = tighter funnel)."""
         key = (px, py)
@@ -654,14 +684,14 @@ class FogOfWarMapper:
         best_tile: tuple[int, int] | None = None
         for pos in mem.walkable:
             cx, cy = pos
-            if max(abs(cx - px), abs(cy - py)) > 10:
+            if max(abs(cx - px), abs(cy - py)) > 12:
                 continue
             if pos in monster_positions or not self.is_safe_walkable(mem, pos):
                 continue
             if not self.is_doorway_choke(mem, cx, cy):
                 continue
             cand_open8 = self.open_neighbor_count(mem, cx, cy)
-            if len(monster_positions) >= 2 and cand_open8 > 3:
+            if len(monster_positions) >= 2 and cand_open8 > 4:
                 continue
             adj_monsters = sum(1 for mx, my in monster_positions if max(abs(mx - cx), abs(my - cy)) <= 1)
             if cand_open8 >= cur_open8 and adj_monsters >= cur_adj:
@@ -669,7 +699,7 @@ class FogOfWarMapper:
             min_enemy_dist = min((max(abs(mx - cx), abs(my - cy)) for mx, my in monster_positions), default=5)
             dist = max(abs(cx - px), abs(cy - py))
             path = self.astar_path(mem, (px, py), pos, monster_positions=monster_positions)
-            if path is None or len(path) < 2 or len(path) > 8:
+            if path is None or len(path) < 2 or len(path) > 12:
                 continue
             step1 = path[1]
             step1_adj = sum(
@@ -679,7 +709,7 @@ class FogOfWarMapper:
                 continue
             doorway_bonus = 22.0 if (self.is_true_doorway(mem, cx, cy) or cand_open8 <= 2) else 0.0
             visited_bonus = (
-                8.0
+                12.0
                 if pos in mem.visited_tiles
                 else (-10.0 if self.is_near_fog(mem, pos, radius=2) else 0.0)
             )

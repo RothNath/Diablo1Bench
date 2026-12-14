@@ -148,6 +148,10 @@ def infer_ground_weapon_avg(it) -> float:
 class KnapsackManager:
     """Balances 10x4 spatial inventory capacity and character stat scaling."""
 
+    def __init__(self) -> None:
+        self.last_target_item_id: int | None = None
+        self.last_target_pos: tuple[int, int] | None = None
+
     def maybe_allocate_stat(
         self,
         frame: game_pb2.FrameUpdate,
@@ -175,20 +179,19 @@ class KnapsackManager:
             and p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}
         )
 
-        # Prioritize Book of Healing first so Warrior/Rogue unlock Healing spell immediately (L3+)
-        if not early_str_dex_only:
-            for iid in p.InvList:
-                if iid < 0 or iid not in items_by_id:
-                    continue
-                it = items_by_id[iid]
-                if (
-                    it._iMiscId == ItemMiscId.IMISC_BOOK
-                    and int(it._iSpell) == SpellID.HEALING
-                    and it._iMinMag > p._pMagic
-                    and (it._iMinMag - p._pMagic) <= 12
-                    and can_mag
-                ):
-                    return cmd_increase_stat(StatCommand.ADDMAG)
+        # Prioritize Book of Healing immediately so Warrior/Rogue unlock Healing spell by L2-L3
+        for iid in p.InvList:
+            if iid < 0 or iid not in items_by_id:
+                continue
+            it = items_by_id[iid]
+            if (
+                it._iMiscId == ItemMiscId.IMISC_BOOK
+                and int(it._iSpell) == SpellID.HEALING
+                and it._iMinMag > p._pMagic
+                and (it._iMinMag - p._pMagic) <= 12
+                and can_mag
+            ):
+                return cmd_increase_stat(StatCommand.ADDMAG)
 
         # Unlock near-reach gear stat requirements carried in inventory (skip identified cursed junk)
         for iid in p.InvList:
@@ -353,7 +356,11 @@ class KnapsackManager:
         *,
         ignored_item_ids: set[int] = frozenset(),  # type: ignore[assignment]
         items_by_id: dict | None = None,
+        preferred_item_id: int | None = None,
+        urgent_only: bool = False,
     ) -> command_pb2.Command | None:
+        self.last_target_item_id = None
+        self.last_target_pos = None
         if not frame.groundItemID:
             return None
         p = next((pl for pl in frame.playerData if pl.pnum == frame.player), None)
@@ -533,6 +540,13 @@ class KnapsackManager:
         for sp in USEFUL_BOOK_SPELLS:
             useful_spell_mask |= 1 << (sp - 1)
         has_useful_caster_spell = bool(int(p._pMemSpells) & useful_spell_mask)
+        has_healing_book_held = any(
+            iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._iMiscId == ItemMiscId.IMISC_BOOK
+            and int(items_by_id[iid]._iSpell) == SpellID.HEALING
+            for iid in p.InvList
+        )
 
         fit_cache: dict[tuple[int, int], bool] = {}
         best: tuple[float, int, tuple[int, int]] | None = None
@@ -568,6 +582,26 @@ class KnapsackManager:
                 continue
             dist = max(abs(it._ix - p._px), abs(it._iy - p._py))
             lname = (it._iName or "").strip().lower()
+            warrior_skip_book = (
+                p._pClass == HeroClass.WARRIOR
+                and it._iMiscId == ItemMiscId.IMISC_BOOK
+                and int(it._iSpell) in {int(SpellID.FIREBOLT), int(SpellID.CHARGED_BOLT)}
+            )
+            if urgent_only:
+                is_urgent_loot = (
+                    dist <= 4
+                    and not warrior_skip_book
+                    and (
+                        it._iMiscId in ELIXIR_MISC_IDS
+                        or it._iMiscId in HEALING_POTION_MISC_IDS
+                        or it._iMiscId in {ItemMiscId.IMISC_REJUV, ItemMiscId.IMISC_FULLREJUV}
+                        or it._iMiscId == ItemMiscId.IMISC_BOOK
+                        or (it._iMiscId in SCROLL_MISC_IDS and (it._iSpell == SpellID.IDENTIFY or "identify" in lname))
+                        or int(it._iMagical) == ItemQuality.UNIQUE
+                    )
+                )
+                if not is_urgent_loot:
+                    continue
 
             score = 0.0
             if it._iMiscId in ELIXIR_MISC_IDS:
@@ -590,7 +624,7 @@ class KnapsackManager:
                     continue
                 score = 100.0
             elif it._iMiscId == ItemMiscId.IMISC_BOOK:
-                if not free_inv:
+                if not free_inv or warrior_skip_book:
                     continue
                 if (
                     int(it._iSpell) in FORBIDDEN_DESCENT_SPELLS
@@ -732,8 +766,9 @@ class KnapsackManager:
                     continue
                 if p._pClass == HeroClass.SORCERER:
                     score = 92.0
-                elif has_useful_caster_spell:
-                    if held_manas >= 8 or fill_ratio >= 0.78:
+                elif has_useful_caster_spell or has_healing_book_held:
+                    max_m = 8 if has_useful_caster_spell else 4
+                    if held_manas >= max_m or fill_ratio >= 0.78:
                         continue
                     score = 72.0 if held_manas < 4 else 56.0
                 else:
@@ -760,6 +795,8 @@ class KnapsackManager:
             if score <= 0.0:
                 continue
 
+            if preferred_item_id is not None and gid == preferred_item_id:
+                score += 12.0
             score -= dist * 1.5
             if best is None or score > best[0]:
                 best = (score, it.ID, pos)
@@ -768,6 +805,8 @@ class KnapsackManager:
             _, target_id, tpos = best
             dist = max(abs(tpos[0] - p._px), abs(tpos[1] - p._py))
             if dist <= 1:
+                self.last_target_item_id = target_id
+                self.last_target_pos = tpos
                 return cmd_get_item(target_id)
             path = mapper.astar_path(mem, (int(p._px), int(p._py)), tpos, allow_closed_doors=True)
             if path is None:
@@ -780,11 +819,17 @@ class KnapsackManager:
             if path is not None and len(path) >= 2:
                 first_door = mem.doors.get(path[1])
                 if first_door is not None and first_door[1] == 0:
+                    self.last_target_item_id = target_id
+                    self.last_target_pos = tpos
                     return cmd_operate_object(first_door[0])
                 nxt = mapper.pick_move_target(mem, path, max_stride=config.move_step_stride)
                 if nxt is not None:
+                    self.last_target_item_id = target_id
+                    self.last_target_pos = tpos
                     return cmd_move(nxt[0], nxt[1])
             if dist <= 2:
+                self.last_target_item_id = target_id
+                self.last_target_pos = tpos
                 return cmd_get_item(target_id)
             return None
         return None
