@@ -201,7 +201,10 @@ python3 examples/ironman_bot/benchmark_demo.py --classes warrior,rogue,sorcerer 
 
 ---
 
-## Roadmap
+## TODO / Roadmap
 
-- **Multi-Model Track A Benchmark Suite:** Automated harness to benchmark frontier LLMs head-to-head on Track A (`dait play-llm`) across both the DevilutionX-parity simulator and live DevilutionX + DAPI.
-- **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.
+- [ ] **Extract Competitive Example Bot & Provide Starter Shell:** Move the full heuristic `examples/ironman_bot/` into a separate repository and replace it here with a minimal starter bot shell over `dait.sdk` for competitors to build from.
+- [ ] **Multi-Model Track A Benchmark Suite:** Automated harness to benchmark frontier LLMs head-to-head on Track A (`dait play-llm`) across both the DevilutionX-parity simulator and live DevilutionX + DAPI.
+- [ ] **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.
+- [ ] **Test Suite Cleanup:** Update the 2 failing Warrior tests in `tests/test_example_bot_e2e.py` for the upgraded realistic sim, and guard the Linux-only `Xvfb` tests in `tests/test_capture_ring_buffer.py` so `pytest` passes cleanly on Windows.
+- [ ] **Live DevilutionX Track A Re-Test:** Validate the door `operate`, belt-scroll casting, and `move --force` hit-recovery fixes on a fresh live DevilutionX run.
