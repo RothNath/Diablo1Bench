@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from dait.constants import Difficulty
+from dait.constants import CompetitionTrack, Difficulty
 
 REPLAY_FORMAT_VERSION = "dait-replay-v1"
 
@@ -23,6 +23,7 @@ class ReplayHeader(BaseModel):
     agent_version: str = "0.1.0"
     engine_name: str
     mode: str
+    track: str = CompetitionTrack.EXPERT.value
     is_simulator: bool = False
     started_at: str
     engine_binary_sha256: str = ""

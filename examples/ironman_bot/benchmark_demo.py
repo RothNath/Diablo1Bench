@@ -120,6 +120,7 @@ def _run_match(
                 port=proxy_port,
                 max_ticks=max_ticks,
                 connect_retries=60,
+                devilutionx=True,
             )
         )
         stdout_p, stderr_p = proxy_proc.communicate(timeout=60)
@@ -129,8 +130,8 @@ def _run_match(
 
         # Parse run_id and artifacts directory from proxy output
         rm = re.search(
-            r"Run (run-[a-f0-9]+) finished(?: \[SIMULATOR [^\]]+\])?: "
-            r"engine=(\S+) status=(\w+) depth=(\d+)/48 clvl=(\d+) xp=([\d,]+) "
+            r"Run (run-[a-f0-9]+) finished(?: \[[^\]]+\])*: "
+            r"engine=(\S+)(?: track=\S+)? status=(\w+) depth=(\d+)/48 clvl=(\d+) xp=([\d,]+) "
             r"CAH=(\d+) cause=(\S+).*?artifacts=(.+)",
             stdout_p,
         )

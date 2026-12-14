@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from dait.constants import CompetitionTrack, normalize_track
 from dait.telemetry.models import AutopsyReport
 
 GENESIS_HASH = "0" * 64
@@ -30,6 +31,7 @@ class RunRecord(BaseModel):
     hero_class: str
     engine_version: str
     mode: str
+    track: str = CompetitionTrack.EXPERT.value
     started_at: str
     status: str
     max_depth: int = 0
@@ -66,6 +68,7 @@ class LeaderboardEntry(BaseModel):
     agent_id: str
     agent_version: str
     hero_class: str
+    track: str = CompetitionTrack.EXPERT.value
     best_depth: int
     crowns: int
     best_xp: int
@@ -105,6 +108,7 @@ class LedgerStore:
                     hero_class TEXT NOT NULL,
                     engine_version TEXT NOT NULL,
                     mode TEXT NOT NULL,
+                    track TEXT NOT NULL DEFAULT 'expert',
                     seed_attestation TEXT,
                     started_at TEXT NOT NULL,
                     finalized_at TEXT,
@@ -150,6 +154,8 @@ class LedgerStore:
                 """
             )
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "track" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN track TEXT NOT NULL DEFAULT 'expert'")
             if "difficulties_beaten" not in cols:
                 conn.execute("ALTER TABLE runs ADD COLUMN difficulties_beaten INTEGER NOT NULL DEFAULT 0")
             if "replay_path" not in cols:
@@ -211,6 +217,7 @@ class LedgerStore:
         hero_class: str,
         engine_version: str,
         mode: str,
+        track: str = CompetitionTrack.EXPERT.value,
         started_at: str,
         finalized_at: str,
         status: str,
@@ -267,6 +274,9 @@ class LedgerStore:
             payload["config_ini_sha256"] = config_ini_sha256
         if attestation_sha256:
             payload["attestation_sha256"] = attestation_sha256
+        norm_track = normalize_track(track)
+        if norm_track != CompetitionTrack.EXPERT.value:
+            payload["track"] = norm_track
         return payload
 
     def commit_run_start(
@@ -277,6 +287,7 @@ class LedgerStore:
         hero_class: str = "Warrior",
         engine_version: str = "DevilutionX-DAPI",
         mode: str = "official",
+        track: str = CompetitionTrack.EXPERT.value,
         seed_attestation: str | None = None,
         run_id: str | None = None,
         engine_binary_sha256: str = "",
@@ -286,6 +297,7 @@ class LedgerStore:
     ) -> RunRecord:
         """Commit a run BEFORE Frame 0 is delivered to prevent seed cherry-picking."""
         rid = run_id or f"run-{uuid.uuid4().hex[:12]}"
+        norm_track = normalize_track(track)
         started_at = self._now_iso()
         conn = self._connect()
         try:
@@ -294,10 +306,10 @@ class LedgerStore:
                 """
                 INSERT INTO runs (
                     run_id, agent_id, agent_version, hero_class, engine_version,
-                    mode, seed_attestation, started_at, status, max_depth, final_xp,
+                    mode, track, seed_attestation, started_at, status, max_depth, final_xp,
                     ironman_clear, difficulties_beaten,
                     engine_binary_sha256, diabdat_mpq_sha256, config_ini_sha256, attestation_sha256
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 0, 0, 0, 0, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'IN_PROGRESS', 0, 0, 0, 0, ?, ?, ?, ?)
                 """,
                 (
                     rid,
@@ -306,6 +318,7 @@ class LedgerStore:
                     hero_class,
                     engine_version,
                     mode,
+                    norm_track,
                     seed_attestation,
                     started_at,
                     engine_binary_sha256,
@@ -335,6 +348,7 @@ class LedgerStore:
             hero_class=hero_class,
             engine_version=engine_version,
             mode=mode,
+            track=norm_track,
             started_at=started_at,
             status="IN_PROGRESS",
             max_depth=0,
@@ -515,6 +529,7 @@ class LedgerStore:
             ini_sha = str(row["config_ini_sha256"] or "")
             att_sha = str(row["attestation_sha256"] or "")
 
+            row_track = str(row["track"] or CompetitionTrack.EXPERT.value) if "track" in row.keys() else CompetitionTrack.EXPERT.value
             resolved_hero_class = hero_class or (autopsy_report.hero_class if autopsy_report else row["hero_class"])
             payload = self._payload_from_values(
                 run_id=run_id,
@@ -525,6 +540,7 @@ class LedgerStore:
                 hero_class=resolved_hero_class,
                 engine_version=row["engine_version"],
                 mode=row["mode"],
+                track=row_track,
                 started_at=row["started_at"],
                 finalized_at=finalized_at,
                 status=status,
@@ -617,6 +633,7 @@ class LedgerStore:
                 hero_class=resolved_hero_class,
                 engine_version=row["engine_version"],
                 mode=row["mode"],
+                track=row_track,
                 started_at=row["started_at"],
                 finalized_at=finalized_at,
                 status=status,
@@ -677,6 +694,7 @@ class LedgerStore:
             mpq_sha = str(row["diabdat_mpq_sha256"] or "")
             ini_sha = str(row["config_ini_sha256"] or "")
             att_sha = str(row["attestation_sha256"] or "")
+            row_track = str(row["track"] or CompetitionTrack.EXPERT.value) if "track" in row.keys() else CompetitionTrack.EXPERT.value
             payload = self._payload_from_values(
                 run_id=rid,
                 receipt_seq=int(row["receipt_seq"]),
@@ -686,6 +704,7 @@ class LedgerStore:
                 hero_class=row["hero_class"],
                 engine_version=row["engine_version"],
                 mode=row["mode"],
+                track=row_track,
                 started_at=row["started_at"],
                 finalized_at=row["finalized_at"],
                 status=row["status"],
@@ -763,6 +782,7 @@ class LedgerStore:
             hero_class=row["hero_class"],
             engine_version=row["engine_version"],
             mode=row["mode"],
+            track=str(row["track"] or CompetitionTrack.EXPERT.value) if "track" in row.keys() else CompetitionTrack.EXPERT.value,
             started_at=row["started_at"],
             status=row["status"],
             max_depth=int(row["max_depth"]),
@@ -775,7 +795,13 @@ class LedgerStore:
             attestation_sha256=str(row["attestation_sha256"] or ""),
         )
 
-    def list_runs(self, *, mode: str | None = None, limit: int = 100) -> list[RunReceipt]:
+    def list_runs(
+        self,
+        *,
+        mode: str | None = None,
+        track: str | None = None,
+        limit: int = 100,
+    ) -> list[RunReceipt]:
         query = "SELECT * FROM runs WHERE receipt_sha256 IS NOT NULL"
         params: list = []
         if mode is not None:
@@ -786,6 +812,9 @@ class LedgerStore:
                     " AND LOWER(engine_version) LIKE '%devilutionx%'"
                     " AND LOWER(engine_version) NOT LIKE '%simulator%'"
                 )
+        if track is not None and str(track).lower() != "all":
+            query += " AND track = ?"
+            params.append(normalize_track(track))
         query += " ORDER BY receipt_seq DESC LIMIT ?"
         params.append(limit)
         with self._connect() as conn:
@@ -801,6 +830,7 @@ class LedgerStore:
             hero_class=row["hero_class"],
             engine_version=row["engine_version"],
             mode=row["mode"],
+            track=str(row["track"] or CompetitionTrack.EXPERT.value) if "track" in row.keys() else CompetitionTrack.EXPERT.value,
             started_at=row["started_at"],
             finalized_at=row["finalized_at"],
             status=row["status"],
@@ -834,8 +864,9 @@ class LedgerStore:
         *,
         mode: str | None = "official",
         hero_class: str | None = None,
+        track: str | None = None,
     ) -> list[LeaderboardEntry]:
-        """Rank agents by best depth reached per class, with Difficulty Crowns and XP tiebreaker."""
+        """Rank agents by best depth reached per class & track, with Difficulty Crowns and XP tiebreaker."""
         clauses: list[str] = []
         params: list = []
         if mode is not None:
@@ -849,6 +880,9 @@ class LedgerStore:
         if hero_class is not None and hero_class.lower() != "all":
             clauses.append("LOWER(hero_class) = LOWER(?)")
             params.append(hero_class)
+        if track is not None and str(track).lower() != "all":
+            clauses.append("track = ?")
+            params.append(normalize_track(track))
 
         where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         query = f"""
@@ -856,6 +890,7 @@ class LedgerStore:
                 agent_id,
                 MAX(agent_version) AS agent_version,
                 hero_class,
+                track,
                 MAX(max_depth) AS best_depth,
                 MAX(difficulties_beaten) AS crowns,
                 MAX(final_xp) AS best_xp,
@@ -867,8 +902,8 @@ class LedgerStore:
                 SUM(CASE WHEN status IN ('ABORTED', 'IN_PROGRESS') THEN 1 ELSE 0 END) AS aborted_runs
             FROM runs
             {where_sql}
-            GROUP BY agent_id, hero_class
-            ORDER BY best_depth DESC, crowns DESC, best_xp DESC, cumulative_depth DESC, agent_id ASC, hero_class ASC
+            GROUP BY agent_id, hero_class, track
+            ORDER BY best_depth DESC, crowns DESC, best_xp DESC, cumulative_depth DESC, agent_id ASC, hero_class ASC, track ASC
         """
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
@@ -881,6 +916,7 @@ class LedgerStore:
                     agent_id=row["agent_id"],
                     agent_version=row["agent_version"],
                     hero_class=row["hero_class"],
+                    track=str(row["track"] or CompetitionTrack.EXPERT.value),
                     best_depth=int(row["best_depth"] or 0),
                     crowns=int(row["crowns"] or 0),
                     best_xp=int(row["best_xp"] or 0),

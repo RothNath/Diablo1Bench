@@ -206,6 +206,12 @@ def cmd_skill_recharge(item_id: int) -> command_pb2.Command:
     return c
 
 
+def cmd_disarm_trap(index: int) -> command_pb2.Command:
+    c = command_pb2.Command()
+    c.disarmTrap.index = index
+    return c
+
+
 class DAPIClient:
     """Async TCP client for DAPI / DAIT Ironman Evaluator."""
 

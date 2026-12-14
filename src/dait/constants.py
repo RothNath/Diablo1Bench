@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from enum import IntEnum
+from enum import Enum, IntEnum
 
 # Fixed-point HP/Mana representation in DevilutionX (1 display HP = 64 internal units)
 HP_FIXED_SHIFT = 6
@@ -23,12 +23,44 @@ INV_GRID_CELLS = INV_GRID_COLS * INV_GRID_ROWS
 LEVELS_PER_DIFFICULTY = 16
 MAX_DAIT_DEPTH = 48
 
-# Anti-stall watchdog, run time caps, and town window caps (P1 defaults)
+# Anti-stall watchdog, run time caps, and town window caps (P1 defaults — Track B Expert)
 DEFAULT_STALL_MAX_SECONDS = 300.0        # 5 minutes without XP, new tiles, or floor change
 DEFAULT_STALL_MAX_TICKS = 6000           # 6,000 game ticks without XP, new tiles, or floor change
 DEFAULT_MAX_RUN_WALL_SECONDS = 10800.0   # 3-hour total wall-clock cap (configurable 2-4 hours)
 DEFAULT_MAX_THINK_TIME_SECONDS = 1200.0  # 20-minute cumulative socket wait think-time bank
 DEFAULT_MAX_TOWN_WINDOW_TICKS = 6000     # Town window tick cap (Rules #2 / #5)
+
+# Track A (Direct LLM Play) generous wall/think-time defaults (still enforces all 11 Ironman rules)
+LLM_DEFAULT_STALL_MAX_SECONDS = 1800.0        # 30 minutes wall stall grace for slow LLM turns
+LLM_DEFAULT_MAX_RUN_WALL_SECONDS = 43200.0    # 12-hour wall-clock cap (humans may pause/sleep too)
+LLM_DEFAULT_MAX_THINK_TIME_SECONDS = 28800.0  # 8-hour cumulative LLM think-time bank
+
+
+class CompetitionTrack(str, Enum):
+    """Distinct DAIT leaderboard & execution pathways.
+
+    - ``llm`` (Track A): Autonomous LLM plays directly from Rule #8 sanitized
+      observations via primitive commands, with zero tactical/strategic heuristics.
+    - ``expert`` (Track B): Programmatic expert-system, RL, or hybrid bot driving
+      the raw TCP Protobuf DAPI stream tick-by-tick.
+    """
+
+    LLM = "llm"
+    EXPERT = "expert"
+
+
+def normalize_track(track: str | CompetitionTrack | None) -> str:
+    """Validate and normalize a track string to `'llm'` or `'expert'`."""
+    if track is None:
+        return CompetitionTrack.EXPERT.value
+    if isinstance(track, CompetitionTrack):
+        return track.value
+    val = str(track).strip().lower()
+    if val in {"llm", "track_a", "track-a", "direct", "direct_llm", "direct-llm"}:
+        return CompetitionTrack.LLM.value
+    if val in {"expert", "track_b", "track-b", "bot", "expert_system", "expert-system"}:
+        return CompetitionTrack.EXPERT.value
+    raise ValueError(f"Unknown competition track {track!r}; expected 'llm' or 'expert'")
 
 # Live /dev/shm rolling ffmpeg death-clip capture defaults
 DEFAULT_VIDEO_WIDTH = 640
@@ -525,32 +557,50 @@ class ObjectId(IntEnum):
     OBJ_CRUX1 = 20
     OBJ_CRUX2 = 21
     OBJ_CRUX3 = 22
+    OBJ_BOOK2L = 25
+    OBJ_BOOK2R = 41
     OBJ_L2LDOOR = 42
     OBJ_L2RDOOR = 43
     OBJ_SARC = 48
+    OBJ_BOOKLVR = 52
+    OBJ_BOOKSHELF = 55
     OBJ_WEAPRACK = 56
     OBJ_BARREL = 57
     OBJ_BARRELEX = 58
     OBJ_SHRINEL = 59
     OBJ_SHRINER = 60
+    OBJ_SKELBOOK = 61
+    OBJ_BOOKCASEL = 62
+    OBJ_BOOKCASER = 63
+    OBJ_BOOKSTAND = 64
+    OBJ_BOOKCANDLE = 65
+    OBJ_BLOODFTN = 66
     OBJ_TCHEST1 = 68
     OBJ_TCHEST2 = 69
     OBJ_TCHEST3 = 70
     OBJ_L3LDOOR = 74
     OBJ_L3RDOOR = 75
+    OBJ_PURIFYINGFTN = 76
     OBJ_ARMORSTAND = 77
     OBJ_ARMORSTANDN = 78
     OBJ_GOATSHRINE = 79
     OBJ_CAULDRON = 80
+    OBJ_MURKYFTN = 81
+    OBJ_TEARFTN = 82
     OBJ_SWITCHSKL = 82
+    OBJ_STORYBOOK = 86
+    OBJ_STEELTOME = 88
     OBJ_WEAPONRACK = 92
     OBJ_WEAPONRACKN = 93
+    OBJ_BOOKSHELFR = 98
     OBJ_POD = 99
     OBJ_PODEX = 100
     OBJ_URN = 101
     OBJ_URNEX = 102
+    OBJ_L5BOOKS = 103
     OBJ_L5LDOOR = 105
     OBJ_L5RDOOR = 106
+    OBJ_L5SARC = 108
 
 
 SHRINE_OBJECT_IDS: frozenset[int] = frozenset(
@@ -559,6 +609,35 @@ SHRINE_OBJECT_IDS: frozenset[int] = frozenset(
         ObjectId.OBJ_SHRINER,
         ObjectId.OBJ_GOATSHRINE,
         ObjectId.OBJ_CAULDRON,
+    }
+)
+FOUNTAIN_OBJECT_IDS: frozenset[int] = frozenset(
+    {
+        ObjectId.OBJ_BLOODFTN,
+        ObjectId.OBJ_PURIFYINGFTN,
+    }
+)
+BOOK_OBJECT_IDS: frozenset[int] = frozenset(
+    {
+        ObjectId.OBJ_BOOK2L,
+        ObjectId.OBJ_BOOK2R,
+        ObjectId.OBJ_BOOKSHELF,
+        ObjectId.OBJ_SKELBOOK,
+        ObjectId.OBJ_BOOKCASEL,
+        ObjectId.OBJ_BOOKCASER,
+        ObjectId.OBJ_BOOKSTAND,
+        ObjectId.OBJ_BOOKCANDLE,
+        ObjectId.OBJ_STORYBOOK,
+        ObjectId.OBJ_STEELTOME,
+        ObjectId.OBJ_BOOKSHELFR,
+        ObjectId.OBJ_L5BOOKS,
+    }
+)
+TRAPPABLE_CONTAINER_OBJECT_IDS: frozenset[int] = frozenset(
+    {
+        ObjectId.OBJ_TCHEST1,
+        ObjectId.OBJ_TCHEST2,
+        ObjectId.OBJ_TCHEST3,
     }
 )
 LOOT_CONTAINER_OBJECT_IDS: frozenset[int] = frozenset(

@@ -24,8 +24,11 @@ from dait.constants import (
     DEFAULT_STALL_MAX_SECONDS,
     DEFAULT_STALL_MAX_TICKS,
     EXPECTED_ENGINE_NAME,
+    CompetitionTrack,
     HeroClass,
 )
+from dait.llm.bridge import DirectPlayHTTPBridge, fetch_bridge_state, send_bridge_action
+from dait.llm.controller import DirectPlayController
 from dait.simulator.dapi_sim import (
     SCENARIO_NAMES,
     SyntheticDAPIServer,
@@ -59,6 +62,13 @@ def main() -> None:
     help="Rule enforcement strictness.",
 )
 @click.option(
+    "--track",
+    type=click.Choice(["expert", "llm"]),
+    default="expert",
+    show_default=True,
+    help="Competition track (`llm` = Track A Direct LLM Play, `expert` = Track B Expert Systems/RL).",
+)
+@click.option(
     "--simulator",
     is_flag=True,
     help="Flag run as DAIT-Simulator (unofficial; excluded from Official leaderboard).",
@@ -70,10 +80,10 @@ def main() -> None:
 @click.option("--config-ini", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Official diablo.ini file to validate against Rule #11 & SHA-256 attest.")
 @click.option("--server-tps", type=int, default=None, help="Server-injected DevilutionX tick rate in [1..255] TPS (client SetFPS remains blocked).")
 @click.option("--tick-stride", type=int, default=1, show_default=True, help="Forward 1 of N ordinary ticks to agent (interrupts early on HP loss, new monster, or floor change).")
-@click.option("--stall-max-seconds", type=float, default=DEFAULT_STALL_MAX_SECONDS, show_default=True, help="Anti-stall wall timeout (0 disables).")
+@click.option("--stall-max-seconds", type=float, default=None, help="Anti-stall wall timeout (0 disables; defaults to track preset).")
 @click.option("--stall-max-ticks", type=int, default=DEFAULT_STALL_MAX_TICKS, show_default=True, help="Anti-stall tick timeout (0 disables).")
-@click.option("--max-run-wall-seconds", type=float, default=DEFAULT_MAX_RUN_WALL_SECONDS, show_default=True, help="Max total run wall duration in seconds (0 disables).")
-@click.option("--max-think-time-seconds", type=float, default=DEFAULT_MAX_THINK_TIME_SECONDS, show_default=True, help="Cumulative agent socket wait think-time bank in seconds (0 disables).")
+@click.option("--max-run-wall-seconds", type=float, default=None, help="Max total run wall duration in seconds (0 disables; defaults to track preset).")
+@click.option("--max-think-time-seconds", type=float, default=None, help="Cumulative agent socket wait think-time bank in seconds (0 disables; defaults to track preset).")
 @click.option("--max-town-window-ticks", type=int, default=DEFAULT_MAX_TOWN_WINDOW_TICKS, show_default=True, help="Per-town-window tick cap (0 disables).")
 @click.option("--capture-display", default=None, help="Optional Xvfb DISPLAY (e.g. :98) to capture via live /dev/shm ffmpeg ring buffer.")
 @click.option("--capture-format", type=click.Choice(["webm", "mp4"]), default="webm", show_default=True, help="Death clip video container format.")
@@ -93,6 +103,7 @@ def proxy(
     agent_version: str,
     engine_name: str,
     mode: str,
+    track: str,
     simulator: bool,
     strict_dq_commands: bool,
     single_run: bool,
@@ -101,10 +112,10 @@ def proxy(
     config_ini: Path | None,
     server_tps: int | None,
     tick_stride: int,
-    stall_max_seconds: float,
+    stall_max_seconds: float | None,
     stall_max_ticks: int,
-    max_run_wall_seconds: float,
-    max_think_time_seconds: float,
+    max_run_wall_seconds: float | None,
+    max_think_time_seconds: float | None,
     max_town_window_ticks: int,
     capture_display: str | None,
     capture_format: str,
@@ -127,6 +138,7 @@ def proxy(
         agent_version=agent_version,
         engine_name=engine_name,
         mode=EnforcementMode(mode),
+        track=track,
         strict_dq_on_command_violation=strict_dq_commands,
         is_simulator=simulator,
         engine_binary_path=engine_binary,
@@ -148,13 +160,14 @@ def proxy(
     )
 
     sim_tag = " [SIMULATOR — UNOFFICIAL]" if ev_proxy.is_simulator else ""
+    track_tag = " [TRACK A: DIRECT LLM]" if ev_proxy.track == CompetitionTrack.LLM.value else " [TRACK B: EXPERT]"
     if single_run:
-        click.echo(f"DAIT Ironman Evaluator{sim_tag} listening on {listen_host}:{listen_port} (single-run mode)...")
+        click.echo(f"DAIT Ironman Evaluator{track_tag}{sim_tag} listening on {listen_host}:{listen_port} (single-run mode)...")
         res = asyncio.run(ev_proxy.serve_one_run())
         att_short = res.attestation.attestation_sha256[:12] if (res.attestation and res.attestation.attestation_sha256) else "none"
         tp = res.timing_profile or {}
         click.echo(
-            f"Run {res.run_id} finished{sim_tag}: engine={res.engine_name} status={res.status} "
+            f"Run {res.run_id} finished{track_tag}{sim_tag}: engine={res.engine_name} track={res.track} status={res.status} "
             f"depth={res.max_depth}/48 clvl={res.final_level} xp={res.final_xp:,} "
             f"CAH={res.autopsy_report.credit_assignment_horizon} "
             f"cause={res.autopsy_report.proximate_cause} "
@@ -166,7 +179,7 @@ def proxy(
         if res.death_clip_path is not None:
             click.echo(f"Death clip saved -> {res.death_clip_path} (sha256={res.death_clip_sha256[:12]})")
     else:
-        click.echo(f"DAIT Ironman Evaluator{sim_tag} listening on {listen_host}:{listen_port} -> engine {engine_host}:{engine_port}")
+        click.echo(f"DAIT Ironman Evaluator{track_tag}{sim_tag} listening on {listen_host}:{listen_port} -> engine {engine_host}:{engine_port}")
         asyncio.run(ev_proxy.serve_forever())
 
 
@@ -310,6 +323,13 @@ def autopsy(
     show_default=True,
     help="Filter leaderboard by hero class (`all`, `warrior`, `rogue`, `sorcerer`).",
 )
+@click.option(
+    "--track",
+    type=click.Choice(["all", "llm", "expert"]),
+    default="all",
+    show_default=True,
+    help="Filter leaderboard by track (`llm` = Track A Direct LLM, `expert` = Track B Expert Systems, or `all`).",
+)
 @click.option("--verify", is_flag=True, help="Verify cryptographic SHA-256 receipt hash chain.")
 @click.option("--html", "html_out", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Export leaderboard HTML.")
 @click.option(
@@ -322,6 +342,7 @@ def leaderboard(
     db_path: str,
     mode: str,
     hero_class: str,
+    track: str,
     verify: bool,
     html_out: Path | None,
     embed_clips: bool,
@@ -332,7 +353,8 @@ def leaderboard(
     store = LedgerStore(db_path)
     mode_filter = None if mode == "all" else mode
     class_filter = None if hero_class.lower() == "all" else hero_class
-    entries = store.get_leaderboard(mode=mode_filter, hero_class=class_filter)
+    track_filter = None if track == "all" else track
+    entries = store.get_leaderboard(mode=mode_filter, hero_class=class_filter, track=track_filter)
     chain_ok, errs = store.verify_chain()
 
     mode_banner = {
@@ -340,13 +362,18 @@ def leaderboard(
         "simulator": "Simulator Practice (Unofficial)",
         "all": "All Runs (Official + Unofficial Simulator)",
     }.get(mode, mode)
-    click.echo(f"DAIT Class Leaderboard [{mode_banner}] (Best Depth Reached | Crowns | XP Tiebreaker)")
-    click.echo("-" * 92)
-    click.echo(f"{'Rank':<5} {'Agent':<28} {'Class':<10} {'Depth':>7} {'Crowns':<8} {'Best XP':>10} {'Runs':>5}")
+    track_banner = {
+        "llm": "Track A: Direct LLM",
+        "expert": "Track B: Expert Systems",
+        "all": "All Tracks",
+    }.get(track, track)
+    click.echo(f"DAIT Class Leaderboard [{mode_banner} | {track_banner}] (Best Depth Reached | Crowns | XP Tiebreaker)")
+    click.echo("-" * 102)
+    click.echo(f"{'Rank':<5} {'Agent':<26} {'Track':<8} {'Class':<10} {'Depth':>7} {'Crowns':<8} {'Best XP':>10} {'Runs':>5}")
     for e in entries:
         crowns = format_crowns(e.crowns)
         click.echo(
-            f"#{e.rank:<4} {e.agent_id:<28} {e.hero_class:<10} "
+            f"#{e.rank:<4} {e.agent_id:<26} {e.track:<8} {e.hero_class:<10} "
             f"{f'L{e.best_depth}/48':>7} {crowns:<8} {e.best_xp:>10,} {e.total_runs:>5}"
         )
 
@@ -360,7 +387,7 @@ def leaderboard(
             raise SystemExit(1)
 
     if html_out is not None:
-        recent = store.list_runs(mode=mode_filter)
+        recent = store.list_runs(mode=mode_filter, track=track_filter)
         if class_filter is not None:
             recent = [r for r in recent if r.hero_class.lower() == class_filter.lower()]
         html_out.parent.mkdir(parents=True, exist_ok=True)
@@ -369,7 +396,7 @@ def leaderboard(
                 entries,
                 chain_valid=chain_ok,
                 recent_runs=recent,
-                mode_label=mode_banner,
+                mode_label=f"{mode_banner} — {track_banner}",
                 output_dir=html_out.parent,
                 embed_clips=embed_clips,
             ),
@@ -391,7 +418,7 @@ def leaderboard(
 )
 @click.option("--max-ticks", default=2500, type=int, show_default=True, help="Max simulation ticks.")
 @click.option("--inject-leaks", is_flag=True, help="Inject synthetic Fog-of-War leaks to test Sanitizer.")
-@click.option("--realistic", is_flag=True, help="Simulate realistic DevilutionX multi-tick animations, Cathedral L1-L4, and Tristram.")
+@click.option("--realistic/--fast", default=True, show_default=True, help="Realistic DevilutionX multi-tick animations, Cathedral L1-L4, and Tristram.")
 def sim_server(
     seed: int,
     host: str,
@@ -516,6 +543,495 @@ def replay_inspect(
             floor=floor,
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Distinct Track A (Direct LLM) & Track B (Expert Systems) Pathways
+# ---------------------------------------------------------------------------
+
+
+@main.command("play-llm")
+@click.option(
+    "--backend",
+    type=click.Choice(["sim", "devilutionx"]),
+    default="sim",
+    show_default=True,
+    help="Game backend: `sim` (DAIT Simulator) or `devilutionx` (Official DevilutionX + DAPI).",
+)
+@click.option("--agent-id", default="llm-agent", show_default=True, help="LLM agent identifier recorded in ledger.")
+@click.option("--agent-version", default="0.1.0", show_default=True, help="LLM agent/model version.")
+@click.option("--bridge-host", default="127.0.0.1", show_default=True, help="Local HTTP+JSON bridge bind host.")
+@click.option("--bridge-port", default=8765, type=int, show_default=True, help="Local HTTP+JSON bridge bind port.")
+@click.option("--ledger", "ledger_path", default="dait_ledger.sqlite", show_default=True, help="SQLite ledger path.")
+@click.option("--out", "artifacts_root", default="runs", show_default=True, help="Output directory for run artifacts.")
+# Simulator-only options
+@click.option("--seed", default=101, type=int, show_default=True, help="[sim] Procedural dungeon seed.")
+@click.option(
+    "--hero-class",
+    type=click.Choice(["warrior", "rogue", "sorcerer"]),
+    default="warrior",
+    show_default=True,
+    help="[sim] Starting Ironman class.",
+)
+@click.option("--max-ticks", default=15000, type=int, show_default=True, help="[sim] Max simulation ticks.")
+@click.option("--realistic/--fast", default=True, show_default=True, help="[sim] Realistic DevilutionX multi-tick physics.")
+# DevilutionX-only options
+@click.option("--engine-host", default="127.0.0.1", show_default=True, help="[devilutionx] DevilutionX DAPI host.")
+@click.option("--engine-port", default=1025, type=int, show_default=True, help="[devilutionx] DevilutionX DAPI port (0 = UDP auto-discover).")
+@click.option("--engine-binary", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="[devilutionx] Rule #11 binary attestation.")
+@click.option("--diabdat-mpq", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="[devilutionx] Rule #11 MPQ attestation.")
+@click.option("--config-ini", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="[devilutionx] Rule #11 diablo.ini attestation.")
+@click.option("--server-tps", type=int, default=None, help="[devilutionx] Optional server-injected tick rate [1..255].")
+@click.option("--tick-stride", type=int, default=1, show_default=True, help="Forward 1 of N ordinary ticks (early-interrupts on events).")
+def play_llm(
+    backend: str,
+    agent_id: str,
+    agent_version: str,
+    bridge_host: str,
+    bridge_port: int,
+    ledger_path: str,
+    artifacts_root: str,
+    seed: int,
+    hero_class: str,
+    max_ticks: int,
+    realistic: bool,
+    engine_host: str,
+    engine_port: int,
+    engine_binary: Path | None,
+    diabdat_mpq: Path | None,
+    config_ini: Path | None,
+    server_tps: int | None,
+    tick_stride: int,
+) -> None:
+    """[Track A] Launch a Direct LLM Play session over HTTP+JSON for Simulator or DevilutionX."""
+    class_map = {
+        "warrior": HeroClass.WARRIOR,
+        "rogue": HeroClass.ROGUE,
+        "sorcerer": HeroClass.SORCERER,
+    }
+    is_sim = backend == "sim"
+
+    async def _run() -> None:
+        sim_srv: InteractiveDAPIServer | None = None
+        if is_sim:
+            sim_srv = InteractiveDAPIServer(
+                seed=seed,
+                hero_class=class_map[hero_class],
+                host="127.0.0.1",
+                port=0,
+                max_ticks=max_ticks,
+                realistic=realistic,
+            )
+            upstream_host = "127.0.0.1"
+            upstream_port: int | None = await sim_srv.start()
+        else:
+            upstream_host = engine_host
+            upstream_port = None if engine_port == 0 else engine_port
+
+        ev_proxy = IronmanEvaluatorProxy(
+            engine_host=upstream_host,
+            engine_port=upstream_port,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            ledger_path=ledger_path,
+            artifacts_root=artifacts_root,
+            agent_id=agent_id,
+            agent_version=agent_version,
+            mode=EnforcementMode.SIMULATOR if is_sim else EnforcementMode.OFFICIAL,
+            track=CompetitionTrack.LLM,
+            is_simulator=is_sim,
+            engine_binary_path=engine_binary,
+            diabdat_mpq_path=diabdat_mpq,
+            config_ini_path=config_ini,
+            server_tps=server_tps,
+            tick_stride=tick_stride,
+        )
+
+        proxy_task = asyncio.create_task(ev_proxy.serve_one_run())
+        while ev_proxy.bound_port == 0:
+            if proxy_task.done():
+                await proxy_task
+            await asyncio.sleep(0.01)
+
+        controller = DirectPlayController(host="127.0.0.1", port=ev_proxy.bound_port)
+        bridge = DirectPlayHTTPBridge(
+            controller,
+            host=bridge_host,
+            port=bridge_port,
+            backend_label="simulator" if is_sim else "devilutionx",
+        )
+        try:
+            init_obs = await controller.connect()
+            bport = await bridge.start()
+            tag = "[SIMULATOR — UNOFFICIAL]" if is_sim else "[Official DevilutionX]"
+            click.echo(f"DAIT Track A (Direct LLM Play) {tag} READY")
+            click.echo(f"  HTTP Bridge : http://{bridge_host}:{bport}  (GET /state, POST /action, POST /quit)")
+            click.echo(f"  CLI Client  : dait llm-cmd --url http://{bridge_host}:{bport} status")
+            click.echo("-" * 78)
+            click.echo(init_obs.get("text", ""))
+            click.echo("-" * 78)
+
+            # Wait until either the run ends (death / quit) or proxy finishes
+            done_waiter = asyncio.create_task(bridge.shutdown_event.wait())
+            await asyncio.wait({done_waiter, proxy_task}, return_when=asyncio.FIRST_COMPLETED)
+            done_waiter.cancel()
+        finally:
+            await bridge.stop()
+            await controller.close()
+            if not proxy_task.done():
+                try:
+                    await asyncio.wait_for(proxy_task, timeout=10.0)
+                except asyncio.TimeoutError:
+                    proxy_task.cancel()
+            if sim_srv is not None:
+                await sim_srv.stop()
+
+        if proxy_task.done() and not proxy_task.cancelled():
+            res = proxy_task.result()
+            click.echo(
+                f"Track A Run {res.run_id} finished: engine={res.engine_name} track={res.track} "
+                f"status={res.status} depth={res.max_depth}/48 clvl={res.final_level} xp={res.final_xp:,} "
+                f"cause={res.autopsy_report.proximate_cause} artifacts={res.artifacts_dir}"
+            )
+
+    asyncio.run(_run())
+
+
+@main.group("llm-cmd")
+@click.option("--url", default="http://127.0.0.1:8765", show_default=True, help="URL of running `dait play-llm` bridge.")
+@click.option("--json", "as_json", is_flag=True, help="Print raw JSON observation instead of formatted text.")
+@click.pass_context
+def llm_cmd(ctx: click.Context, url: str, as_json: bool) -> None:
+    """[Track A] Send primitive commands to a running `dait play-llm` session."""
+    ctx.ensure_object(dict)
+    ctx.obj["url"] = url
+    ctx.obj["as_json"] = as_json
+
+
+def _emit_llm_obs(ctx: click.Context, obs: dict) -> None:
+    if ctx.obj.get("as_json"):
+        click.echo(json.dumps(obs, indent=2))
+    elif not obs.get("ok", True):
+        click.echo(f"ERROR: {obs.get('error', 'unknown error')}", err=True)
+        raise SystemExit(1)
+    else:
+        click.echo(obs.get("text", ""))
+
+
+@llm_cmd.command("status")
+@click.pass_context
+def llm_status(ctx: click.Context) -> None:
+    """Fetch current sanitized ASCII map & hero state."""
+    _emit_llm_obs(ctx, fetch_bridge_state(ctx.obj["url"]))
+
+
+@llm_cmd.command("move")
+@click.argument("x", type=int)
+@click.argument("y", type=int)
+@click.option("--ticks", default=120, type=int, show_default=True)
+@click.option("--force", is_flag=True, help="Ignore HP-drop / new-monster interrupts (for retreating out of melee).")
+@click.pass_context
+def llm_move(ctx: click.Context, x: int, y: int, ticks: int, force: bool) -> None:
+    """Walk toward tile (X, Y)."""
+    _emit_llm_obs(ctx, send_bridge_action("move", {"x": x, "y": y, "ticks": ticks, "force": force}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("attack")
+@click.argument("idx", type=int)
+@click.option("--ticks", default=100, type=int, show_default=True)
+@click.option("--stop-hp-pct", default=0.35, type=float, show_default=True)
+@click.pass_context
+def llm_attack(ctx: click.Context, idx: int, ticks: int, stop_hp_pct: float) -> None:
+    """Melee-attack monster IDX."""
+    _emit_llm_obs(
+        ctx,
+        send_bridge_action("attack", {"idx": idx, "ticks": ticks, "stop_hp_pct": stop_hp_pct}, url=ctx.obj["url"]),
+    )
+
+
+@llm_cmd.command("operate")
+@click.argument("obj_idx", type=int)
+@click.option("--ticks", default=45, type=int, show_default=True)
+@click.pass_context
+def llm_operate(ctx: click.Context, obj_idx: int, ticks: int) -> None:
+    """Operate a door, chest, shrine, or bookshelf."""
+    _emit_llm_obs(ctx, send_bridge_action("operate", {"obj_idx": obj_idx, "ticks": ticks}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("get")
+@click.argument("item_id", type=int)
+@click.option("--ticks", default=45, type=int, show_default=True)
+@click.pass_context
+def llm_get(ctx: click.Context, item_id: int, ticks: int) -> None:
+    """Pick up ground item ITEM_ID."""
+    _emit_llm_obs(ctx, send_bridge_action("get", {"item_id": item_id, "ticks": ticks}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("use-belt")
+@click.argument("slot", type=int)
+@click.pass_context
+def llm_use_belt(ctx: click.Context, slot: int) -> None:
+    """Drink/use belt slot SLOT (0..7)."""
+    _emit_llm_obs(ctx, send_bridge_action("use-belt", {"slot": slot}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("use-item")
+@click.argument("item_id", type=int)
+@click.pass_context
+def llm_use_item(ctx: click.Context, item_id: int) -> None:
+    """Use inventory item ITEM_ID (potion, scroll, book)."""
+    _emit_llm_obs(ctx, send_bridge_action("use-item", {"item_id": item_id}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("equip")
+@click.argument("item_id", type=int)
+@click.argument("slot", type=click.Choice(["HEAD", "RING_L", "RING_R", "AMULET", "HAND_L", "HAND_R", "BODY"], case_sensitive=False))
+@click.pass_context
+def llm_equip(ctx: click.Context, item_id: int, slot: str) -> None:
+    """Equip pack item ITEM_ID into body slot SLOT."""
+    _emit_llm_obs(ctx, send_bridge_action("equip", {"item_id": item_id, "slot": slot.upper()}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("drop")
+@click.argument("item_id", type=int)
+@click.pass_context
+def llm_drop(ctx: click.Context, item_id: int) -> None:
+    """Drop item ITEM_ID onto the dungeon floor."""
+    _emit_llm_obs(ctx, send_bridge_action("drop", {"item_id": item_id}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("identify")
+@click.argument("item_id", type=int)
+@click.pass_context
+def llm_identify(ctx: click.Context, item_id: int) -> None:
+    """Identify item ITEM_ID using a Scroll of Identify."""
+    _emit_llm_obs(ctx, send_bridge_action("identify", {"item_id": item_id}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("repair")
+@click.argument("item_id", type=int)
+@click.pass_context
+def llm_repair(ctx: click.Context, item_id: int) -> None:
+    """Use Warrior Repair skill on ITEM_ID."""
+    _emit_llm_obs(ctx, send_bridge_action("repair", {"item_id": item_id}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("recharge")
+@click.argument("item_id", type=int)
+@click.pass_context
+def llm_recharge(ctx: click.Context, item_id: int) -> None:
+    """Use Sorcerer Staff Recharge skill on ITEM_ID."""
+    _emit_llm_obs(ctx, send_bridge_action("recharge", {"item_id": item_id}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("stat")
+@click.argument("which", type=click.Choice(["str", "mag", "dex", "vit"], case_sensitive=False))
+@click.argument("count_arg", required=False, type=int)
+@click.option("--count", default=None, type=int, help="Number of points to allocate (default 1).")
+@click.pass_context
+def llm_stat(ctx: click.Context, which: str, count_arg: int | None, count: int | None) -> None:
+    """Allocate level-up stat point(s)."""
+    n = count if count is not None else (count_arg if count_arg is not None else 1)
+    _emit_llm_obs(ctx, send_bridge_action("stat", {"which": which.lower(), "count": n}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("cast-monster")
+@click.argument("spell")
+@click.argument("idx", type=int)
+@click.option("--spell-type", default=1, type=int, show_default=True)
+@click.pass_context
+def llm_cast_monster(ctx: click.Context, spell: str, idx: int, spell_type: int) -> None:
+    """Cast SPELL (name or ID) on monster IDX."""
+    _emit_llm_obs(
+        ctx,
+        send_bridge_action("cast-monster", {"spell": spell, "idx": idx, "spell_type": spell_type}, url=ctx.obj["url"]),
+    )
+
+
+@llm_cmd.command("cast-xy")
+@click.argument("spell")
+@click.argument("x", type=int)
+@click.argument("y", type=int)
+@click.option("--spell-type", default=1, type=int, show_default=True)
+@click.pass_context
+def llm_cast_xy(ctx: click.Context, spell: str, x: int, y: int, spell_type: int) -> None:
+    """Cast SPELL (name or ID) at tile (X, Y)."""
+    _emit_llm_obs(
+        ctx,
+        send_bridge_action("cast-xy", {"spell": spell, "x": x, "y": y, "spell_type": spell_type}, url=ctx.obj["url"]),
+    )
+
+
+@llm_cmd.command("wait")
+@click.argument("ticks_arg", required=False, type=int)
+@click.option("--ticks", default=None, type=int, help="Ticks to wait (default 10).")
+@click.pass_context
+def llm_wait(ctx: click.Context, ticks_arg: int | None, ticks: int | None) -> None:
+    """Wait N ticks (interrupts on HP loss, new monster, or melee approach)."""
+    n = ticks if ticks is not None else (ticks_arg if ticks_arg is not None else 10)
+    _emit_llm_obs(ctx, send_bridge_action("wait", {"ticks": n}, url=ctx.obj["url"]))
+
+
+@llm_cmd.command("quit")
+@click.pass_context
+def llm_quit(ctx: click.Context) -> None:
+    """Quit and finalize the active Track A session."""
+    _emit_llm_obs(ctx, send_bridge_action("quit", {}, url=ctx.obj["url"]))
+
+
+@main.command("play-expert")
+@click.option(
+    "--backend",
+    type=click.Choice(["sim", "devilutionx"]),
+    default="sim",
+    show_default=True,
+    help="Game backend: `sim` (DAIT Simulator) or `devilutionx` (Official DevilutionX + DAPI).",
+)
+@click.option(
+    "--bot",
+    "bot_spec",
+    default=None,
+    help="Optional async bot runner `module:callable` (e.g. `examples.ironman_bot.run_bot:run_bot_async`). If omitted, listens on --listen-port for an external bot.",
+)
+@click.option("--agent-id", default="expert-bot", show_default=True, help="Bot identifier recorded in ledger.")
+@click.option("--agent-version", default="0.1.0", show_default=True, help="Bot version.")
+@click.option("--listen-host", default="127.0.0.1", show_default=True, help="Proxy listen host.")
+@click.option("--listen-port", default=1026, type=int, show_default=True, help="Proxy listen TCP port (0 = ephemeral when --bot is provided).")
+@click.option("--ledger", "ledger_path", default="dait_ledger.sqlite", show_default=True, help="SQLite ledger path.")
+@click.option("--out", "artifacts_root", default="runs", show_default=True, help="Output directory for run artifacts.")
+# Simulator-only options
+@click.option("--seed", default=101, type=int, show_default=True, help="[sim] Procedural dungeon seed.")
+@click.option(
+    "--hero-class",
+    type=click.Choice(["warrior", "rogue", "sorcerer"]),
+    default="warrior",
+    show_default=True,
+    help="[sim] Starting Ironman class.",
+)
+@click.option("--max-ticks", default=15000, type=int, show_default=True, help="[sim] Max simulation ticks.")
+@click.option("--realistic/--fast", default=True, show_default=True, help="[sim] Realistic DevilutionX multi-tick physics.")
+# DevilutionX-only options
+@click.option("--engine-host", default="127.0.0.1", show_default=True, help="[devilutionx] DevilutionX DAPI host.")
+@click.option("--engine-port", default=1025, type=int, show_default=True, help="[devilutionx] DevilutionX DAPI port (0 = UDP auto-discover).")
+@click.option("--engine-binary", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="[devilutionx] Rule #11 binary attestation.")
+@click.option("--diabdat-mpq", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="[devilutionx] Rule #11 MPQ attestation.")
+@click.option("--config-ini", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="[devilutionx] Rule #11 diablo.ini attestation.")
+@click.option("--server-tps", type=int, default=None, help="[devilutionx] Optional server-injected tick rate [1..255].")
+@click.option("--tick-stride", type=int, default=1, show_default=True, help="Forward 1 of N ordinary ticks.")
+@click.option("--verbose", is_flag=True, help="Pass verbose=True to --bot runner when supported.")
+def play_expert(
+    backend: str,
+    bot_spec: str | None,
+    agent_id: str,
+    agent_version: str,
+    listen_host: str,
+    listen_port: int,
+    ledger_path: str,
+    artifacts_root: str,
+    seed: int,
+    hero_class: str,
+    max_ticks: int,
+    realistic: bool,
+    engine_host: str,
+    engine_port: int,
+    engine_binary: Path | None,
+    diabdat_mpq: Path | None,
+    config_ini: Path | None,
+    server_tps: int | None,
+    tick_stride: int,
+    verbose: bool,
+) -> None:
+    """[Track B] Launch an Expert System / RL / Hybrid Bot run for Simulator or DevilutionX."""
+    import importlib
+    import inspect
+
+    class_map = {
+        "warrior": HeroClass.WARRIOR,
+        "rogue": HeroClass.ROGUE,
+        "sorcerer": HeroClass.SORCERER,
+    }
+    is_sim = backend == "sim"
+    bot_fn = None
+    if bot_spec:
+        if ":" not in bot_spec:
+            raise click.BadParameter("Expected `module.path:callable_name`", param_hint="--bot")
+        import sys
+
+        cwd_str = str(Path.cwd())
+        if cwd_str not in sys.path:
+            sys.path.insert(0, cwd_str)
+        mod_name, fn_name = bot_spec.split(":", 1)
+        mod = importlib.import_module(mod_name)
+        bot_fn = getattr(mod, fn_name)
+
+    async def _run() -> None:
+        sim_srv: InteractiveDAPIServer | None = None
+        if is_sim:
+            sim_srv = InteractiveDAPIServer(
+                seed=seed,
+                hero_class=class_map[hero_class],
+                host="127.0.0.1",
+                port=0,
+                max_ticks=max_ticks,
+                realistic=realistic,
+            )
+            upstream_host = "127.0.0.1"
+            upstream_port: int | None = await sim_srv.start()
+        else:
+            upstream_host = engine_host
+            upstream_port = None if engine_port == 0 else engine_port
+
+        effective_listen_port = 0 if (bot_fn is not None and listen_port == 1026) else listen_port
+        ev_proxy = IronmanEvaluatorProxy(
+            engine_host=upstream_host,
+            engine_port=upstream_port,
+            listen_host=listen_host,
+            listen_port=effective_listen_port,
+            ledger_path=ledger_path,
+            artifacts_root=artifacts_root,
+            agent_id=agent_id,
+            agent_version=agent_version,
+            mode=EnforcementMode.SIMULATOR if is_sim else EnforcementMode.OFFICIAL,
+            track=CompetitionTrack.EXPERT,
+            is_simulator=is_sim,
+            engine_binary_path=engine_binary,
+            diabdat_mpq_path=diabdat_mpq,
+            config_ini_path=config_ini,
+            server_tps=server_tps,
+            tick_stride=tick_stride,
+        )
+
+        proxy_task = asyncio.create_task(ev_proxy.serve_one_run())
+        while ev_proxy.bound_port == 0:
+            if proxy_task.done():
+                await proxy_task
+            await asyncio.sleep(0.01)
+
+        tag = "[SIMULATOR — UNOFFICIAL]" if is_sim else "[Official DevilutionX]"
+        click.echo(f"DAIT Track B (Expert Systems) {tag} listening on {listen_host}:{ev_proxy.bound_port}")
+        try:
+            if bot_fn is not None:
+                sig = inspect.signature(bot_fn)
+                kwargs: dict = {"host": listen_host, "port": ev_proxy.bound_port}
+                if "max_ticks" in sig.parameters:
+                    kwargs["max_ticks"] = max_ticks
+                if "devilutionx" in sig.parameters:
+                    kwargs["devilutionx"] = (not is_sim) or realistic
+                if "verbose" in sig.parameters:
+                    kwargs["verbose"] = verbose
+                await bot_fn(**kwargs)
+            res = await proxy_task
+        finally:
+            if sim_srv is not None:
+                await sim_srv.stop()
+
+        click.echo(
+            f"Track B Run {res.run_id} finished: engine={res.engine_name} track={res.track} "
+            f"status={res.status} depth={res.max_depth}/48 clvl={res.final_level} xp={res.final_xp:,} "
+            f"cause={res.autopsy_report.proximate_cause} artifacts={res.artifacts_dir}"
+        )
+
+    asyncio.run(_run())
 
 
 if __name__ == "__main__":

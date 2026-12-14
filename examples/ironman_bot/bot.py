@@ -9,21 +9,29 @@ from __future__ import annotations
 from collections import deque
 
 from dait.constants import (
+    DUR_INDESTRUCTIBLE,
     CursorId,
     EquipSlot,
     HeroClass,
     ItemType,
     MonsterMode,
+    ObjectId,
     PlayerMode,
     ShrineType,
+    SpellID,
+    SpellType,
+    TRAPPABLE_CONTAINER_OBJECT_IDS,
     raw_to_display_hp,
 )
 from dait.proto import command_pb2, game_pb2
 from dait.sdk import (
     cmd_cancel_qtext,
+    cmd_cast_xy,
     cmd_clear_cursor,
+    cmd_disarm_trap,
     cmd_move,
     cmd_operate_object,
+    cmd_set_spell,
     cmd_toggle_inventory,
 )
 from examples.ironman_bot.combat import TacticalCombatController
@@ -59,6 +67,7 @@ class IronmanExampleBot:
         self._door_pos_by_idx: dict[int, tuple[int, int]] = {}
         self._active_mem = None
         self._leoric_slain_floors: set[tuple[int, int]] = set()
+        self._leoric_skipped_floors: set[tuple[int, int]] = set()
         self._watchdog_floor_key: tuple[int, int] | None = None
         self._watchdog_xp: int = 0
         self._watchdog_seen: int = 0
@@ -68,6 +77,14 @@ class IronmanExampleBot:
         self._kickout_frontier_ticks: int = 0
         self._committed_frontier: tuple[int, int] | None = None
         self._committed_frontier_ticks: int = 0
+        self._pending_disarm_obj: tuple[int, tuple[int, int]] | None = None
+        self._disarmed_containers: set[tuple[int, int]] = set()
+        self._disarm_attempts: dict[tuple[int, int], int] = {}
+        self._fountain_clicks: dict[tuple[int, int], int] = {}
+        self._container_attempts: dict[tuple[int, int], int] = {}
+        self._butcher_skipped_floors: set[tuple[int, int]] = set()
+        self._butcher_pos_by_floor: dict[tuple[int, int], tuple[int, int]] = {}
+        self._door_peek_stepback: tuple[tuple[int, int], int] | None = None
 
     def _cmd_signature(self, cmd: command_pb2.Command) -> tuple | None:
         kind = cmd.WhichOneof("command")
@@ -80,6 +97,65 @@ class IronmanExampleBot:
         if kind == "getItem":
             return ("getItem", int(cmd.getItem.ID))
         return None
+
+    def _has_strength_for_butcher(
+        self,
+        frame: game_pb2.FrameUpdate,
+        p,
+        items_by_id: dict[int, object],
+    ) -> bool:
+        heals = self.resources.count_healing_potions(frame)
+        has_heal_spell = bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
+        lh_id = p.InvBody[EquipSlot.LEFTHAND] if len(p.InvBody) > EquipSlot.LEFTHAND else -1
+        lh = items_by_id.get(lh_id)
+        if p._pClass == HeroClass.WARRIOR:
+            return (p._pLevel >= 5 or (p._pArmorClass >= 24 and raw_to_display_hp(p._pMaxHP) >= 78)) and (
+                heals >= 5 or (has_heal_spell and heals >= 3)
+            )
+        if p._pClass == HeroClass.ROGUE:
+            has_real_bow = lh is not None and lh._itype == ItemType.BOW and int(lh._iMaxDam) >= 8
+            return has_real_bow and p._pLevel >= 5 and p._pArmorClass >= 15 and heals >= 4
+        mana_disp = raw_to_display_hp(p._pMana)
+        has_ms_or_sc = bool(int(p._pMemSpells) & ((1 << (SpellID.MANA_SHIELD - 1)) | (1 << (SpellID.STONE_CURSE - 1))))
+        has_staff_chg = (
+            lh is not None
+            and lh._itype == ItemType.STAFF
+            and int(lh._iSpell) not in {int(SpellID.HEALING), int(SpellID.HEAL_OTHER), 0}
+            and int(lh._iCharges) >= 12
+        )
+        return (
+            (has_ms_or_sc and p._pLevel >= 4 and heals >= 3 and (mana_disp >= 40 or has_staff_chg))
+            or (p._pLevel >= 5 and p._pArmorClass >= 25 and heals >= 5 and (mana_disp >= 45 or has_staff_chg))
+        )
+
+    def _has_strength_for_leoric(
+        self,
+        frame: game_pb2.FrameUpdate,
+        p,
+        items_by_id: dict[int, object],
+    ) -> bool:
+        heals = self.resources.count_healing_potions(frame)
+        lh_id = p.InvBody[EquipSlot.LEFTHAND] if len(p.InvBody) > EquipSlot.LEFTHAND else -1
+        lh = items_by_id.get(lh_id)
+        if p._pClass == HeroClass.SORCERER:
+            has_holy_bolt = bool(int(p._pMemSpells) & (1 << (SpellID.HOLY_BOLT - 1))) or any(
+                iid >= 0
+                and iid in items_by_id
+                and items_by_id[iid]._itype == ItemType.STAFF
+                and int(items_by_id[iid]._iSpell) == int(SpellID.HOLY_BOLT)
+                and int(items_by_id[iid]._iCharges) >= 12
+                for iid in list(p.InvBody) + list(p.InvList)
+            )
+            mana_disp = raw_to_display_hp(p._pMana)
+            return has_holy_bolt and p._pLevel >= 6 and heals >= 3 and mana_disp >= 40
+        if p._pClass == HeroClass.ROGUE:
+            has_real_bow = lh is not None and lh._itype == ItemType.BOW and int(lh._iMaxDam) >= 8
+            return has_real_bow and p._pLevel >= 6 and p._pArmorClass >= 16 and heals >= 4
+        has_good_wep = lh is not None and (
+            (lh._itype == ItemType.MACE and int(lh._iMaxDam) >= 8)
+            or int(lh._iMaxDam) >= 10
+        )
+        return has_good_wep and p._pLevel >= 6 and p._pArmorClass >= 20 and heals >= 4
 
     def _emit_cmd(
         self,
@@ -262,7 +338,12 @@ class IronmanExampleBot:
                             self.combat._ignored_monsters.get(m.index, 0), 150
                         )
                 self._kickout_frontier_ticks = 140
-                if mem.down_stairs is not None and mem.ticks_on_floor >= self.config.quick_descend_ticks:
+                descend_watchdog_ticks = (
+                    self.config.quick_descend_ticks
+                    if diff_now >= 2
+                    else max(self.config.quick_descend_ticks, int(self.config.max_ticks_per_floor * 0.65))
+                )
+                if mem.down_stairs is not None and mem.ticks_on_floor >= descend_watchdog_ticks:
                     self._force_descend_ticks = 220
 
         # 3. Emergency potion / mana epsilon management (runs even while busy)
@@ -291,6 +372,11 @@ class IronmanExampleBot:
                 return [id_cmd] if id_cmd is not None else [cmd_clear_cursor()]
             if frame.cursor == CursorId.CURSOR_DISARM:
                 self._stalled_ticks = 0
+                if self._pending_disarm_obj is not None:
+                    cidx, cpos = self._pending_disarm_obj
+                    self._pending_disarm_obj = None
+                    self._disarmed_containers.add(cpos)
+                    return [cmd_disarm_trap(cidx)]
                 return [cmd_clear_cursor()]
             if (
                 frame.invflag
@@ -339,7 +425,9 @@ class IronmanExampleBot:
                     if self.combat._active_choke_goal is not None or self.combat.is_retreating:
                         return []
                     near_mob = any(
-                        max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 1
+                        m.index not in self.combat._ignored_monsters
+                        and max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1]))
+                        <= (8 if self.combat._last_target_index is None else 1)
                         for m in active_monsters
                     )
                     if not near_mob and (self._tick - self._last_action_tick) < 14:
@@ -372,16 +460,41 @@ class IronmanExampleBot:
         in_immediate_melee = any(
             max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 2 for m in active_monsters
         )
+        near_repair_threat = any(
+            max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 3 for m in active_monsters
+        )
 
-        # 5. Emergency gear repair (<= 3 dur), broken-weapon swap, or staff switch in combat
+        # 5. Emergency gear repair (<= 5 dur), broken-weapon swap, or staff switch in combat
         lh_id = p.InvBody[EquipSlot.LEFTHAND] if len(p.InvBody) > EquipSlot.LEFTHAND else -1
         lh_it = items_by_id.get(lh_id)
         holding_non_sorc_staff = (
             p._pClass != HeroClass.SORCERER and lh_it is not None and lh_it._itype == ItemType.STAFF
         )
-        if in_immediate_melee or ((p._pClass == HeroClass.SORCERER or holding_non_sorc_staff) and bool(active_monsters)):
+        warrior_pre_engage_repair = (
+            p._pClass == HeroClass.WARRIOR
+            and not near_repair_threat
+            and any(
+                (sl < len(p.InvBody) and p.InvBody[sl] >= 0 and p.InvBody[sl] in items_by_id
+                 and items_by_id[p.InvBody[sl]]._iMaxDur not in {0, DUR_INDESTRUCTIBLE}
+                 and items_by_id[p.InvBody[sl]]._iMaxDur > 2
+                 and 0 < items_by_id[p.InvBody[sl]]._iDurability <= 6)
+                for sl in (EquipSlot.LEFTHAND, EquipSlot.RIGHTHAND, EquipSlot.BODY, EquipSlot.HEAD)
+            )
+        )
+        any_broken_def = (
+            not in_immediate_melee
+            and any(
+                sl < len(p.InvBody)
+                and p.InvBody[sl] >= 0
+                and p.InvBody[sl] in items_by_id
+                and items_by_id[p.InvBody[sl]]._iMaxDur not in {0, DUR_INDESTRUCTIBLE}
+                and items_by_id[p.InvBody[sl]]._iDurability <= 0
+                for sl in (EquipSlot.HEAD, EquipSlot.BODY, EquipSlot.RIGHTHAND)
+            )
+        )
+        if in_immediate_melee or warrior_pre_engage_repair or any_broken_def or ((p._pClass == HeroClass.SORCERER or holding_non_sorc_staff) and bool(active_monsters)):
             emerg_eq = self.resources.maybe_maintain_equipment(
-                frame, self.config, in_combat=True, items_by_id=items_by_id, active_monsters=active_monsters
+                frame, self.config, in_combat=(in_immediate_melee or bool(near_repair_threat)), items_by_id=items_by_id, active_monsters=active_monsters
             )
             if emerg_eq is not None:
                 self._stalled_ticks = 0
@@ -426,6 +539,144 @@ class IronmanExampleBot:
             stat_cmd = self.knapsack.maybe_allocate_stat(frame, items_by_id=items_by_id)
             if stat_cmd is not None:
                 return [stat_cmd]
+
+        floor_key_b = (int(frame.gnDifficulty), int(frame.currlevel))
+        butcher_mob = next(
+            (m for m in active_monsters if "butcher" in (m.name or "").lower()),
+            None,
+        )
+        if butcher_mob is not None:
+            bpos = (int(butcher_mob.x), int(butcher_mob.y))
+            self._butcher_pos_by_floor[floor_key_b] = bpos
+        known_bpos = self._butcher_pos_by_floor.get(floor_key_b)
+        if known_bpos is not None:
+            butcher_behind_closed_door = any(
+                dstate == 0 and max(abs(dpos[0] - known_bpos[0]), abs(dpos[1] - known_bpos[1])) <= 10
+                for dpos, (_, dstate) in mem.doors.items()
+            )
+            non_butcher_mobs = [
+                m for m in active_monsters if "butcher" not in (m.name or "").lower()
+            ]
+            outside_butcher_mobs = [
+                m for m in non_butcher_mobs
+                if max(abs(int(m.x) - known_bpos[0]), abs(int(m.y) - known_bpos[1])) > 10
+            ]
+            outside_butcher_frontiers = [
+                ft for ft in mem.frontier_candidates
+                if max(abs(ft[0] - known_bpos[0]), abs(ft[1] - known_bpos[1])) > 12
+            ]
+            rest_of_l2_pending = (
+                len(outside_butcher_mobs) > 0
+                or len(outside_butcher_frontiers) > 4
+                or mem.down_stairs is None
+                or len(mem.seen) < 480
+            )
+            strong_enough_butcher = self._has_strength_for_butcher(frame, p, items_by_id)
+            if butcher_behind_closed_door and (rest_of_l2_pending or not strong_enough_butcher):
+                if not rest_of_l2_pending and not strong_enough_butcher:
+                    self._butcher_skipped_floors.add(floor_key_b)
+                self.mapper.blacklisted_targets[known_bpos] = max(
+                    self.mapper.blacklisted_targets.get(known_bpos, 0), 50
+                )
+                for dpos, (_, dstate) in list(mem.doors.items()):
+                    if dstate == 0 and max(abs(dpos[0] - known_bpos[0]), abs(dpos[1] - known_bpos[1])) <= 10:
+                        self.mapper.blacklisted_targets[dpos] = max(
+                            self.mapper.blacklisted_targets.get(dpos, 0), 50
+                        )
+                for fpos_b in list(mem.frontier_candidates):
+                    if max(abs(fpos_b[0] - known_bpos[0]), abs(fpos_b[1] - known_bpos[1])) <= 12:
+                        self.mapper.blacklisted_targets[fpos_b] = max(
+                            self.mapper.blacklisted_targets.get(fpos_b, 0), 50
+                        )
+                if butcher_mob is not None:
+                    self.combat._ignored_monsters[butcher_mob.index] = max(
+                        self.combat._ignored_monsters.get(butcher_mob.index, 0), 50
+                    )
+                active_monsters = non_butcher_mobs
+            elif butcher_behind_closed_door and not rest_of_l2_pending and strong_enough_butcher:
+                # Rest of L2 is cleared and we ARE strong enough: un-blacklist Butcher's door and engage!
+                self.mapper.blacklisted_targets.pop(known_bpos, None)
+                for dpos in list(mem.doors):
+                    if max(abs(dpos[0] - known_bpos[0]), abs(dpos[1] - known_bpos[1])) <= 10:
+                        self.mapper.blacklisted_targets.pop(dpos, None)
+                for fpos_b in list(mem.frontier_candidates):
+                    if max(abs(fpos_b[0] - known_bpos[0]), abs(fpos_b[1] - known_bpos[1])) <= 12:
+                        self.mapper.blacklisted_targets.pop(fpos_b, None)
+                if butcher_mob is not None:
+                    self.combat._ignored_monsters.pop(butcher_mob.index, None)
+            elif butcher_mob is not None and not strong_enough_butcher and mem.down_stairs is not None:
+                # Butcher is already loose and we're undergeared: bolt to down_stairs if known
+                self._butcher_skipped_floors.add(floor_key_b)
+                self.combat._ignored_monsters[butcher_mob.index] = max(
+                    self.combat._ignored_monsters.get(butcher_mob.index, 0), 120
+                )
+                active_monsters = non_butcher_mobs
+                bdist = max(abs(known_bpos[0] - cur_pos[0]), abs(known_bpos[1] - cur_pos[1]))
+                if bdist <= 5 and mem.down_stairs != cur_pos:
+                    nxt = self.mapper.next_step_cached(
+                        mem,
+                        cur_pos,
+                        mem.down_stairs,
+                        monster_positions={(known_bpos[0], known_bpos[1])},
+                        max_stride=self.config.move_step_stride,
+                    )
+                    if nxt is not None:
+                        self._last_goal = mem.down_stairs
+                        return self._emit_cmd(cmd_move(nxt[0], nxt[1]), pmode=pmode_now)
+
+        # King Leoric (L3) readiness & skip gate: optional boss with 75% Fire/Light res + 100% Life Steal
+        leoric_mob = next(
+            (
+                m
+                for m in active_monsters
+                if "leoric" in (m.name or "").lower() or "skeleton king" in (m.name or "").lower()
+            ),
+            None,
+        )
+        if leoric_mob is not None and not self._has_strength_for_leoric(frame, p, items_by_id):
+            self._leoric_skipped_floors.add(floor_key_b)
+            self.combat._ignored_monsters[leoric_mob.index] = max(
+                self.combat._ignored_monsters.get(leoric_mob.index, 0), 120
+            )
+            lpos = (int(leoric_mob.x), int(leoric_mob.y))
+            active_monsters = [m for m in active_monsters if m.index != leoric_mob.index]
+            ldist = max(abs(lpos[0] - cur_pos[0]), abs(lpos[1] - cur_pos[1]))
+            if mem.down_stairs is not None and ldist <= 6 and mem.down_stairs != cur_pos:
+                nxt = self.mapper.next_step_cached(
+                    mem,
+                    cur_pos,
+                    mem.down_stairs,
+                    monster_positions={lpos},
+                    max_stride=self.config.move_step_stride,
+                )
+                if nxt is not None:
+                    self._last_goal = mem.down_stairs
+                    return self._emit_cmd(cmd_move(nxt[0], nxt[1]), pmode=pmode_now)
+
+        # Open-Door Step-Back for Rogue/Sorcerer (and hurt Warrior): pull back 1-2 cleared tiles after opening a door
+        if self._door_peek_stepback is not None:
+            dpos_p, ticks_p = self._door_peek_stepback
+            if ticks_p <= 1 or in_immediate_melee or max(abs(cur_pos[0] - dpos_p[0]), abs(cur_pos[1] - dpos_p[1])) >= 3:
+                self._door_peek_stepback = None
+            else:
+                self._door_peek_stepback = (dpos_p, ticks_p - 1)
+                best_back: tuple[int, int] | None = None
+                best_bd = max(abs(cur_pos[0] - dpos_p[0]), abs(cur_pos[1] - dpos_p[1]))
+                for dx_b, dy_b in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    cand_b = (cur_pos[0] + dx_b, cur_pos[1] + dy_b)
+                    if (
+                        cand_b in mem.visited_tiles
+                        and cand_b not in monster_positions
+                        and self.mapper.is_safe_walkable(mem, cand_b)
+                    ):
+                        nd_b = max(abs(cand_b[0] - dpos_p[0]), abs(cand_b[1] - dpos_p[1]))
+                        if nd_b > best_bd:
+                            best_bd = nd_b
+                            best_back = cand_b
+                if best_back is not None:
+                    self._door_peek_stepback = None
+                    self._last_goal = best_back
+                    return self._emit_cmd(cmd_move(best_back[0], best_back[1]), pmode=pmode_now)
 
         # 6. Combat & doorway ambush/kiting BEFORE non-urgent stat allocation or gear upgrades
         combat_cmd = self.combat.decide_combat(
@@ -519,6 +770,8 @@ class IronmanExampleBot:
             and frame.currlevel > 0
             and ((int(frame.currlevel) - 1) % 16) + 1 == 3
             and floor_key not in self._leoric_slain_floors
+            and floor_key not in self._leoric_skipped_floors
+            and self._has_strength_for_leoric(frame, p, items_by_id)
         )
         diff_now = int(frame.gnDifficulty)
         base_lvl_now = ((int(frame.currlevel) - 1) % 16) + 1 if frame.currlevel > 0 else 0
@@ -532,6 +785,54 @@ class IronmanExampleBot:
         else:
             gate_target_clvl = 30
         need_more_xp_on_floor = self.config.wait_while_busy and frame.currlevel > 0 and p._pLevel < gate_target_clvl
+        has_unopened_doors = any(
+            dstate == 0 and dpos not in self.mapper.blacklisted_targets and dpos not in mem.forbidden_adjacent
+            for dpos, (_, dstate) in mem.doors.items()
+        )
+        # Targeted Ironman pack-skip: only skip Butcher (when undergeared) or lethal Spitter/unique packs when out of heals
+        hp_pct_now_b = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
+        total_heals_now = self.resources.count_healing_potions(frame)
+        skipped_pack_ids: set[int] = set()
+        if floor_key in self._butcher_skipped_floors:
+            for m in active_monsters:
+                if "butcher" in (m.name or "").lower():
+                    skipped_pack_ids.add(m.index)
+        if floor_key in self._leoric_skipped_floors:
+            for m in active_monsters:
+                lname_l = (m.name or "").lower()
+                if "leoric" in lname_l or "skeleton king" in lname_l:
+                    skipped_pack_ids.add(m.index)
+        if hp_pct_now_b < 0.35 and total_heals_now <= 1 and base_lvl_now != 16:
+            for m in active_monsters:
+                lname_m = (m.name or "").lower()
+                if (
+                    ("spitter" in lname_m or "acid" in lname_m or m.unique)
+                    and "leoric" not in lname_m
+                    and "lazarus" not in lname_m
+                    and "diablo" not in lname_m
+                ):
+                    skipped_pack_ids.add(m.index)
+                    self.combat._ignored_monsters[m.index] = max(
+                        self.combat._ignored_monsters.get(m.index, 0), 180
+                    )
+        descend_mobs = [m for m in active_monsters if m.index not in skipped_pack_ids]
+        active_frontier_count = sum(
+            1 for ft in mem.frontier_candidates if ft not in self.mapper.blacklisted_targets
+        )
+        has_unvisited_heal_source = any(
+            fpos not in mem.visited_fountains and ftype == ObjectId.OBJ_BLOODFTN
+            for fpos, (_, ftype) in mem.fountains.items()
+        ) or any(
+            spos not in mem.visited_shrines and stype == ShrineType.DIVINE
+            for spos, (_, _, stype) in mem.shrines.items()
+        )
+        low_hp_no_heals_descend = (
+            total_heals_now == 0
+            and hp_pct_now_b < 0.40
+            and base_lvl_now < 16
+            and not has_unvisited_heal_source
+            and not bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
+        )
         should_descend = (
             mem.down_stairs is not None
             and (
@@ -539,14 +840,15 @@ class IronmanExampleBot:
                 or self._force_descend_ticks > 0
                 or mem.ticks_on_floor >= self.config.max_ticks_per_floor
                 or (
-                    not active_monsters
+                    not descend_mobs
                     and not has_close_loot
                     and not underleveled_early_floor
                     and not need_leoric
                     and len(mem.seen) >= min_seen_early
                     and (
-                        len(mem.frontier_candidates) <= 3
-                        or (not need_more_xp_on_floor and mem.ticks_on_floor >= self.config.quick_descend_ticks)
+                        (active_frontier_count <= (0 if self.config.wait_while_busy else 3) and not has_unopened_doors)
+                        or low_hp_no_heals_descend
+                        or (diff_now >= 2 and not need_more_xp_on_floor and mem.ticks_on_floor >= self.config.quick_descend_ticks)
                     )
                 )
             )
@@ -631,42 +933,134 @@ class IronmanExampleBot:
                     self._last_goal = (int(loot_cmd.move.targetX), int(loot_cmd.move.targetY))
                 return self._emit_cmd(loot_cmd, pmode=pmode_now)
 
-        # 8b. Open safe nearby loot containers (chests/barrels/racks/sarcophagi) when floor is clear
+        # 8a-fountain. Safe Blood/Purifying fountains when injured or low on mana
+        if self._kickout_frontier_ticks == 0 and self._force_descend_ticks == 0 and not active_monsters:
+            for fpos, (fidx, ftype) in list(mem.fountains.items()):
+                if fpos in mem.visited_fountains or fpos in self.mapper.blacklisted_targets:
+                    continue
+                need_fountain = (
+                    (ftype == ObjectId.OBJ_BLOODFTN and hp_pct < 0.96)
+                    or (ftype == ObjectId.OBJ_PURIFYINGFTN and raw_to_display_hp(p._pMaxMana) > 0 and mana_pct < 0.90)
+                )
+                if not need_fountain:
+                    continue
+                fdist = max(abs(fpos[0] - cur_pos[0]), abs(fpos[1] - cur_pos[1]))
+                if fdist > 12:
+                    continue
+                if fdist <= 1:
+                    clicks = self._fountain_clicks.get(fpos, 0) + 1
+                    self._fountain_clicks[fpos] = clicks
+                    if clicks >= 8:
+                        mem.visited_fountains.add(fpos)
+                    self._last_goal = fpos
+                    return self._emit_cmd(cmd_operate_object(fidx), pmode=pmode_now)
+                nxt = self.mapper.next_step_cached(
+                    mem,
+                    cur_pos,
+                    fpos,
+                    monster_positions=monster_positions,
+                    max_stride=self.config.move_step_stride,
+                )
+                if nxt is not None:
+                    self._last_goal = fpos
+                    return self._emit_cmd(cmd_move(nxt[0], nxt[1]), pmode=pmode_now)
+
+        # 8b. Open safe nearby loot containers (chests/barrels/racks/sarcophagi/bookcases/bookstands) when no immediate threat
+        near_threat = any(
+            max(abs(int(m.x) - cur_pos[0]), abs(int(m.y) - cur_pos[1])) <= 5
+            and self.mapper.has_missile_los(mem, cur_pos, (int(m.x), int(m.y)))
+            for m in active_monsters
+        )
         if (
             self._kickout_frontier_ticks == 0
             and self._force_descend_ticks == 0
             and self.config.open_loot_containers
-            and not active_monsters
+            and not near_threat
             and hp_pct >= 0.45
-            and (not should_descend or underleveled_early_floor or mem.ticks_on_floor < self.config.quick_descend_ticks)
         ):
             cont = self.mapper.find_nearest_container(
-                mem, cur_pos[0], cur_pos[1], monster_positions, max_dist=8
+                mem,
+                cur_pos[0],
+                cur_pos[1],
+                monster_positions,
+                max_dist=8,
+                include_trapped=(
+                    self.config.use_cursor_skill_protocol
+                    and p._pClass == HeroClass.ROGUE
+                    and bool(int(p._pAblSpells) & (1 << (SpellID.TRAP_DISARM - 1)))
+                ),
             )
             if cont is not None:
                 cpos, cidx = cont
+                cobj = mem.containers.get(cpos)
+                ctype = cobj[1] if cobj is not None else -1
                 cdist = max(abs(cpos[0] - cur_pos[0]), abs(cpos[1] - cur_pos[1]))
-                if cdist <= 1:
-                    mem.opened_containers.add(cpos)
-                    self._last_goal = cpos
-                    return self._emit_cmd(cmd_operate_object(cidx), pmode=pmode_now)
-                cx, cy = cpos
-                for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
-                    adj = (cx + ox, cy + oy)
-                    if adj not in monster_positions and self.mapper.is_safe_walkable(mem, adj):
-                        nxt = self.mapper.next_step_cached(
-                            mem,
-                            cur_pos,
-                            adj,
-                            monster_positions=monster_positions,
-                            max_stride=self.config.move_step_stride,
-                        )
-                        if nxt is not None:
+                is_cardinal_adj = (abs(cpos[0] - cur_pos[0]) + abs(cpos[1] - cur_pos[1])) == 1
+                sarc_needs_cardinal = (
+                    ctype == ObjectId.OBJ_SARC
+                    and cdist == 1
+                    and not is_cardinal_adj
+                    and any(
+                        (cpos[0] + ox, cpos[1] + oy) not in monster_positions
+                        and self.mapper.is_safe_walkable(mem, (cpos[0] + ox, cpos[1] + oy))
+                        for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                    )
+                )
+                if cdist <= 1 and not sarc_needs_cardinal:
+                    if (
+                        self.config.use_cursor_skill_protocol
+                        and p._pClass == HeroClass.ROGUE
+                        and ctype in TRAPPABLE_CONTAINER_OBJECT_IDS
+                        and cpos not in self._disarmed_containers
+                        and self._disarm_attempts.get(cpos, 0) < 1
+                        and bool(int(p._pAblSpells) & (1 << (SpellID.TRAP_DISARM - 1)))
+                    ):
+                        if p._pRSpell != SpellID.TRAP_DISARM or p._pRsplType != SpellType.SKILL:
                             self._last_goal = cpos
-                            return self._emit_cmd(cmd_move(nxt[0], nxt[1]), pmode=pmode_now)
+                            return self._emit_cmd(cmd_set_spell(SpellID.TRAP_DISARM, SpellType.SKILL), pmode=pmode_now)
+                        self._disarm_attempts[cpos] = 1
+                        self._disarmed_containers.add(cpos)
+                        self._pending_disarm_obj = (cidx, cpos)
+                        self._last_goal = cpos
+                        return self._emit_cmd(cmd_cast_xy(cpos[0], cpos[1]), pmode=pmode_now)
+                    emitted = self._emit_cmd(cmd_operate_object(cidx), pmode=pmode_now)
+                    if emitted:
+                        attempts = self._container_attempts.get(cpos, 0) + 1
+                        self._container_attempts[cpos] = attempts
+                        if attempts >= 2:
+                            mem.opened_containers.add(cpos)
+                            mem.containers.pop(cpos, None)
+                    self._last_goal = cpos
+                    return emitted
+                cx, cy = cpos
+                adj_offsets = (
+                    ((1, 0), (-1, 0), (0, 1), (0, -1))
+                    if ctype == ObjectId.OBJ_SARC
+                    else ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+                )
+                adj_candidates = [
+                    (cx + ox, cy + oy)
+                    for ox, oy in adj_offsets
+                    if (cx + ox, cy + oy) not in monster_positions
+                    and self.mapper.is_safe_walkable(mem, (cx + ox, cy + oy))
+                ]
+                adj_candidates.sort(key=lambda a: abs(a[0] - cur_pos[0]) + abs(a[1] - cur_pos[1]))
+                for adj in adj_candidates:
+                    nxt = self.mapper.next_step_cached(
+                        mem,
+                        cur_pos,
+                        adj,
+                        monster_positions=monster_positions,
+                        max_stride=self.config.move_step_stride,
+                    )
+                    if nxt is not None:
+                        self._last_goal = cpos
+                        return self._emit_cmd(cmd_move(nxt[0], nxt[1]), pmode=pmode_now)
 
         # 9. Controlled descent onto down-stairs (when frontier cleared or floor tick budget reached)
         if should_descend and mem.down_stairs is not None:
+            if frontier is None and len(mem.seen) >= 1200:
+                self._force_descend_ticks = max(self._force_descend_ticks, 45)
             if cur_pos == mem.down_stairs:
                 self._stalled_ticks = 0
                 return []
@@ -694,6 +1088,8 @@ class IronmanExampleBot:
                 open_range = 2
                 if max(abs(frontier[0] - cur_pos[0]), abs(frontier[1] - cur_pos[1])) <= open_range:
                     self._last_goal = frontier
+                    if p._pClass in {HeroClass.ROGUE, HeroClass.SORCERER} or hp_pct < 0.75:
+                        self._door_peek_stepback = (frontier, 5)
                     return self._emit_cmd(cmd_operate_object(door_idx), pmode=pmode_now)
                 nxt = self.mapper.next_step_cached(
                     mem,
@@ -707,15 +1103,26 @@ class IronmanExampleBot:
                     door_at_nxt = mem.doors.get(nxt)
                     if door_at_nxt is not None and door_at_nxt[1] == 0:
                         self._last_goal = nxt
+                        if p._pClass in {HeroClass.ROGUE, HeroClass.SORCERER} or hp_pct < 0.75:
+                            self._door_peek_stepback = (nxt, 5)
                         return self._emit_cmd(cmd_operate_object(door_at_nxt[0]), pmode=pmode_now)
                     self._last_goal = frontier
                     return self._emit_cmd(cmd_move(nxt[0], nxt[1]), pmode=pmode_now)
+            near_fog_now = (
+                self.mapper.is_near_fog(mem, cur_pos, radius=3)
+                or max(abs(frontier[0] - cur_pos[0]), abs(frontier[1] - cur_pos[1])) <= 5
+            )
+            explore_stride = (
+                (1 if p._pClass in {HeroClass.ROGUE, HeroClass.SORCERER} else min(2, self.config.move_step_stride))
+                if near_fog_now
+                else self.config.move_step_stride
+            )
             nxt = self.mapper.next_step_cached(
                 mem,
                 cur_pos,
                 frontier,
                 monster_positions=monster_positions,
-                max_stride=self.config.move_step_stride,
+                max_stride=explore_stride,
             )
             if nxt is not None:
                 self._last_goal = frontier

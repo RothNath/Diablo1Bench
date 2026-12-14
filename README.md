@@ -35,7 +35,20 @@ Diablo 1 Ironman is a beloved, long-running community challenge and a popular wa
                                                          +---------------------------------------+
 ```
 
-For full technical architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For full technical architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PATHWAYS.md](docs/PATHWAYS.md), and [docs/WHITEPAPER.md](docs/WHITEPAPER.md).
+
+---
+
+## Dual-Track Competition Pathways
+
+DAIT cleanly separates **Direct LLM Play** from **Expert System / RL / Hybrid Bots** across both the simulator and live DevilutionX + DAPI, with each run's `track` (`llm` vs. `expert`) cryptographically sealed into the SQLite SHA-256 ledger chain and replay header:
+
+| Track | CLI Entrypoint | Architecture | Leaderboard Filter |
+| --- | --- | --- | --- |
+| **Track A: Direct LLM Play** | `dait play-llm` + `dait llm-cmd` | Zero-heuristic primitive controller (`src/dait/llm/`) over HTTP+JSON + sanitized ASCII map/HUD observer. Every tactical decision is made directly by the LLM; supports relaxed think-time/stall budgets (`1800s`). | `dait leaderboard --track llm` |
+| **Track B: Expert Systems** | `dait play-expert` | High-frequency TCP Protobuf agents (`dait.sdk.DAPIClient`), such as heuristic bots, RL policies, or hybrid planners (`examples/ironman_bot/`). | `dait leaderboard --track expert` |
+
+Both tracks connect through the exact same `IronmanEvaluatorProxy` over authentic SFML-framed TCP Protobuf and are subject to the same 11-Rule Ironman FSM and Fog-of-War sanitization. See [docs/PATHWAYS.md](docs/PATHWAYS.md) for the full Track A / Track B reference.
 
 ---
 
@@ -88,11 +101,36 @@ This runs 5 deterministic scenarios over live SFML-framed TCP sockets through `I
 - `rule_violations`: Fog-of-War & unidentified item leak sanitization + command blocking + L3 mid-descent town DQ.
 - `ironman_clear`: Full 3-difficulty 48-level Normal -> Nightmare -> Hell clear (`VICTORY`).
 
-In `realistic=True` mode, the interactive simulator also models DevilutionX-style class-agnostic mob/boss drop tables, randomized Butcher Cleaver drops, the L15 `Archbishop Lazarus` + `Blackjade` + `Red Vex` boss pack, L16 Unholy Altar levers unlocking Diablo's chamber, Nightmare/Hell XP scaling, and the Nightmare Remake Exception.
+The interactive simulator (`dait sim-server` / `InteractiveDAPIServer`) runs **realistic DevilutionX multi-tick physics by default** (~25–35× real-time) so agents can iterate rapidly while catching real wire and combat edge cases before touching live DevilutionX:
+- **DevilutionX Wire & Timing Parity:** 2-tick world-action dispatch latency (`move`, `operateObject`, `getItem`) with overwrite semantics and `PM_GOTHIT`/`PM_BLOCK` interruption; authentic door wire format (`ObjectData.solid=False`, `doorState=0|1`, `dPiece.solid` blocking); belt/pack scroll casting via `setSpell(..., SCROLL)` + `castXY` + 12-tick `PM_SPELL` resolution; and gold stack merging on pickup.
+- **Combat, AI & Dungeon Fidelity:** Room-linked monster pack chain-aggro, O(8) melee flanking around allies/pillars, Fallen scatter, spaced 2×2 Cathedral/Catacombs pillar clusters, class-agnostic mob/boss drop tables, randomized Butcher Cleaver drops, the L15 `Archbishop Lazarus` + `Blackjade` + `Red Vex` boss pack, L16 Unholy Altar levers unlocking Diablo's chamber, Nightmare/Hell XP scaling, and the Nightmare Remake Exception.
+
+### 4. Play Directly with an LLM (Track A) or Run an Expert Bot (Track B)
+
+```bash
+# Track A: Direct LLM Play (simulator or live DevilutionX + DAPI)
+dait play-llm --backend sim --hero-class warrior --agent-id my-llm
+# Or against live DevilutionX:
+dait play-llm --backend devilutionx --engine-port 1025 --agent-id my-llm
+
+# In another terminal (or via LLM tool calls), drive the session with zero-heuristic primitives:
+dait llm-cmd status
+dait llm-cmd move 49 21
+dait llm-cmd operate 108
+dait llm-cmd attack 70
+dait llm-cmd use-belt 0       # drinks potions instantly; casts belt scrolls via setSpell+castXY
+dait llm-cmd stat dex 5
+dait llm-cmd wait 10
+dait llm-cmd quit
+
+# Track B: Expert System Bot (simulator or live DevilutionX + DAPI)
+dait play-expert --backend sim --bot examples.ironman_bot.run_bot:run_bot_async --hero-class warrior --max-ticks 15000
+dait leaderboard --mode all --track llm --verify
+```
 
 The exported `leaderboard.html` renders clickable **Official Run Deaths** cards, podium shortcuts, and table rows: clicking any run opens an interactive modal displaying its **Death Clip Replay** (if recorded) and **Inventory & Equipment at Time of Death** (loaded from `death_snapshot.json`, with tail-frame recovery from `replay.dait.gz` for legacy `DEATH` runs). Pass `--embed-clips` to base64-embed clips directly into a standalone HTML file.
 
-### 4. Re-analyze Any Saved Telemetry JSONL
+### 5. Re-analyze Any Saved Telemetry JSONL
 
 ```bash
 dait autopsy runs/demo/runs/<run_id>/telemetry.jsonl \
@@ -103,7 +141,7 @@ dait autopsy runs/demo/runs/<run_id>/telemetry.jsonl \
 
 If sibling `death_snapshot.json` or `death_clip.{webm,mp4}` files exist in `<run_id>/`, `dait autopsy` automatically loads and renders both the Morgue Snapshot and Death Clip Replay panels in `autopsy.html`.
 
-### 5. Verify, Inspect & Render Match Replays (`.dait.gz`)
+### 6. Verify, Inspect & Render Match Replays (`.dait.gz`)
 
 ```bash
 dait replay verify runs/demo/runs/<run_id>/replay.dait.gz --db runs/demo/ledger.sqlite
@@ -111,7 +149,7 @@ dait replay inspect runs/demo/runs/<run_id>/replay.dait.gz --floor 1
 dait replay render runs/demo/runs/<run_id>/replay.dait.gz --db runs/demo/ledger.sqlite --out replay.html
 ```
 
-### 6. Attach to Real DevilutionX + DAPI
+### 7. Attach to Real DevilutionX + DAPI
 
 To run real agents against headless **DevilutionX + DAPI** (under `Xvfb` for optional death-clip video capture) with your own legally obtained `DIABDAT.MPQ`, follow [docs/DEVILUTIONX_SETUP.md](docs/DEVILUTIONX_SETUP.md) and launch:
 
@@ -154,15 +192,16 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 
 ## Standalone Example Competitor Bot (`examples/ironman_bot/`)
 
-To stress-test the evaluator end-to-end against both the simulator and live headless DevilutionX + DAPI without coupling agent logic into the benchmark harness, [`examples/ironman_bot/`](examples/ironman_bot/README.md) provides a standalone heuristic Ironman agent that communicates strictly over TCP via `dait.sdk` (zero internal imports of `dait.rules`, `dait.telemetry`, `dait.ledger`, `dait.replay`, or `dait.proxy`, verified continuously by [`tests/test_example_bot_isolation.py`](tests/test_example_bot_isolation.py)). It includes Fog-of-War mapping with L16 lever discovery, doorway ambush/kiting tactics, equip-swap cooldowns, a 180-tick anti-stall watchdog, and class-aware healing sustain (`Book of Healing`, `Staff of Healing` with cast-interruption guard, and `Scroll of Healing` combat/belt fallback):
+To stress-test the evaluator end-to-end against both the simulator and live headless DevilutionX + DAPI without coupling agent logic into the benchmark harness, [`examples/ironman_bot/`](examples/ironman_bot/README.md) provides a standalone Track B heuristic Ironman agent that communicates strictly over TCP via `dait.sdk` (zero internal imports of `dait.rules`, `dait.telemetry`, `dait.ledger`, `dait.replay`, or `dait.proxy`, verified continuously by [`tests/test_example_bot_isolation.py`](tests/test_example_bot_isolation.py)). It includes Fog-of-War mapping with L16 lever discovery, doorway ambush/kiting tactics, equip-swap cooldowns, a 180-tick anti-stall watchdog, and class-aware healing sustain (`Book of Healing`, `Staff of Healing` with cast-interruption guard, and `Scroll of Healing` combat/belt fallback):
 
 ```bash
 # Run the standalone Example Ironman Bot across Warrior/Rogue/Sorcerer over live TCP proxies
-python3 examples/ironman_bot/benchmark_demo.py --classes warrior,rogue,sorcerer --seeds 101,202,303 --out /tmp/dait_bot_bench
+python3 examples/ironman_bot/benchmark_demo.py --classes warrior,rogue,sorcerer --seeds 101,202,303 --out runs/bot_bench
 ```
 
 ---
 
-## Planned Future Features
+## Roadmap
 
-- **Autonomous LLM Player Agent (Non-Hardcoded):** Give an LLM-driven agent (without hardcoded tactical heuristics like `examples/ironman_bot/`) direct access to both the realistic simulator and live DevilutionX + DAPI via `dait.sdk` so it can reason, plan, and play Diablo 1 Ironman end-to-end on its own.
+- **Multi-Model Track A Benchmark Suite:** Automated harness to benchmark frontier LLMs head-to-head on Track A (`dait play-llm`) across both the DevilutionX-parity simulator and live DevilutionX + DAPI.
+- **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.

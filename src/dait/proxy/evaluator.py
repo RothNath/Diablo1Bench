@@ -26,11 +26,16 @@ from dait.constants import (
     DEFAULT_VIDEO_FPS,
     EXPECTED_ENGINE_NAME,
     HERO_CLASS_NAMES,
+    LLM_DEFAULT_MAX_RUN_WALL_SECONDS,
+    LLM_DEFAULT_MAX_THINK_TIME_SECONDS,
+    LLM_DEFAULT_STALL_MAX_SECONDS,
     SIMULATOR_ENGINE_NAME,
+    CompetitionTrack,
     MonsterMode,
     PlayerMode,
     canonical_depth,
     is_official_devilutionx_engine,
+    normalize_track,
     raw_to_display_hp,
 )
 from dait.dashboard.report import render_autopsy_html
@@ -101,6 +106,7 @@ class ProxyRunResult:
     artifacts_dir: Path | None = None
     final_level: int = 1
     engine_name: str = EXPECTED_ENGINE_NAME
+    track: str = CompetitionTrack.EXPERT.value
     is_simulator: bool = False
     difficulty_gate_flags: list[str] = field(default_factory=list)
     replay_path: Path | None = None
@@ -197,6 +203,7 @@ class IronmanEvaluatorProxy:
         agent_version: str = "0.1.0",
         engine_name: str = EXPECTED_ENGINE_NAME,
         mode: EnforcementMode = EnforcementMode.OFFICIAL,
+        track: str | CompetitionTrack = CompetitionTrack.EXPERT,
         strict_dq_on_command_violation: bool = False,
         is_simulator: bool = False,
         record_replay: bool = True,
@@ -205,10 +212,10 @@ class IronmanEvaluatorProxy:
         config_ini_path: str | Path | None = None,
         server_tps: int | None = None,
         tick_stride: int = 1,
-        stall_max_seconds: float | None = DEFAULT_STALL_MAX_SECONDS,
+        stall_max_seconds: float | None = None,
         stall_max_ticks: int | None = DEFAULT_STALL_MAX_TICKS,
-        max_run_wall_seconds: float | None = DEFAULT_MAX_RUN_WALL_SECONDS,
-        max_think_time_seconds: float | None = DEFAULT_MAX_THINK_TIME_SECONDS,
+        max_run_wall_seconds: float | None = None,
+        max_think_time_seconds: float | None = None,
         max_town_window_ticks: int | None = DEFAULT_MAX_TOWN_WINDOW_TICKS,
         capture_display: str | None = None,
         capture_shm_root: str | Path = DEFAULT_SHM_RING_ROOT,
@@ -232,6 +239,26 @@ class IronmanEvaluatorProxy:
         if int(tick_stride) < 1:
             raise ValueError(f"tick_stride={tick_stride} must be >= 1")
         self.tick_stride: int = int(tick_stride)
+        self.track: str = normalize_track(track)
+        if stall_max_seconds is None:
+            stall_max_seconds = (
+                LLM_DEFAULT_STALL_MAX_SECONDS
+                if self.track == CompetitionTrack.LLM.value
+                else DEFAULT_STALL_MAX_SECONDS
+            )
+        if max_run_wall_seconds is None:
+            max_run_wall_seconds = (
+                LLM_DEFAULT_MAX_RUN_WALL_SECONDS
+                if self.track == CompetitionTrack.LLM.value
+                else DEFAULT_MAX_RUN_WALL_SECONDS
+            )
+        if max_think_time_seconds is None:
+            max_think_time_seconds = (
+                LLM_DEFAULT_MAX_THINK_TIME_SECONDS
+                if self.track == CompetitionTrack.LLM.value
+                else DEFAULT_MAX_THINK_TIME_SECONDS
+            )
+
         self.stall_max_seconds: float | None = (
             float(stall_max_seconds)
             if (stall_max_seconds is not None and float(stall_max_seconds) > 0)
@@ -479,6 +506,7 @@ class IronmanEvaluatorProxy:
             hero_class="Pending",
             engine_version=self.engine_name,
             mode=self.mode.value,
+            track=self.track,
             engine_binary_sha256=attestation.engine_binary_sha256,
             diabdat_mpq_sha256=attestation.diabdat_mpq_sha256,
             config_ini_sha256=attestation.config_ini_sha256,
@@ -513,6 +541,7 @@ class IronmanEvaluatorProxy:
                     agent_version=self.agent_version,
                     engine_name=self.engine_name,
                     mode=self.mode.value,
+                    track=self.track,
                     is_simulator=self.is_simulator,
                     started_at=run_record.started_at,
                     engine_binary_sha256=attestation.engine_binary_sha256,
@@ -1275,6 +1304,7 @@ class IronmanEvaluatorProxy:
             artifacts_dir=run_dir,
             final_level=enforcer.final_level,
             engine_name=self.engine_name,
+            track=self.track,
             is_simulator=self.is_simulator,
             difficulty_gate_flags=list(enforcer.difficulty_gate_flags),
             replay_path=replay_path if (replay_path is not None and replay_path.exists()) else None,

@@ -24,6 +24,7 @@ from dait.proto import command_pb2, game_pb2
 from dait.sdk import cmd_get_item, cmd_increase_stat, cmd_move, cmd_operate_object
 from examples.ironman_bot.config import BotConfig
 from examples.ironman_bot.mapper import FloorMemory, FogOfWarMapper
+from examples.ironman_bot.resources import find_free_grid_rect, item_grid_size
 
 BASE_ARMOR_AC: dict[str, int] = {
     "rags": 2,
@@ -168,7 +169,28 @@ class KnapsackManager:
 
         if items_by_id is None:
             items_by_id = {it.ID: it for it in frame.itemData}
-        # First unlock near-reach gear stat requirements carried in inventory (skip identified cursed junk)
+        early_str_dex_only = (
+            int(frame.gnDifficulty) == 0
+            and int(frame.currlevel) <= 2
+            and p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}
+        )
+
+        # Prioritize Book of Healing first so Warrior/Rogue unlock Healing spell immediately (L3+)
+        if not early_str_dex_only:
+            for iid in p.InvList:
+                if iid < 0 or iid not in items_by_id:
+                    continue
+                it = items_by_id[iid]
+                if (
+                    it._iMiscId == ItemMiscId.IMISC_BOOK
+                    and int(it._iSpell) == SpellID.HEALING
+                    and it._iMinMag > p._pMagic
+                    and (it._iMinMag - p._pMagic) <= 12
+                    and can_mag
+                ):
+                    return cmd_increase_stat(StatCommand.ADDMAG)
+
+        # Unlock near-reach gear stat requirements carried in inventory (skip identified cursed junk)
         for iid in p.InvList:
             if iid < 0 or iid not in items_by_id:
                 continue
@@ -176,14 +198,33 @@ class KnapsackManager:
             if (
                 int(it._iMagical) != ItemQuality.NORMAL
                 and it._iIdentified
+                and int(it._iMagical) != ItemQuality.UNIQUE
                 and (it._iPLToHit < 0 or it._iPLAC < 0 or it._iPLDam < 0)
             ):
                 continue
-            if it._iMinStr > p._pStrength and (it._iMinStr - p._pStrength) <= 15 and can_str:
-                return cmd_increase_stat(StatCommand.ADDSTR)
+            str_gap = it._iMinStr - p._pStrength
+            if str_gap > 0 and can_str:
+                if str_gap <= 15:
+                    return cmd_increase_stat(StatCommand.ADDSTR)
+                if (
+                    p._pClass == HeroClass.SORCERER
+                    and p._pBaseMag >= 50
+                    and it._iMinStr <= 50
+                    and str_gap <= 30
+                    and it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR, ItemType.HELM, ItemType.SHIELD}
+                ):
+                    return cmd_increase_stat(StatCommand.ADDSTR)
+                if (
+                    p._pClass == HeroClass.ROGUE
+                    and p._pBaseDex >= 55
+                    and it._iMinStr <= 55
+                    and str_gap <= 20
+                    and it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR, ItemType.HELM, ItemType.BOW}
+                ):
+                    return cmd_increase_stat(StatCommand.ADDSTR)
             if it._iMinDex > p._pDexterity and (it._iMinDex - p._pDexterity) <= 15 and can_dex:
                 return cmd_increase_stat(StatCommand.ADDDEX)
-            if it._iMinMag > p._pMagic and can_mag:
+            if (not early_str_dex_only) and it._iMinMag > p._pMagic and can_mag:
                 is_book = it._iMiscId == ItemMiscId.IMISC_BOOK
                 if is_book:
                     if p._pClass == HeroClass.SORCERER and (it._iMinMag - p._pMagic) <= 15:
@@ -215,13 +256,27 @@ class KnapsackManager:
                     None,
                 )
         elif p._pClass == HeroClass.ROGUE:
+            # Floors 1-2: strictly STR & DEX to unlock bows/armor and maximize To-Hit/damage
+            if early_str_dex_only:
+                if p._pBaseStr < 25 and can_str:
+                    stat = StatCommand.ADDSTR
+                elif p._pBaseDex < 45 and can_dex:
+                    stat = StatCommand.ADDDEX
+                elif p._pBaseStr < 35 and can_str:
+                    stat = StatCommand.ADDSTR
+                elif can_dex:
+                    stat = StatCommand.ADDDEX
+                else:
+                    stat = StatCommand.ADDSTR if can_str else None
             # Maximize DEX (To-Hit + Bow damage for stunlock + Block%) and unlock bow/armor STR reqs; save VIT for later
-            if p._pBaseStr < 30 and can_str:
+            elif p._pBaseStr < 30 and can_str:
                 stat = StatCommand.ADDSTR
-            elif p._pBaseDex < 85 and can_dex:
+            elif p._pBaseDex < 65 and can_dex:
                 stat = StatCommand.ADDDEX
             elif p._pBaseStr < 45 and can_str:
                 stat = StatCommand.ADDSTR
+            elif p._pBaseDex < 85 and can_dex:
+                stat = StatCommand.ADDDEX
             elif p._pLevel >= 25 and p._pBaseVit < 45 and can_vit:
                 stat = StatCommand.ADDVIT
             elif can_dex:
@@ -240,18 +295,34 @@ class KnapsackManager:
                     None,
                 )
         else:
-            # Warrior: early DEX 28 (Block%/ToHit/AC), then STR 55 -> DEX 45 -> STR 75 -> DEX 60 -> VIT
-            if p._pBaseDex < 28 and can_dex:
+            # Warrior Floors 1-2: strictly STR & DEX (block + weapon/armor reqs before VIT/MAG)
+            if early_str_dex_only:
+                if p._pBaseDex < 30 and can_dex:
+                    stat = StatCommand.ADDDEX
+                elif p._pBaseStr < 45 and can_str:
+                    stat = StatCommand.ADDSTR
+                elif p._pBaseDex < 35 and can_dex:
+                    stat = StatCommand.ADDDEX
+                elif can_str:
+                    stat = StatCommand.ADDSTR
+                else:
+                    stat = StatCommand.ADDDEX if can_dex else None
+            # Warrior L3+: DEX 28 -> STR 50 -> VIT 40 -> DEX 45 -> VIT 65 -> STR 75 -> DEX 60 -> VIT 85 (survive Hell Advocates)
+            elif p._pBaseDex < 28 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pBaseStr < 55 and can_str:
+            elif p._pBaseStr < 50 and can_str:
                 stat = StatCommand.ADDSTR
+            elif p._pBaseVit < 40 and can_vit:
+                stat = StatCommand.ADDVIT
             elif p._pBaseDex < 45 and can_dex:
                 stat = StatCommand.ADDDEX
+            elif p._pBaseVit < 65 and can_vit:
+                stat = StatCommand.ADDVIT
             elif p._pBaseStr < 75 and can_str:
                 stat = StatCommand.ADDSTR
             elif p._pBaseDex < 60 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pBaseVit < 45 and can_vit:
+            elif p._pBaseVit < 85 and can_vit:
                 stat = StatCommand.ADDVIT
             elif can_str:
                 stat = StatCommand.ADDSTR
@@ -325,11 +396,45 @@ class KnapsackManager:
                 return 0
             return int(eq._iAC) + max(0, int(eq._iPLAC))
 
+        def _slot_low_dur_needs_backup(slot: int) -> bool:
+            if p._pClass == HeroClass.WARRIOR:
+                return False
+            if slot >= len(p.InvBody) or p.InvBody[slot] < 0:
+                return False
+            eq = items_by_id.get(p.InvBody[slot])
+            if eq is None or eq._iMaxDur == DUR_INDESTRUCTIBLE or eq._iMaxDur <= 0:
+                return False
+            return eq._iDurability <= 5 or (eq._iDurability / float(eq._iMaxDur)) <= 0.25
+
         weapon = items_by_id.get(p.InvBody[EquipSlot.LEFTHAND]) if len(p.InvBody) > EquipSlot.LEFTHAND else None
-        is_two_handed = weapon is not None and weapon._itype in {ItemType.BOW, ItemType.STAFF}
+        is_two_handed = weapon is not None and weapon._itype in {ItemType.AXE, ItemType.BOW, ItemType.STAFF}
         shield_needed = not is_two_handed and _slot_empty_or_broken(EquipSlot.RIGHTHAND)
         armor_needed = _slot_empty_or_broken(EquipSlot.BODY)
         helm_needed = _slot_empty_or_broken(EquipSlot.HEAD)
+        shield_backup_needed = not is_two_handed and _slot_low_dur_needs_backup(EquipSlot.RIGHTHAND)
+        armor_backup_needed = _slot_low_dur_needs_backup(EquipSlot.BODY)
+        helm_backup_needed = _slot_low_dur_needs_backup(EquipSlot.HEAD)
+        has_inv_armor_backup = any(
+            iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}
+            and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 3)
+            for iid in p.InvList
+        )
+        has_inv_helm_backup = any(
+            iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._itype == ItemType.HELM
+            and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 3)
+            for iid in p.InvList
+        )
+        has_inv_shield_backup = any(
+            iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._itype == ItemType.SHIELD
+            and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 3)
+            for iid in p.InvList
+        )
         eq_shield_ac = _equipped_ac(EquipSlot.RIGHTHAND)
         eq_armor_ac = _equipped_ac(EquipSlot.BODY)
         eq_helm_ac = _equipped_ac(EquipSlot.HEAD)
@@ -337,6 +442,11 @@ class KnapsackManager:
             1
             for iid in list(p.SpdList) + list(p.InvList)
             if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
+        )
+        held_manas = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in (POTION_MISC_IDS - HEALING_POTION_MISC_IDS)
         )
         held_id_scrolls = sum(
             1
@@ -365,6 +475,11 @@ class KnapsackManager:
             1
             for iid in list(p.SpdList) + list(p.InvList)
             if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
+        )
+        held_manas = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in (POTION_MISC_IDS - HEALING_POTION_MISC_IDS)
         )
         held_id_scrolls = sum(
             1
@@ -419,6 +534,7 @@ class KnapsackManager:
             useful_spell_mask |= 1 << (sp - 1)
         has_useful_caster_spell = bool(int(p._pMemSpells) & useful_spell_mask)
 
+        fit_cache: dict[tuple[int, int], bool] = {}
         best: tuple[float, int, tuple[int, int]] | None = None
         for gid in frame.groundItemID:
             if gid in ignored_item_ids:
@@ -426,9 +542,24 @@ class KnapsackManager:
             it = items_by_id.get(gid)
             if it is None:
                 continue
+            if it._itype != ItemType.GOLD:
+                belt_ok = free_belt and (
+                    it._iMiscId in POTION_MISC_IDS
+                    or it._iMiscId in ELIXIR_MISC_IDS
+                    or it._iMiscId in SCROLL_MISC_IDS
+                )
+                if not belt_ok:
+                    if not free_inv:
+                        continue
+                    iw, ih = item_grid_size(it)
+                    if (iw, ih) not in fit_cache:
+                        fit_cache[(iw, ih)] = find_free_grid_rect(p.InvGrid, iw, ih) is not None
+                    if not fit_cache[(iw, ih)]:
+                        continue
             if (
                 int(it._iMagical) != ItemQuality.NORMAL
                 and it._iIdentified
+                and int(it._iMagical) != ItemQuality.UNIQUE
                 and (it._iPLToHit < 0 or it._iPLAC < 0 or it._iPLDam < 0)
             ):
                 continue
@@ -443,6 +574,13 @@ class KnapsackManager:
                 if not free_belt and not free_inv:
                     continue
                 score = 108.0
+            elif (
+                int(it._iMagical) == ItemQuality.UNIQUE
+                and it._itype not in {ItemType.MISC, ItemType.GOLD}
+                and free_inv
+                and int(it._iMinStr) <= p._pStrength + 30
+            ):
+                score = 97.0
             elif it._iMiscId in {ItemMiscId.IMISC_REJUV, ItemMiscId.IMISC_FULLREJUV}:
                 if not free_belt and not free_inv:
                     continue
@@ -540,6 +678,9 @@ class KnapsackManager:
                     )
                 )
             ):
+                max_str_reach = p._pStrength + (30 if p._pClass == HeroClass.SORCERER else (20 if p._pClass == HeroClass.ROGUE else 35))
+                if int(it._iMinStr) > max_str_reach:
+                    continue
                 cand_ac = infer_ground_ac(it)
                 is_fb_ground = (
                     bool(int(it._iFlags) & 0x00008000)
@@ -548,6 +689,8 @@ class KnapsackManager:
                 )
                 if shield_needed or (p._pClass == HeroClass.ROGUE and is_fb_ground):
                     score = 86.0
+                elif shield_backup_needed and not has_inv_shield_backup:
+                    score = 81.0
                 elif cand_ac > eq_shield_ac or is_fb_ground:
                     score = 82.0 if is_fb_ground else 80.0
                 elif it._iMagical > 0 and cand_ac >= eq_shield_ac and fill_ratio < 0.70:
@@ -555,9 +698,14 @@ class KnapsackManager:
                 else:
                     continue
             elif it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR} and free_inv:
+                max_str_reach = p._pStrength + (30 if p._pClass == HeroClass.SORCERER else (20 if p._pClass == HeroClass.ROGUE else 35))
+                if int(it._iMinStr) > max_str_reach:
+                    continue
                 cand_ac = infer_ground_ac(it)
                 if armor_needed:
                     score = 86.0
+                elif armor_backup_needed and not has_inv_armor_backup:
+                    score = 81.0
                 elif cand_ac > eq_armor_ac:
                     score = 80.0
                 elif it._iMagical > 0 and cand_ac >= eq_armor_ac and fill_ratio < 0.70:
@@ -565,9 +713,14 @@ class KnapsackManager:
                 else:
                     continue
             elif it._itype == ItemType.HELM and free_inv:
+                max_str_reach = p._pStrength + (30 if p._pClass == HeroClass.SORCERER else (20 if p._pClass == HeroClass.ROGUE else 35))
+                if int(it._iMinStr) > max_str_reach:
+                    continue
                 cand_ac = infer_ground_ac(it)
                 if helm_needed:
                     score = 84.0
+                elif helm_backup_needed and not has_inv_helm_backup:
+                    score = 79.0
                 elif cand_ac > eq_helm_ac:
                     score = 78.0
                 elif it._iMagical > 0 and cand_ac >= eq_helm_ac and fill_ratio < 0.70:
@@ -580,15 +733,22 @@ class KnapsackManager:
                 if p._pClass == HeroClass.SORCERER:
                     score = 92.0
                 elif has_useful_caster_spell:
-                    score = 60.0
+                    if held_manas >= 8 or fill_ratio >= 0.78:
+                        continue
+                    score = 72.0 if held_manas < 4 else 56.0
                 else:
-                    continue
+                    # Non-casters without spells: keep at most 2 mana pots (in case a Healing book drops)
+                    if held_manas >= 2 or fill_ratio >= 0.65:
+                        continue
+                    score = 50.0
             elif it._itype == ItemType.GOLD:
-                if (p._pGold >= 2500 or dist > 6) and (p._pGold >= 1200 or fill_ratio >= config.skip_gold_knapsack_ratio):
+                base_lvl_g = ((max(1, int(frame.currlevel)) - 1) % 16) + 1
+                gold_cap = 10000 if base_lvl_g >= 14 else 2500
+                if (p._pGold >= gold_cap or dist > 6) and (p._pGold >= 1200 or fill_ratio >= config.skip_gold_knapsack_ratio):
                     continue
                 if fill_ratio >= config.skip_gold_knapsack_ratio:
                     continue
-                score = 55.0 if p._pGold < 600 else 28.0
+                score = 55.0 if p._pGold < 600 else (42.0 if base_lvl_g >= 14 else 28.0)
             elif it._iMagical > 0 and free_inv and (
                 it._itype in {ItemType.RING, ItemType.AMULET}
                 or (int(it._iPLMag) > 0 and not has_mag_swap and fill_ratio < 0.70)

@@ -156,6 +156,7 @@ async def test_replay_warrior_live_match_flags_low_level_diablo_and_renders_html
         port=0,
         max_ticks=12000,
         inject_leaks=True,
+        realistic=False,
     ) as sim:
         proxy = IronmanEvaluatorProxy(
             engine_host="127.0.0.1",

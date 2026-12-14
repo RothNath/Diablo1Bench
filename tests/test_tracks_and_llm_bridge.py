@@ -1,0 +1,419 @@
+"""Tests for Track A (Direct LLM Play) vs. Track B (Expert Systems) pathways."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from dait.constants import (
+    DEFAULT_MAX_THINK_TIME_SECONDS,
+    DEFAULT_STALL_MAX_SECONDS,
+    LLM_DEFAULT_MAX_THINK_TIME_SECONDS,
+    LLM_DEFAULT_STALL_MAX_SECONDS,
+    CompetitionTrack,
+    HeroClass,
+)
+from dait.ledger.store import LedgerStore
+from dait.llm import (
+    DirectPlayController,
+    DirectPlayHTTPBridge,
+    fetch_bridge_state,
+    send_bridge_action,
+)
+from dait.proxy.evaluator import IronmanEvaluatorProxy
+from dait.replay import read_replay
+from dait.rules.models import EnforcementMode
+from dait.simulator.interactive_sim import InteractiveDAPIServer
+
+
+def test_ledger_dual_track_separation_and_tamper_detection(tmp_path: Path) -> None:
+    db = tmp_path / "ledger.sqlite"
+    store = LedgerStore(db)
+
+    r_llm = store.commit_run_start(
+        agent_id="gemini-direct",
+        agent_version="1.0",
+        hero_class="Warrior",
+        engine_version="DevilutionX",
+        mode="official",
+        track=CompetitionTrack.LLM.value,
+    )
+    store.finalize_run(
+        run_id=r_llm.run_id,
+        status="PLAYER_DEATH",
+        max_depth=4,
+        final_xp=4200,
+        ironman_clear=False,
+    )
+
+    r_exp = store.commit_run_start(
+        agent_id="ironman-bot",
+        agent_version="2.0",
+        hero_class="Warrior",
+        engine_version="DevilutionX",
+        mode="official",
+        track=CompetitionTrack.EXPERT.value,
+    )
+    store.finalize_run(
+        run_id=r_exp.run_id,
+        status="PLAYER_DEATH",
+        max_depth=12,
+        final_xp=55000,
+        ironman_clear=False,
+    )
+
+    ok, errs = store.verify_chain()
+    assert ok, f"Unexpected chain errors: {errs}"
+
+    lb_llm = store.get_leaderboard(mode="official", track="llm")
+    lb_exp = store.get_leaderboard(mode="official", track="expert")
+    lb_all = store.get_leaderboard(mode="official", track=None)
+
+    assert len(lb_llm) == 1
+    assert lb_llm[0].agent_id == "gemini-direct"
+    assert lb_llm[0].track == "llm"
+
+    assert len(lb_exp) == 1
+    assert lb_exp[0].agent_id == "ironman-bot"
+    assert lb_exp[0].track == "expert"
+
+    assert len(lb_all) == 2
+
+    # Tamper attempt: reclassify an expert run as Track A LLM -> hash chain must fail
+    conn = sqlite3.connect(str(db))
+    conn.execute("UPDATE runs SET track = 'llm' WHERE run_id = ?", (r_exp.run_id,))
+    conn.commit()
+    conn.close()
+
+    ok_after, errs_after = store.verify_chain()
+    assert not ok_after
+    assert any("tamper" in e.lower() for e in errs_after)
+
+
+def test_proxy_track_defaults(tmp_path: Path) -> None:
+    p_llm = IronmanEvaluatorProxy(
+        ledger_path=tmp_path / "l1.sqlite",
+        artifacts_root=tmp_path / "r1",
+        track=CompetitionTrack.LLM,
+        is_simulator=True,
+    )
+    assert p_llm.track == "llm"
+    assert p_llm.max_think_time_seconds == LLM_DEFAULT_MAX_THINK_TIME_SECONDS
+    assert p_llm.stall_max_seconds == LLM_DEFAULT_STALL_MAX_SECONDS
+
+    p_exp = IronmanEvaluatorProxy(
+        ledger_path=tmp_path / "l2.sqlite",
+        artifacts_root=tmp_path / "r2",
+        track=CompetitionTrack.EXPERT,
+        is_simulator=True,
+    )
+    assert p_exp.track == "expert"
+    assert p_exp.max_think_time_seconds == DEFAULT_MAX_THINK_TIME_SECONDS
+    assert p_exp.stall_max_seconds == DEFAULT_STALL_MAX_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_direct_play_controller_and_http_bridge_e2e(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "ledger.sqlite"
+    runs_dir = tmp_path / "runs"
+
+    sim = InteractiveDAPIServer(
+        seed=101,
+        hero_class=HeroClass.WARRIOR,
+        host="127.0.0.1",
+        port=0,
+        max_ticks=500,
+        realistic=True,
+    )
+    sim_port = await sim.start()
+    try:
+        ev_proxy = IronmanEvaluatorProxy(
+            engine_host="127.0.0.1",
+            engine_port=sim_port,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            ledger_path=ledger_path,
+            artifacts_root=runs_dir,
+            agent_id="test-llm-warrior",
+            agent_version="0.1.0",
+            mode=EnforcementMode.SIMULATOR,
+            track=CompetitionTrack.LLM,
+            is_simulator=True,
+        )
+        proxy_task = asyncio.create_task(ev_proxy.serve_one_run(timeout=20.0))
+        while ev_proxy.bound_port == 0:
+            if proxy_task.done():
+                await proxy_task
+            await asyncio.sleep(0.01)
+
+        ctrl = DirectPlayController(host="127.0.0.1", port=ev_proxy.bound_port)
+        bridge = DirectPlayHTTPBridge(ctrl, host="127.0.0.1", port=0, backend_label="simulator")
+        try:
+            init_obs = await ctrl.connect()
+            assert init_obs["ok"] is True
+            assert init_obs["state"]["hero"]["class"] == "Warrior"
+            bport = await bridge.start()
+            base_url = f"http://127.0.0.1:{bport}"
+
+            # 1) GET /state via HTTP client
+            st = await asyncio.to_thread(fetch_bridge_state, base_url)
+            assert st["ok"] is True
+            assert st["track"] == "llm"
+            assert st["backend"] == "simulator"
+            px = st["state"]["hero"]["x"]
+            py = st["state"]["hero"]["y"]
+
+            # 2) POST /action: wait 3 ticks
+            w_res = await asyncio.to_thread(send_bridge_action, "wait", {"ticks": 3}, url=base_url)
+            assert w_res["ok"] is True
+            assert w_res["ticks"] >= 3
+
+            # 3) Damage Warrior's Short Sword directly in sim to verify Warrior Repair skill sequence
+            sword_id = st["state"]["equipped"]["HAND_L"]["id"]
+            sim.items[sword_id].durability = 5
+            rep_res = await asyncio.to_thread(
+                send_bridge_action, "repair", {"item_id": sword_id}, url=base_url
+            )
+            assert rep_res["ok"] is True
+            repaired_sword = rep_res["state"]["equipped"]["HAND_L"]
+            assert repaired_sword["durability"] == repaired_sword["max_dur"]
+            assert repaired_sword["durability"] > 5
+
+            # 4) Verify move --force works cleanly
+            mv_res = await asyncio.to_thread(
+                send_bridge_action, "move", {"x": px + 1, "y": py, "ticks": 15, "force": True}, url=base_url
+            )
+            assert mv_res["ok"] is True
+
+            # 5) Quit cleanly via HTTP bridge
+            q_res = await asyncio.to_thread(send_bridge_action, "quit", {}, url=base_url)
+            assert q_res["ok"] is True
+            assert q_res["done"] is True
+        finally:
+            await bridge.stop()
+            await ctrl.close()
+
+        proxy_res = await proxy_task
+        assert proxy_res.track == "llm"
+        assert proxy_res.replay_path is not None and proxy_res.replay_path.exists()
+
+        # Verify replay header carries track="llm"
+        header, _ticks, _footer = read_replay(proxy_res.replay_path)
+        assert header.track == "llm"
+
+        # Verify ledger recorded run under track="llm" and NOT track="expert"
+        store = LedgerStore(ledger_path)
+        chain_ok, errs = store.verify_chain()
+        assert chain_ok, f"Chain errors: {errs}"
+        assert len(store.get_leaderboard(mode="simulator", track="llm")) == 1
+        assert len(store.get_leaderboard(mode="simulator", track="expert")) == 0
+    finally:
+        await sim.stop()
+
+
+def _make_frame(
+    px: int = 50,
+    py: int = 50,
+    pmode: int = 0,
+    hp: int = 50,
+    max_hp: int = 50,
+) -> "game_pb2.FrameUpdate":
+    from dait.proto import game_pb2
+
+    frame = game_pb2.FrameUpdate(currlevel=1)
+    p = frame.playerData.add()
+    p._px = px
+    p._py = py
+    p._pmode = pmode
+    p._pHitPoints = hp << 6
+    p._pMaxHP = max_hp << 6
+    p._pMaxMana = 10 << 6
+    p._pMana = 10 << 6
+    p._pLevel = 1
+    p._pName = "Hero"
+    p.SpdList.extend([-1] * 8)
+    return frame
+
+
+def test_observer_closed_vs_open_door_devilutionx_wire() -> None:
+    from dait.llm.observer import DirectPlayMemory, build_observation_dict
+
+    frame = _make_frame(px=65, py=53)
+    d_closed = frame.objectData.add()
+    d_closed.index = 108
+    d_closed.type = 1
+    d_closed.x = 66
+    d_closed.y = 53
+    d_closed.solid = False  # DevilutionX sends solid=False on doors
+    d_closed.doorState = 0
+    d_closed.selectable = True
+
+    d_open = frame.objectData.add()
+    d_open.index = 109
+    d_open.type = 2
+    d_open.x = 64
+    d_open.y = 53
+    d_open.solid = False
+    d_open.doorState = 1
+    d_open.selectable = True
+
+    mem = DirectPlayMemory()
+    mem.update(frame)
+    obs = build_observation_dict(frame, mem)
+    by_idx = {o["index"]: o for o in obs["objects"]}
+    assert by_idx[108]["kind"] == "ClosedDoor"
+    assert by_idx[108]["solid"] is True
+    assert by_idx[108]["door_state"] == 0
+    assert by_idx[109]["kind"] == "Door"
+    assert by_idx[109]["solid"] is False
+    assert by_idx[109]["door_state"] == 1
+
+
+def test_controller_spell_aliases() -> None:
+    from dait.constants import SpellID
+    from dait.llm.controller import _resolve_spell_id
+
+    assert _resolve_spell_id("heal") == int(SpellID.HEALING)
+    assert _resolve_spell_id("SPL_HEALING") == int(SpellID.HEALING)
+    assert _resolve_spell_id("tp") == int(SpellID.TOWN_PORTAL)
+    assert _resolve_spell_id("town-portal") == int(SpellID.TOWN_PORTAL)
+    assert _resolve_spell_id("ident") == int(SpellID.IDENTIFY)
+    assert _resolve_spell_id("repair") == int(SpellID.ITEM_REPAIR)
+    assert _resolve_spell_id("2") == 2
+
+
+@pytest.mark.asyncio
+async def test_controller_operate_devilutionx_door_waits_for_doorstate() -> None:
+    ctrl = DirectPlayController()
+    frame = _make_frame(px=65, py=53)
+    d = frame.objectData.add()
+    d.index = 108
+    d.type = 1
+    d.x = 66
+    d.y = 53
+    d.solid = False
+    d.doorState = 0
+    d.selectable = True
+    ctrl.frame = frame
+
+    sent: list[list[str]] = []
+
+    async def fake_step(cmds):
+        sent.append([c.WhichOneof("command") for c in cmds])
+        ctrl.ticks += 1
+        # Simulate DevilutionX 3-tick command latency before door opens
+        if ctrl.ticks >= 3:
+            ctrl.frame.objectData[0].doorState = 1
+        return ctrl.frame
+
+    ctrl._step = fake_step  # type: ignore[method-assign]
+    res = await ctrl.execute_action("operate", {"obj_idx": 108, "ticks": 15})
+    assert res["ok"] is True
+    assert ctrl.ticks == 3
+    assert sent[0] == ["operateObject"]
+    assert any("Operated door obj=108 in 3t" in e for e in res["events"])
+
+
+@pytest.mark.asyncio
+async def test_controller_use_belt_scroll_and_potion() -> None:
+    from dait.constants import ItemMiscId, SpellID, SpellType
+
+    ctrl = DirectPlayController()
+    frame = _make_frame(px=49, py=34, hp=9, max_hp=70)
+    frame.playerData[0].SpdList[0] = 75
+    frame.playerData[0].SpdList[1] = 76
+
+    scroll = frame.itemData.add()
+    scroll.ID = 75
+    scroll._iMiscId = int(ItemMiscId.IMISC_SCROLL)
+    scroll._iSpell = int(SpellID.HEALING)
+    scroll._iName = "Scroll of Healing"
+
+    pot = frame.itemData.add()
+    pot.ID = 76
+    pot._iMiscId = int(ItemMiscId.IMISC_HEAL)
+    pot._iName = "Potion of Healing"
+    ctrl.frame = frame
+
+    recorded_cmds = []
+
+    async def fake_step(cmds):
+        recorded_cmds.append(cmds)
+        ctrl.ticks += 1
+        # Scroll resolves after 4 ticks
+        if ctrl.ticks == 4:
+            ctrl.frame.playerData[0].SpdList[0] = -1
+            ctrl.frame.playerData[0]._pHitPoints = 39 << 6
+        return ctrl.frame
+
+    ctrl._step = fake_step  # type: ignore[method-assign]
+
+    res_scroll = await ctrl.execute_action("use-belt", {"slot": 0})
+    assert res_scroll["ok"] is True
+    assert recorded_cmds[0][0].WhichOneof("command") == "setSpell"
+    assert recorded_cmds[0][0].setSpell.spellID == int(SpellID.HEALING)
+    assert recorded_cmds[0][0].setSpell.spellType == int(SpellType.SCROLL)
+    assert recorded_cmds[1][0].WhichOneof("command") == "castXY"
+    assert ctrl.frame.playerData[0].SpdList[0] == -1
+    assert any("Scroll of Healing" in e for e in res_scroll["events"])
+
+    # Normal healing potion should still send instant useBeltItem
+    recorded_cmds.clear()
+    res_pot = await ctrl.execute_action("use-belt", {"slot": 1})
+    assert res_pot["ok"] is True
+    assert len(recorded_cmds) == 1
+    assert recorded_cmds[0][0].WhichOneof("command") == "useBeltItem"
+    assert recorded_cmds[0][0].useBeltItem.slot == 1
+
+
+@pytest.mark.asyncio
+async def test_controller_move_force_recovers_from_gothit() -> None:
+    from dait.constants import PlayerMode
+
+    ctrl = DirectPlayController()
+    ctrl.frame = _make_frame(px=52, py=37, pmode=int(PlayerMode.PM_GOTHIT), hp=25, max_hp=70)
+    move_cmds = 0
+
+    async def fake_step(cmds):
+        nonlocal move_cmds
+        if any(c.WhichOneof("command") == "move" for c in cmds):
+            move_cmds += 1
+        ctrl.ticks += 1
+        # Stay in PM_GOTHIT for 13 ticks (past the old 12-tick abort limit), then recover and step
+        if ctrl.ticks == 14:
+            ctrl.frame.playerData[0]._pmode = int(PlayerMode.PM_STAND)
+        elif ctrl.ticks >= 15:
+            ctrl.frame.playerData[0]._px = 52
+            ctrl.frame.playerData[0]._py = 36
+        return ctrl.frame
+
+    ctrl._step = fake_step  # type: ignore[method-assign]
+    res = await ctrl.execute_action("move", {"x": 52, "y": 36, "ticks": 30, "force": True})
+    assert res["ok"] is True
+    assert move_cmds >= 3
+    assert any("Arrived (52,36)" in e for e in res["events"])
+
+
+@pytest.mark.asyncio
+async def test_controller_get_detects_gold_stack_merge() -> None:
+    ctrl = DirectPlayController()
+    frame = _make_frame(px=50, py=50)
+    frame.groundItemID.append(99)
+    ctrl.frame = frame
+
+    async def fake_step(cmds):
+        ctrl.ticks += 1
+        # Gold merges into existing stack on tick 2 -> disappears from groundItemID, not added to InvList
+        if ctrl.ticks >= 2:
+            del ctrl.frame.groundItemID[:]
+        return ctrl.frame
+
+    ctrl._step = fake_step  # type: ignore[method-assign]
+    res = await ctrl.execute_action("get", {"item_id": 99, "ticks": 45})
+    assert res["ok"] is True
+    assert ctrl.ticks == 2
+    assert any("Picked up item 99 in 2t" in e for e in res["events"])

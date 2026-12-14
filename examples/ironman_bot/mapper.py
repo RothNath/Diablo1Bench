@@ -12,11 +12,14 @@ import heapq
 from dataclasses import dataclass, field
 
 from dait.constants import (
+    BOOK_OBJECT_IDS,
     DOOR_OBJECT_IDS,
+    FOUNTAIN_OBJECT_IDS,
     LEVER_OBJECT_IDS,
     LOOT_CONTAINER_OBJECT_IDS,
     ObjectId,
     SHRINE_OBJECT_IDS,
+    TRAPPABLE_CONTAINER_OBJECT_IDS,
     TriggerType,
 )
 from dait.proto import game_pb2
@@ -42,6 +45,8 @@ class FloorMemory:
     solid_objects: set[tuple[int, int]] = field(default_factory=set)
     shrines: dict[tuple[int, int], tuple[int, int, int]] = field(default_factory=dict)  # (x,y)->(index, otype, shrine_type)
     visited_shrines: set[tuple[int, int]] = field(default_factory=set)
+    fountains: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)  # (x,y)->(index, otype)
+    visited_fountains: set[tuple[int, int]] = field(default_factory=set)
     containers: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)  # (x,y)->(index, otype)
     opened_containers: set[tuple[int, int]] = field(default_factory=set)
     levers: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)  # (x,y)->(index, otype)
@@ -207,10 +212,17 @@ class FogOfWarMapper:
                     mem.shrines[pos] = (int(obj.index), int(obj.type), int(obj.shrineType))
                     if not obj.selectable:
                         mem.visited_shrines.add(pos)
+                elif obj.type in FOUNTAIN_OBJECT_IDS:
+                    if obj.selectable and pos not in mem.visited_fountains:
+                        mem.fountains[pos] = (int(obj.index), int(obj.type))
+                    else:
+                        mem.visited_fountains.add(pos)
+                        mem.fountains.pop(pos, None)
                 elif obj.type in LEVER_OBJECT_IDS or (
                     int(frame.currlevel) == 16
                     and obj.type not in SHRINE_OBJECT_IDS
                     and obj.type not in LOOT_CONTAINER_OBJECT_IDS
+                    and obj.type not in BOOK_OBJECT_IDS
                     and obj.selectable
                 ):
                     if obj.selectable and pos not in mem.pulled_levers:
@@ -218,7 +230,7 @@ class FogOfWarMapper:
                     else:
                         mem.pulled_levers.add(pos)
                         mem.levers.pop(pos, None)
-                elif obj.type in LOOT_CONTAINER_OBJECT_IDS:
+                elif obj.type in LOOT_CONTAINER_OBJECT_IDS or obj.type in BOOK_OBJECT_IDS or obj.type in TRAPPABLE_CONTAINER_OBJECT_IDS:
                     if obj.selectable and pos not in mem.opened_containers:
                         mem.containers[pos] = (int(obj.index), int(obj.type))
                     else:
@@ -231,6 +243,37 @@ class FogOfWarMapper:
                     mem.solid_objects.discard(pos)
 
         return mem
+
+    def has_missile_los(
+        self,
+        mem: FloorMemory,
+        start: tuple[int, int],
+        goal: tuple[int, int],
+    ) -> bool:
+        """True if projectiles can travel from `start` to `goal` (allows grated walls where stopMissile is False)."""
+        x0, y0 = start
+        x1, y1 = goal
+        dx = abs(x1 - x0)
+        dy = abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err = dx - dy
+        cx, cy = x0, y0
+        while (cx, cy) != (x1, y1):
+            if (cx, cy) != start and (cx, cy) != goal:
+                if (cx, cy) in mem.stop_missile:
+                    return False
+                door = mem.doors.get((cx, cy))
+                if door is not None and door[1] == 0:
+                    return False
+            e2 = 2 * err
+            if e2 > -dy:
+                err -= dy
+                cx += sx
+            if e2 < dx:
+                err += dx
+                cy += sy
+        return True
 
     def is_near_fog(self, mem: FloorMemory, pos: tuple[int, int], radius: int = 2) -> bool:
         """True if any tile within `radius` of `pos` has not yet been seen."""
@@ -303,6 +346,57 @@ class FogOfWarMapper:
         mem.choke_cache[key] = res
         return res
 
+    def bounded_bfs_distances(
+        self,
+        mem: FloorMemory,
+        start: tuple[int, int],
+        *,
+        max_dist: int = 10,
+        monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+        record_monster_hits: bool = False,
+    ) -> dict[tuple[int, int], int]:
+        """Single-pass bounded BFS ('Dijkstra map') returning exact shortest-path steps from `start`.
+
+        Replaces repeated per-monster / per-container A* calls with one O(area) deque sweep.
+        """
+        walkable = mem.walkable
+        forbidden = mem.forbidden_tiles
+        solid_objects = mem.solid_objects
+        closed_doors = {pos for pos, d in mem.doors.items() if d[1] == 0}
+        dists: dict[tuple[int, int], int] = {start: 0}
+        q: deque[tuple[int, int, int]] = deque([(start[0], start[1], 0)])
+        popleft = q.popleft
+        append = q.append
+        offsets = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        while q:
+            cx, cy, d = popleft()
+            if d >= max_dist:
+                continue
+            nd = d + 1
+            for dx, dy in offsets:
+                nx = cx + dx
+                ny = cy + dy
+                nxt = (nx, ny)
+                if nxt in dists:
+                    continue
+                if nxt in forbidden or nxt in solid_objects or nxt in closed_doors or nxt not in walkable:
+                    continue
+                if dx != 0 and dy != 0:
+                    c1 = (cx + dx, cy)
+                    c2 = (cx, cy + dy)
+                    if (
+                        (c1 not in walkable or c1 in solid_objects or c1 in closed_doors)
+                        and (c2 not in walkable or c2 in solid_objects or c2 in closed_doors)
+                    ):
+                        continue
+                if nxt in monster_positions:
+                    if record_monster_hits:
+                        dists[nxt] = nd
+                    continue
+                dists[nxt] = nd
+                append((nx, ny, nd))
+        return dists
+
     def astar_path(
         self,
         mem: FloorMemory,
@@ -311,6 +405,7 @@ class FogOfWarMapper:
         *,
         monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
         allow_closed_doors: bool = False,
+        max_expansions: int = 2400,
     ) -> list[tuple[int, int]] | None:
         if start == goal:
             return [start]
@@ -320,33 +415,37 @@ class FogOfWarMapper:
         forbidden_adj = mem.forbidden_adjacent
         solid_objects = mem.solid_objects
         doors = mem.doors
+        closed_doors = frozenset() if allow_closed_doors else {pos for pos, d in doors.items() if d[1] == 0}
 
-        def passable(pos: tuple[int, int]) -> bool:
-            if pos == goal:
-                if pos in forbidden:
-                    return False
-                door = doors.get(pos)
-                if allow_closed_doors and door is not None and door[1] == 0:
-                    return True
-                return pos in walkable
-            if pos in monster_positions or pos in forbidden or pos in solid_objects:
-                return False
-            door = doors.get(pos)
-            if door is not None:
-                if door[1] == 0:
-                    return allow_closed_doors
-                return pos in walkable
-            return pos in walkable
+        if goal in forbidden:
+            return None
+        if goal not in walkable:
+            gdoor = doors.get(goal)
+            if not (allow_closed_doors and gdoor is not None and gdoor[1] == 0):
+                return None
 
-        if max(abs(goal[0] - start[0]), abs(goal[1] - start[1])) == 1 and passable(goal):
+        gx, gy = goal
+        sx, sy = start
+        dx0 = gx - sx
+        if dx0 < 0:
+            dx0 = -dx0
+        dy0 = gy - sy
+        if dy0 < 0:
+            dy0 = -dy0
+        h0 = dx0 if dx0 >= dy0 else dy0
+        if h0 == 1:
             return [start, goal]
 
-        pq: list[tuple[int, int, tuple[int, int]]] = [(max(abs(goal[0] - start[0]), abs(goal[1] - start[1])), 0, start)]
+        heappush = heapq.heappush
+        heappop = heapq.heappop
+        pq: list[tuple[int, int, tuple[int, int]]] = [(h0, 0, start)]
         best_g: dict[tuple[int, int], int] = {start: 0}
         parent: dict[tuple[int, int], tuple[int, int] | None] = {start: None}
+        offsets = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+        expansions = 0
 
         while pq:
-            _, g, cur = heapq.heappop(pq)
+            _, g, cur = heappop(pq)
             if cur == goal:
                 path: list[tuple[int, int]] = []
                 node: tuple[int, int] | None = cur
@@ -355,27 +454,46 @@ class FogOfWarMapper:
                     node = parent[node]
                 path.reverse()
                 return path
-            if g > best_g.get(cur, 10**9):
+            if g > best_g[cur]:
                 continue
+            expansions += 1
+            if expansions > max_expansions:
+                return None
             cx, cy = cur
-            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
-                nxt = (cx + dx, cy + dy)
-                if not passable(nxt):
-                    continue
+            for dx, dy in offsets:
+                nx = cx + dx
+                ny = cy + dy
+                nxt = (nx, ny)
+                if nxt != goal:
+                    if (
+                        nxt in monster_positions
+                        or nxt in forbidden
+                        or nxt in solid_objects
+                        or (closed_doors and nxt in closed_doors)
+                        or (nxt not in walkable and not (allow_closed_doors and nxt in doors and doors[nxt][1] == 0))
+                    ):
+                        continue
                 if dx != 0 and dy != 0:
                     c1 = (cx + dx, cy)
                     c2 = (cx, cy + dy)
-                    c1_blk = c1 not in walkable or c1 in solid_objects or (not allow_closed_doors and doors.get(c1) is not None and doors[c1][1] == 0)
-                    c2_blk = c2 not in walkable or c2 in solid_objects or (not allow_closed_doors and doors.get(c2) is not None and doors[c2][1] == 0)
-                    if c1_blk and c2_blk:
+                    if (
+                        (c1 not in walkable or c1 in solid_objects or (closed_doors and c1 in closed_doors))
+                        and (c2 not in walkable or c2 in solid_objects or (closed_doors and c2 in closed_doors))
+                    ):
                         continue
-                step_cost = 25 if (nxt != goal and nxt in forbidden_adj) else 1
-                ng = g + step_cost
-                if ng < best_g.get(nxt, 10**9):
+                ng = g + (25 if (nxt != goal and nxt in forbidden_adj) else 1)
+                prev_g = best_g.get(nxt)
+                if prev_g is None or ng < prev_g:
                     best_g[nxt] = ng
                     parent[nxt] = cur
-                    h = max(abs(goal[0] - nxt[0]), abs(goal[1] - nxt[1]))
-                    heapq.heappush(pq, (ng + h, ng, nxt))
+                    hdx = gx - nx
+                    if hdx < 0:
+                        hdx = -hdx
+                    hdy = gy - ny
+                    if hdy < 0:
+                        hdy = -hdy
+                    h = hdx if hdx >= hdy else hdy
+                    heappush(pq, (ng + h, ng, nxt))
         return None
 
     def astar_path_cached(
@@ -593,20 +711,44 @@ class FogOfWarMapper:
         monster_positions: set[tuple[int, int]],
         *,
         max_dist: int = 8,
+        include_trapped: bool = False,
     ) -> tuple[tuple[int, int], int] | None:
-        """Find nearest reachable safe loot container (chests/racks/sarcophagi/barrels)."""
+        """Find nearest reachable safe loot container (chests/racks/sarcophagi/barrels/books)."""
         if not mem.containers:
             return None
+        trapped_only = {
+            ObjectId.OBJ_TCHEST1,
+            ObjectId.OBJ_TCHEST2,
+            ObjectId.OBJ_TCHEST3,
+            ObjectId.OBJ_BARRELEX,
+        }
         high_prio = {
             ObjectId.OBJ_CHEST1,
             ObjectId.OBJ_CHEST2,
             ObjectId.OBJ_CHEST3,
+            ObjectId.OBJ_TCHEST1,
+            ObjectId.OBJ_TCHEST2,
+            ObjectId.OBJ_TCHEST3,
             ObjectId.OBJ_ARMORSTAND,
             ObjectId.OBJ_WEAPONRACK,
             ObjectId.OBJ_WEAPRACK,
+            ObjectId.OBJ_BOOK2L,
+            ObjectId.OBJ_BOOK2R,
+            ObjectId.OBJ_BOOKSHELF,
+            ObjectId.OBJ_SKELBOOK,
+            ObjectId.OBJ_BOOKCASEL,
+            ObjectId.OBJ_BOOKCASER,
+            ObjectId.OBJ_BOOKSTAND,
+            ObjectId.OBJ_BOOKCANDLE,
+            ObjectId.OBJ_STORYBOOK,
+            ObjectId.OBJ_STEELTOME,
+            ObjectId.OBJ_BOOKSHELFR,
+            ObjectId.OBJ_L5BOOKS,
         }
         candidates: list[tuple[int, int, tuple[int, int], int]] = []
         for pos, (oidx, otype) in mem.containers.items():
+            if not include_trapped and otype in trapped_only:
+                continue
             if pos in mem.opened_containers or pos in self.blacklisted_targets or pos in mem.forbidden_adjacent:
                 continue
             dist = max(abs(pos[0] - px), abs(pos[1] - py))
@@ -615,16 +757,22 @@ class FogOfWarMapper:
             prio = 0 if otype in high_prio else (1 if otype == ObjectId.OBJ_SARC else 2)
             candidates.append((prio, dist, pos, oidx))
         candidates.sort()
+        if not candidates:
+            return None
+        bfs_dists: dict[tuple[int, int], int] | None = None
         for _, dist, pos, oidx in candidates:
             if dist <= 2:
                 return pos, oidx
-            # Route to a safe walkable tile adjacent to the container (since chests/barrels are solid)
+            # Route to a safe walkable tile adjacent to the container using a single bounded BFS
+            if bfs_dists is None:
+                bfs_dists = self.bounded_bfs_distances(
+                    mem, (px, py), max_dist=max_dist + 4, monster_positions=monster_positions
+                )
             cx, cy = pos
             for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
                 adj = (cx + ox, cy + oy)
-                if adj not in monster_positions and self.is_safe_walkable(mem, adj):
-                    if self.astar_path(mem, (px, py), adj, monster_positions=monster_positions) is not None:
-                        return pos, oidx
+                if adj in bfs_dists and adj not in mem.forbidden_adjacent:
+                    return pos, oidx
         return None
 
     def find_exploration_frontier(

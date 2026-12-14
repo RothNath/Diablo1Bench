@@ -234,7 +234,7 @@ class TownWindowController:
         body_armor_empty = len(p.InvBody) > 6 and (p.InvBody[6] < 0 or p.InvBody[0] < 0)
         gris_pot_reserve = 0 if body_armor_empty else pot_reserve
         avail_gold_for_gris = p._pGold - hell_reserve - cain_reserve - repair_reserve - gris_pot_reserve
-        min_gris_gold = 25 if body_armor_empty else 200
+        min_gris_gold = 10 if body_armor_empty else 200
         want_griswold_buy = (
             config.use_town_services
             and not self.griswold_bought_done
