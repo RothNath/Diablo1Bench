@@ -292,6 +292,11 @@ class TownWindowController:
                     ac = int(sit._iAC) + max(0, int(sit._iPLAC))
                     if (not has_shield and ac >= 3) or ac >= eq_shield_ac + 3:
                         gain = (ac - eq_shield_ac) * 1.6
+                elif p._pClass == HeroClass.ROGUE and sit._itype == ItemType.BOW:
+                    dam = _w_avg_dam(sit)
+                    min_delta = 0.9 if (diff == 0 and cur_w_dam <= 3.0) else 2.0
+                    if dam >= cur_w_dam + min_delta:
+                        gain = (dam - cur_w_dam) * 14.0 + (10.0 if diff == 0 else 4.0)
                 elif sit._itype in WEAPON_ITEM_TYPES and not two_handed and not body_armor_empty:
                     dam = _w_avg_dam(sit)
                     if dam >= cur_w_dam + 2.5:

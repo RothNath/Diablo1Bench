@@ -259,11 +259,13 @@ class KnapsackManager:
                     None,
                 )
         elif p._pClass == HeroClass.ROGUE:
-            # Floors 1-2: strictly STR & DEX to unlock bows/armor and maximize To-Hit/damage
+            # Floors 1-2: strictly DEX & STR to maximize bow To-Hit/damage/stunlock before base STR
             if early_str_dex_only:
-                if p._pBaseStr < 25 and can_str:
+                if p._pBaseDex < 40 and can_dex:
+                    stat = StatCommand.ADDDEX
+                elif p._pBaseStr < 25 and can_str:
                     stat = StatCommand.ADDSTR
-                elif p._pBaseDex < 45 and can_dex:
+                elif p._pBaseDex < 50 and can_dex:
                     stat = StatCommand.ADDDEX
                 elif p._pBaseStr < 35 and can_str:
                     stat = StatCommand.ADDSTR
@@ -415,16 +417,12 @@ class KnapsackManager:
 
         weapon = items_by_id.get(p.InvBody[EquipSlot.LEFTHAND]) if len(p.InvBody) > EquipSlot.LEFTHAND else None
         is_two_handed = weapon is not None and weapon._itype in {ItemType.AXE, ItemType.BOW, ItemType.STAFF}
-        shield_needed = not is_two_handed and _slot_empty_or_broken(EquipSlot.RIGHTHAND)
-        armor_needed = _slot_empty_or_broken(EquipSlot.BODY)
-        helm_needed = _slot_empty_or_broken(EquipSlot.HEAD)
-        shield_backup_needed = not is_two_handed and _slot_low_dur_needs_backup(EquipSlot.RIGHTHAND)
-        armor_backup_needed = _slot_low_dur_needs_backup(EquipSlot.BODY)
-        helm_backup_needed = _slot_low_dur_needs_backup(EquipSlot.HEAD)
         has_inv_armor_backup = any(
             iid >= 0
             and iid in items_by_id
             and items_by_id[iid]._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}
+            and (int(items_by_id[iid]._iMagical) == ItemQuality.NORMAL or items_by_id[iid]._iIdentified)
+            and items_by_id[iid]._iMinStr <= p._pStrength
             and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 3)
             for iid in p.InvList
         )
@@ -432,6 +430,8 @@ class KnapsackManager:
             iid >= 0
             and iid in items_by_id
             and items_by_id[iid]._itype == ItemType.HELM
+            and (int(items_by_id[iid]._iMagical) == ItemQuality.NORMAL or items_by_id[iid]._iIdentified)
+            and items_by_id[iid]._iMinStr <= p._pStrength
             and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 3)
             for iid in p.InvList
         )
@@ -441,6 +441,16 @@ class KnapsackManager:
             and items_by_id[iid]._itype == ItemType.SHIELD
             and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 3)
             for iid in p.InvList
+        )
+        shield_needed = not is_two_handed and _slot_empty_or_broken(EquipSlot.RIGHTHAND)
+        armor_needed = _slot_empty_or_broken(EquipSlot.BODY)
+        helm_needed = _slot_empty_or_broken(EquipSlot.HEAD)
+        shield_backup_needed = not is_two_handed and _slot_low_dur_needs_backup(EquipSlot.RIGHTHAND)
+        armor_backup_needed = _slot_low_dur_needs_backup(EquipSlot.BODY) or (
+            p._pClass != HeroClass.WARRIOR and not has_inv_armor_backup and fill_ratio < 0.70
+        )
+        helm_backup_needed = _slot_low_dur_needs_backup(EquipSlot.HEAD) or (
+            p._pClass != HeroClass.WARRIOR and not has_inv_helm_backup and fill_ratio < 0.70
         )
         eq_shield_ac = _equipped_ac(EquipSlot.RIGHTHAND)
         eq_armor_ac = _equipped_ac(EquipSlot.BODY)
@@ -692,12 +702,19 @@ class KnapsackManager:
                         continue
                 else:
                     cand_eff = infer_ground_weapon_avg(it) * _cathedral_mult(int(it._itype))
+                    is_rogue_bow = p._pClass == HeroClass.ROGUE and it._itype == ItemType.BOW
                     if backup_weapon_count == 0:
                         score = 90.0
-                    elif cand_eff > eq_weapon_eff + 0.5:
-                        score = 85.0
-                    elif it._iMagical > 0 and cand_eff >= eq_weapon_eff - 1.0 and fill_ratio < 0.65:
-                        score = 72.0
+                    elif cand_eff >= eq_weapon_eff + 0.45:
+                        score = 92.0 if is_rogue_bow else 85.0
+                    elif (
+                        it._iMagical > 0
+                        and (
+                            (not is_rogue_bow and fill_ratio < 0.65 and cand_eff >= eq_weapon_eff - 1.0)
+                            or (is_rogue_bow and fill_ratio < 0.90 and cand_eff >= eq_weapon_eff)
+                        )
+                    ):
+                        score = 82.0 if is_rogue_bow else 72.0
                     else:
                         continue
             elif it._itype == ItemType.SHIELD and free_inv and (

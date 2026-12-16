@@ -127,7 +127,6 @@ async def test_direct_play_controller_and_http_bridge_e2e(tmp_path: Path) -> Non
         host="127.0.0.1",
         port=0,
         max_ticks=500,
-        realistic=True,
     )
     sim_port = await sim.start()
     try:

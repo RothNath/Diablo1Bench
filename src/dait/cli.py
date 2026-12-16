@@ -418,7 +418,6 @@ def leaderboard(
 )
 @click.option("--max-ticks", default=2500, type=int, show_default=True, help="Max simulation ticks.")
 @click.option("--inject-leaks", is_flag=True, help="Inject synthetic Fog-of-War leaks to test Sanitizer.")
-@click.option("--realistic/--fast", default=True, show_default=True, help="Realistic DevilutionX multi-tick animations, Cathedral L1-L4, and Tristram.")
 def sim_server(
     seed: int,
     host: str,
@@ -426,7 +425,6 @@ def sim_server(
     hero_class: str,
     max_ticks: int,
     inject_leaks: bool,
-    realistic: bool,
 ) -> None:
     """Run an interactive procedural DAPI dungeon server (no MPQ required)."""
     class_map = {
@@ -443,7 +441,6 @@ def sim_server(
             port=port,
             max_ticks=max_ticks,
             inject_leaks=inject_leaks,
-            realistic=realistic,
         )
         bound = await srv.start()
         click.echo(
@@ -574,7 +571,6 @@ def replay_inspect(
     help="[sim] Starting Ironman class.",
 )
 @click.option("--max-ticks", default=15000, type=int, show_default=True, help="[sim] Max simulation ticks.")
-@click.option("--realistic/--fast", default=True, show_default=True, help="[sim] Realistic DevilutionX multi-tick physics.")
 # DevilutionX-only options
 @click.option("--engine-host", default="127.0.0.1", show_default=True, help="[devilutionx] DevilutionX DAPI host.")
 @click.option("--engine-port", default=1025, type=int, show_default=True, help="[devilutionx] DevilutionX DAPI port (0 = UDP auto-discover).")
@@ -594,7 +590,6 @@ def play_llm(
     seed: int,
     hero_class: str,
     max_ticks: int,
-    realistic: bool,
     engine_host: str,
     engine_port: int,
     engine_binary: Path | None,
@@ -620,7 +615,6 @@ def play_llm(
                 host="127.0.0.1",
                 port=0,
                 max_ticks=max_ticks,
-                realistic=realistic,
             )
             upstream_host = "127.0.0.1"
             upstream_port: int | None = await sim_srv.start()
@@ -909,7 +903,6 @@ def llm_quit(ctx: click.Context) -> None:
     help="[sim] Starting Ironman class.",
 )
 @click.option("--max-ticks", default=15000, type=int, show_default=True, help="[sim] Max simulation ticks.")
-@click.option("--realistic/--fast", default=True, show_default=True, help="[sim] Realistic DevilutionX multi-tick physics.")
 # DevilutionX-only options
 @click.option("--engine-host", default="127.0.0.1", show_default=True, help="[devilutionx] DevilutionX DAPI host.")
 @click.option("--engine-port", default=1025, type=int, show_default=True, help="[devilutionx] DevilutionX DAPI port (0 = UDP auto-discover).")
@@ -931,7 +924,6 @@ def play_expert(
     seed: int,
     hero_class: str,
     max_ticks: int,
-    realistic: bool,
     engine_host: str,
     engine_port: int,
     engine_binary: Path | None,
@@ -973,7 +965,6 @@ def play_expert(
                 host="127.0.0.1",
                 port=0,
                 max_ticks=max_ticks,
-                realistic=realistic,
             )
             upstream_host = "127.0.0.1"
             upstream_port: int | None = await sim_srv.start()
@@ -1016,7 +1007,7 @@ def play_expert(
                 if "max_ticks" in sig.parameters:
                     kwargs["max_ticks"] = max_ticks
                 if "devilutionx" in sig.parameters:
-                    kwargs["devilutionx"] = (not is_sim) or realistic
+                    kwargs["devilutionx"] = True
                 if "verbose" in sig.parameters:
                     kwargs["verbose"] = verbose
                 await bot_fn(**kwargs)

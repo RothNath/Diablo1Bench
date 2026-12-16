@@ -50,6 +50,12 @@ from dait.constants import (
 from dait.proto import command_pb2, data_pb2, game_pb2, message_pb2
 from dait.protocol.adapter import is_tile_on_screen
 from dait.protocol.framing import read_message_batch, write_message_batch
+from dait.simulator.item_drops import (
+    compute_ilvl,
+    generate_consumable_kwargs,
+    generate_container_drops,
+    generate_equipment_kwargs,
+)
 
 MAP_SIZE = 48
 
@@ -268,6 +274,46 @@ class _FloorMap:
     spawn_x: int = 25
     spawn_y: int = 25
     dpiece_cache: dict[tuple[int, int, bool], list[data_pb2.TileData]] = field(default_factory=dict)
+    obj_by_chunk: dict[tuple[int, int], list[_SimObject]] = field(default_factory=dict)
+    mob_by_chunk: dict[tuple[int, int], list[_SimMonster]] = field(default_factory=dict)
+    closed_doors: set[tuple[int, int]] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        self.rebuild_spatial_index()
+
+    def rebuild_spatial_index(self) -> None:
+        self.obj_by_chunk.clear()
+        self.mob_by_chunk.clear()
+        self.closed_doors.clear()
+        for o in self.objects:
+            ck = (o.x >> 4, o.y >> 4)
+            self.obj_by_chunk.setdefault(ck, []).append(o)
+            if o.otype in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR} and o.door_state == 0:
+                self.closed_doors.add((o.x, o.y))
+        for m in self.monsters:
+            ck = (m.x >> 4, m.y >> 4)
+            self.mob_by_chunk.setdefault(ck, []).append(m)
+
+    def move_monster(self, m: _SimMonster, nx: int, ny: int) -> None:
+        old_ck = (m.x >> 4, m.y >> 4)
+        new_ck = (nx >> 4, ny >> 4)
+        m.x = nx
+        m.y = ny
+        if old_ck != new_ck:
+            old_list = self.mob_by_chunk.get(old_ck)
+            if old_list is not None:
+                try:
+                    old_list.remove(m)
+                except ValueError:
+                    pass
+            self.mob_by_chunk.setdefault(new_ck, []).append(m)
+
+    def open_door(self, obj: _SimObject) -> None:
+        obj.door_state = 1
+        obj.solid = False
+        obj.selectable = False
+        self.closed_doors.discard((obj.x, obj.y))
+        self.dpiece_cache.clear()
 
 
 class InteractiveDAPIServer:
@@ -283,7 +329,6 @@ class InteractiveDAPIServer:
         max_ticks: int = 2500,
         max_depth_cap: int = 48,
         inject_leaks: bool = False,
-        realistic: bool = True,
     ) -> None:
         self.seed = seed
         self.hero_class = hero_class
@@ -292,8 +337,8 @@ class InteractiveDAPIServer:
         self.max_ticks = max_ticks
         self.max_depth_cap = max_depth_cap
         self.inject_leaks = inject_leaks
-        self.realistic = realistic
-        self._map_size = 96 if realistic else MAP_SIZE
+        self.realistic = True
+        self._map_size = 96
 
         self.bound_port = port
         self._server: asyncio.AbstractServer | None = None
@@ -363,6 +408,7 @@ class InteractiveDAPIServer:
         self.qtext: str = ""
         self.active_store: str = ""  # "", "griswold_root", "griswold_repair", "pepin_root", "pepin_buy", "cain_root", "cain_id"
         self.store_stock: list[int] = []
+        self._dropped_uniques: set[str] = set()
         self._swing_counter = 0
         self._diablo_death_pending_advance = False
         self._nightmare_remake_pending = False
@@ -586,253 +632,6 @@ class InteractiveDAPIServer:
         key = (diff, lvl)
         if key in self.floors:
             return self.floors[key]
-        if self.realistic:
-            return self._ensure_realistic_floor(diff, lvl)
-
-        solid: set[tuple[int, int]] = {(x, y) for x in range(MAP_SIZE) for y in range(MAP_SIZE)}
-        if lvl == 0:
-            # Town plaza (16..34)
-            for x in range(16, 35):
-                for y in range(16, 35):
-                    solid.discard((x, y))
-            triggers = [
-                _SimTrigger(lvl=1, x=25, y=19, ttype=TriggerType.WM_DIABNEXTLVL),
-                _SimTrigger(lvl=5, x=32, y=32, ttype=TriggerType.WM_DIABTOWNWARP),
-            ]
-            fmap = _FloorMap(solid=solid, triggers=triggers, spawn_x=25, spawn_y=25)
-            self.floors[key] = fmap
-            return fmap
-
-        # Procedural 3-room (or 4-room on even depths) dungeon connected by 1-tile doorways
-        floor_rng = random.Random(self.seed * 1009 + diff * 97 + lvl)
-        mid_shift_x = floor_rng.randint(-1, 2)
-        mid_shift_y = floor_rng.randint(-1, 2)
-
-        def carve_rect(x1: int, y1: int, x2: int, y2: int) -> None:
-            for x in range(x1, x2 + 1):
-                for y in range(y1, y2 + 1):
-                    if 1 <= x < MAP_SIZE - 1 and 1 <= y < MAP_SIZE - 1:
-                        solid.discard((x, y))
-
-        # Room 0: Spawn room (6..12, 7..13)
-        carve_rect(6, 7, 12, 13)
-        # 1-tile wide east corridor from (13, 10) to (19, 10)
-        corridor_y = 10
-        carve_rect(13, corridor_y, 19, corridor_y)
-        # Room 1: Central combat room (20..28, 6..14)
-        r1_x1, r1_x2 = 20, 28 + max(0, mid_shift_x)
-        r1_y1, r1_y2 = 6, 14 + max(0, mid_shift_y)
-        carve_rect(r1_x1, r1_y1, r1_x2, r1_y2)
-        # 1-tile wide south corridor at x=24 from y=r1_y2+1 to 21
-        corridor_x = 24
-        carve_rect(corridor_x, r1_y2 + 1, corridor_x, 21)
-        # Room 2: Boss / Stairs room (20..28, 22..29)
-        carve_rect(20, 22, 28, 29)
-
-        objects: list[_SimObject] = [
-            _SimObject(index=1, x=16, y=corridor_y, otype=ObjectId.OBJ_L1LDOOR, solid=True, door_state=0),
-            _SimObject(index=2, x=corridor_x, y=r1_y2 + 2, otype=ObjectId.OBJ_L1RDOOR, solid=True, door_state=0),
-        ]
-
-        # Shrines: alternate safe vs risky Goat Shrine on odd/even floors
-        if lvl % 2 == 1:
-            objects.append(
-                _SimObject(
-                    index=3,
-                    x=22,
-                    y=8,
-                    otype=ObjectId.OBJ_SHRINEL,
-                    shrine_type=ShrineType.DIVINE,
-                    solid=False,
-                )
-            )
-        else:
-            objects.append(
-                _SimObject(
-                    index=3,
-                    x=22,
-                    y=8,
-                    otype=ObjectId.OBJ_GOATSHRINE,
-                    shrine_type=ShrineType.SACRED,
-                    solid=False,
-                )
-            )
-
-        depth = diff * LEVELS_PER_DIFFICULTY + lvl
-        hp_mult = 1 if diff == 0 else (3 if diff == 1 else 4)
-        floor_mlvl = min(
-            50,
-            lvl + (15 if diff == Difficulty.NIGHTMARE else (30 if diff == Difficulty.HELL else 0)),
-        )
-        monsters: list[_SimMonster] = []
-        midx = 1
-
-        # Room 1 pack
-        pack_size = 3 if depth < 6 else 4
-        offsets = [(23, 9), (25, 10), (24, 12), (26, 9)]
-        for k in range(pack_size):
-            mx, my = offsets[k]
-            if 3 <= lvl <= 5 and k == 1:
-                base_xp = 120 + lvl * 140
-                scaled_xp = (
-                    base_xp
-                    if diff == Difficulty.NORMAL
-                    else (2 * base_xp + 2000 if diff == Difficulty.NIGHTMARE else 4 * base_xp + 4000)
-                )
-                m_hp = (14 + lvl * 3) * hp_mult
-                monsters.append(
-                    _SimMonster(
-                        index=midx,
-                        name="Black Death",
-                        x=mx,
-                        y=my,
-                        hp=m_hp,
-                        max_hp=m_hp,
-                        min_dam=2 + int(lvl * 0.5) + diff * 6,
-                        max_dam=4 + int(lvl * 0.7) + diff * 8,
-                        xp=scaled_xp,
-                        mlvl=floor_mlvl,
-                        is_black_death=True,
-                    )
-                )
-            else:
-                base_xp = 80 + lvl * 120
-                scaled_xp = (
-                    base_xp
-                    if diff == Difficulty.NORMAL
-                    else (2 * base_xp + 2000 if diff == Difficulty.NIGHTMARE else 4 * base_xp + 4000)
-                )
-                m_hp = (10 + lvl * 3) * hp_mult
-                monsters.append(
-                    _SimMonster(
-                        index=midx,
-                        name="Skeleton" if depth < 5 else "Horror",
-                        x=mx,
-                        y=my,
-                        hp=m_hp,
-                        max_hp=m_hp,
-                        min_dam=2 + int(lvl * 0.5) + diff * 6,
-                        max_dam=4 + int(lvl * 0.7) + diff * 8,
-                        xp=scaled_xp,
-                        mlvl=floor_mlvl,
-                    )
-                )
-            midx += 1
-
-        # Room 2 pack (or Diablo on floor 16)
-        if lvl == 16:
-            diablo_base_xp = 3500
-            diablo_xp = (
-                diablo_base_xp
-                if diff == Difficulty.NORMAL
-                else (2 * diablo_base_xp + 2000 if diff == Difficulty.NIGHTMARE else 4 * diablo_base_xp + 4000)
-            )
-            diablo_hp = (85 + diff * 95) * hp_mult
-            monsters.append(
-                _SimMonster(
-                    index=midx,
-                    name="Diablo",
-                    x=24,
-                    y=25,
-                    hp=diablo_hp,
-                    max_hp=diablo_hp,
-                    min_dam=8 + diff * 8,
-                    max_dam=13 + diff * 10,
-                    xp=diablo_xp,
-                    mlvl=min(50, 30 + diff * 10),
-                    unique=True,
-                )
-            )
-            triggers = [_SimTrigger(lvl=lvl - 1, x=7, y=10, ttype=TriggerType.WM_DIABPREVLVL)]
-        else:
-            r2_spots = [(23, 24), (25, 25), (24, 27)]
-            for k, (mx, my) in enumerate(r2_spots[: (2 if depth < 4 else 3)]):
-                name = "Blood Knight" if depth >= 6 and k == 0 else ("Fallen One" if depth < 4 else "Doom Guard")
-                base_xp = 110 + lvl * 150
-                scaled_xp = (
-                    base_xp
-                    if diff == Difficulty.NORMAL
-                    else (2 * base_xp + 2000 if diff == Difficulty.NIGHTMARE else 4 * base_xp + 4000)
-                )
-                m_hp = (12 + lvl * 4) * hp_mult
-                monsters.append(
-                    _SimMonster(
-                        index=midx,
-                        name=name,
-                        x=mx,
-                        y=my,
-                        hp=m_hp,
-                        max_hp=m_hp,
-                        min_dam=3 + int(lvl * 0.6) + diff * 7,
-                        max_dam=5 + int(lvl * 0.8) + diff * 9,
-                        xp=scaled_xp,
-                        mlvl=floor_mlvl,
-                    )
-                )
-                midx += 1
-            triggers = [
-                _SimTrigger(lvl=lvl - 1, x=7, y=10, ttype=TriggerType.WM_DIABPREVLVL),
-                _SimTrigger(lvl=lvl + 1, x=26, y=27, ttype=TriggerType.WM_DIABNEXTLVL),
-            ]
-
-        # Seeded ground loot in Room 1 & Room 2
-        ground_items: list[int] = []
-        if floor_rng.random() < 0.75:
-            pot = self._alloc_item(
-                name="Potion of Healing",
-                itype=ItemType.MISC,
-                misc_id=ItemMiscId.IMISC_HEAL,
-                value=50,
-                x=26,
-                y=11,
-            )
-            ground_items.append(pot.id)
-        if lvl % 2 == 1:
-            # Backup or upgrade weapon drop (occasionally unidentified magic/cursed!)
-            is_cursed = floor_rng.random() < 0.35
-            w = self._alloc_item(
-                name="Broad Sword" if self.hero_class != HeroClass.ROGUE else "Long Bow",
-                iname="Sword of Frailty" if is_cursed else "Knight's Broad Sword",
-                itype=ItemType.BOW if self.hero_class == HeroClass.ROGUE else ItemType.SWORD,
-                durability=24 + lvl,
-                max_dur=24 + lvl,
-                min_dam=7 + depth // 2,
-                max_dam=11 + depth // 2,
-                magical=ItemQuality.MAGIC,
-                identified=False,
-                value=320 + depth * 40,
-                pl_to_hit=-15 if is_cursed else 12,
-                pl_ac=-8 if is_cursed else 5,
-                x=25,
-                y=23,
-            )
-            ground_items.append(w.id)
-        if lvl % 3 == 0:
-            sc = self._alloc_item(
-                name="Scroll of Identify",
-                itype=ItemType.MISC,
-                misc_id=ItemMiscId.IMISC_SCROLL,
-                spell=SpellID.IDENTIFY,
-                value=100,
-                x=21,
-                y=12,
-            )
-            ground_items.append(sc.id)
-
-        fmap = _FloorMap(
-            solid=solid,
-            monsters=monsters,
-            objects=objects,
-            triggers=triggers,
-            ground_items=ground_items,
-            spawn_x=9,
-            spawn_y=10,
-        )
-        self.floors[key] = fmap
-        return fmap
-
-    def _ensure_realistic_floor(self, diff: int, lvl: int) -> _FloorMap:
-        key = (diff, lvl)
         msize = self._map_size
         solid: set[tuple[int, int]] = {(x, y) for x in range(msize) for y in range(msize)}
 
@@ -859,6 +658,7 @@ class InteractiveDAPIServer:
 
         floor_rng = random.Random(self.seed * 2029 + diff * 131 + lvl * 17)
         # 9 rooms arranged in a winding 3x3 grid (~64x54) with 1-tile corridors & closed doors
+        base_lvl_geo = ((lvl - 1) % 16) + 1
         room_specs = [
             (8, 8, 17, 17),
             (23, 7 + floor_rng.randint(-1, 2), 34, 18 + floor_rng.randint(-1, 2)),
@@ -870,6 +670,17 @@ class InteractiveDAPIServer:
             (23, 40 + floor_rng.randint(-1, 2), 34, 50 + floor_rng.randint(-1, 2)),
             (40, 40 + floor_rng.randint(-1, 2), 51, 50 + floor_rng.randint(-1, 2)),
         ]
+        if base_lvl_geo != 16:
+            # Outer East & South wings (4x4 = 16 rooms, ~68x68 real Diablo 1 dungeon footprint)
+            room_specs.extend([
+                (57, 8 + floor_rng.randint(-1, 2), 68, 18 + floor_rng.randint(-1, 2)),   # 9: NE
+                (57, 24 + floor_rng.randint(-1, 2), 68, 35 + floor_rng.randint(-1, 2)),  # 10: E-Mid
+                (57, 40 + floor_rng.randint(-1, 2), 68, 50 + floor_rng.randint(-1, 2)),  # 11: E-South
+                (8, 56 + floor_rng.randint(-1, 2), 18, 67 + floor_rng.randint(-1, 2)),   # 12: SW
+                (23, 56 + floor_rng.randint(-1, 2), 34, 67 + floor_rng.randint(-1, 2)),  # 13: S-Mid-W
+                (40, 56 + floor_rng.randint(-1, 2), 51, 67 + floor_rng.randint(-1, 2)),  # 14: S-Mid-E
+                (57, 56 + floor_rng.randint(-1, 2), 68, 67 + floor_rng.randint(-1, 2)),  # 15: SE (downstairs)
+            ])
         for rx1, ry1, rx2, ry2 in room_specs:
             carve_rect(rx1, ry1, rx2, ry2)
 
@@ -894,7 +705,7 @@ class InteractiveDAPIServer:
 
         add_corridor_h(16, 26, 12, with_door=True)
         add_corridor_h(33, 43, 13, with_door=True)
-        if self.realistic and ((lvl - 1) % 16) + 1 == 2:
+        if base_lvl_geo == 2:
             # Optional dead-end Butcher chamber in Room 3: route main path Room 2 -> Room 5 -> Room 4
             add_corridor_v(29, 16, 26, with_door=True)
         else:
@@ -905,56 +716,79 @@ class InteractiveDAPIServer:
         add_corridor_h(17, 26, 45, with_door=True)
         add_corridor_h(33, 43, 45, with_door=True)
 
-        # Act-specific layout variation & pillars (realistic mode)
-        base_lvl_geo = ((lvl - 1) % 16) + 1
-        if self.realistic and base_lvl_geo != 16:
+        if base_lvl_geo != 16:
+            # Connect outer East & South wings with seeded loops
+            add_corridor_h(50, 59, 29, with_door=True)
+            add_corridor_v(62, 16, 26, with_door=True)
+            add_corridor_v(62, 33, 42, with_door=True)
+            add_corridor_h(50, 59, 45, with_door=True)
+            add_corridor_v(13, 49, 58, with_door=True)
+            add_corridor_h(17, 26, 61, with_door=True)
+            add_corridor_h(33, 43, 61, with_door=True)
+            add_corridor_v(45, 49, 58, with_door=True)
+            add_corridor_h(50, 59, 61, with_door=True)
+            if floor_rng.random() < 0.65:
+                add_corridor_v(62, 49, 58, with_door=True)
+            if floor_rng.random() < 0.55 and base_lvl_geo != 3:
+                # Avoid extra south exit out of Leoric's chamber on L3
+                add_corridor_v(29, 49, 58, with_door=True)
+
+        # Act-specific layout variation & pillars
+        if base_lvl_geo != 16:
             if 9 <= base_lvl_geo <= 12:
                 # Authentic Caves (L9-L12): NO doors, wide open 3-tile cavern passages between rooms
                 objects = [o for o in objects if o.otype not in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR}]
-                carve_rect(17, 11, 25, 13)
-                carve_rect(34, 12, 42, 14)
-                carve_rect(44, 17, 46, 26)
-                carve_rect(34, 28, 42, 30)
-                carve_rect(18, 28, 25, 30)
-                carve_rect(12, 34, 14, 42)
-                carve_rect(18, 44, 25, 46)
-                carve_rect(34, 44, 42, 46)
+                for cx1, cy1, cx2, cy2 in (
+                    (17, 11, 25, 13), (34, 12, 42, 14), (44, 17, 46, 26),
+                    (34, 28, 42, 30), (18, 28, 25, 30), (12, 34, 14, 42),
+                    (18, 44, 25, 46), (34, 44, 42, 46),
+                    (50, 28, 58, 30), (61, 17, 63, 25), (61, 34, 63, 42),
+                    (50, 44, 58, 46), (12, 49, 14, 57), (18, 60, 25, 62),
+                    (34, 60, 42, 62), (44, 49, 46, 57), (50, 60, 58, 62),
+                ):
+                    carve_rect(cx1, cy1, cx2, cy2)
                 if floor_rng.random() < 0.6:
                     carve_rect(28, 17, 30, 25)
             elif 13 <= base_lvl_geo <= 15:
                 # Authentic Hell (L13-L15): wide open chambers & long sightlines (minimal doors)
                 objects = [o for o in objects if o.otype not in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR}]
-                carve_rect(17, 11, 25, 13)
-                carve_rect(34, 27, 41, 31)
-                carve_rect(34, 44, 41, 46)
-                carve_rect(44, 17, 46, 26)
+                for cx1, cy1, cx2, cy2 in (
+                    (17, 11, 25, 13), (34, 27, 41, 31), (34, 44, 41, 46), (44, 17, 46, 26),
+                    (50, 28, 58, 30), (50, 60, 58, 62), (34, 60, 42, 62),
+                ):
+                    carve_rect(cx1, cy1, cx2, cy2)
                 if floor_rng.random() < 0.5:
                     carve_rect(28, 17, 30, 25)
             else:
-                # Cathedral (L1-L4) & Catacombs (L5-L8): open double-room hall (Room 4 <-> Room 5)
+                # Cathedral (L1-L4) & Catacombs (L5-L8): open double-room halls + seeded loops
                 carve_rect(34, 27, 41, 31)
                 objects = [o for o in objects if (o.x, o.y) != (38, 29)]
                 if base_lvl_geo in {2, 3, 4}:
-                    # Second open connector (Room 7 <-> Room 8) on Cathedral L2-L4
                     carve_rect(34, 44, 41, 46)
                     objects = [o for o in objects if (o.x, o.y) != (38, 45)]
                 elif base_lvl_geo >= 5 and floor_rng.random() < 0.6:
-                    # Extra seeded Catacombs loop corridor
                     add_corridor_v(29, 17, 25, with_door=True)
+                # Second open hall in outer wing (Room 13 <-> Room 14)
+                carve_rect(34, 60, 41, 62)
+                objects = [o for o in objects if (o.x, o.y) != (38, 61)]
 
         # Pillars in rooms (authentic Cathedral 2x2 spaced pillar clusters + jittered center pillars)
-        pillar_bases = ((28, 12), (45, 13), (45, 29), (28, 29), (28, 45), (45, 45))
-        keep_clear = {(11, 12), (10, 12), (49, 48), (49, 12)}
+        pillar_bases = (
+            (28, 12), (45, 13), (45, 29), (28, 29), (28, 45), (45, 45),
+            *(((62, 13), (62, 29), (62, 45), (28, 61), (45, 61)) if base_lvl_geo != 16 else ()),
+        )
+        keep_clear = {(11, 12), (10, 12), (49, 48), (49, 12), (65, 64), (64, 64)}
         for px_p, py_p in pillar_bases:
-            if self.realistic:
-                px_p += floor_rng.randint(-1, 1)
-                py_p += floor_rng.randint(-1, 1)
+            px_p += floor_rng.randint(-1, 1)
+            py_p += floor_rng.randint(-1, 1)
             if (px_p, py_p) not in keep_clear:
                 solid.add((px_p, py_p))
-        if self.realistic and 1 <= base_lvl_geo <= 8:
-            # Add spaced 2x2 pillar quads inside larger Cathedral/Catacombs chambers
-            # for authentic sightline breaks and kiting geometry.
-            for r_idx in (1, 3, 4, 7):
+        if 1 <= base_lvl_geo <= 8:
+            # Spaced 2x2 pillar quads inside larger Cathedral/Catacombs chambers
+            quad_rooms = (1, 3, 4, 7, 10, 11, 13, 14) if base_lvl_geo != 16 else (1, 3, 4, 7)
+            for r_idx in quad_rooms:
+                if r_idx >= len(room_specs):
+                    continue
                 rx1, ry1, rx2, ry2 = room_specs[r_idx]
                 if (rx2 - rx1) >= 9 and (ry2 - ry1) >= 9:
                     for qx, qy in (
@@ -966,64 +800,101 @@ class InteractiveDAPIServer:
                         if (qx, qy) not in keep_clear and not any(o.x == qx and o.y == qy for o in objects):
                             solid.add((qx, qy))
 
-        # Barrels, chests & weapon racks
+        # Grated sightline walls
         grated: set[tuple[int, int]] = set()
-        if self.realistic:
-            for gx, gy in ((21, 10), (38, 28), (21, 27), (38, 11)):
-                if (gx, gy) in solid:
-                    grated.add((gx, gy))
-        for bx, by, otype in (
-            (10, 14, ObjectId.OBJ_BARREL),
-            (25, 9, ObjectId.OBJ_BARREL),
-            (32, 15, ObjectId.OBJ_CHEST1),
-            (42, 26, ObjectId.OBJ_BARREL),
-            (26, 32, ObjectId.OBJ_WEAPONRACK),
-            (12, 26, ObjectId.OBJ_TCHEST2 if (self.realistic and lvl >= 2) else ObjectId.OBJ_CHEST2),
-            (11, 43, ObjectId.OBJ_BARREL),
-            (31, 47, ObjectId.OBJ_TCHEST1 if (self.realistic and lvl >= 3) else ObjectId.OBJ_CHEST1),
-            (48, 43, ObjectId.OBJ_WEAPONRACK),
-        ):
-            if (bx, by) not in solid:
-                objects.append(_SimObject(index=oidx, x=bx, y=by, otype=otype, solid=True))
-                oidx += 1
+        for gx, gy in ((21, 10), (38, 28), (21, 27), (38, 11), (54, 28), (54, 44), (38, 59)):
+            if (gx, gy) in solid:
+                grated.add((gx, gy))
 
-        # Shrines & fountains
-        if self.realistic:
-            shrine_pool = (
-                (ObjectId.OBJ_SHRINEL, ShrineType.DIVINE),
-                (ObjectId.OBJ_SHRINEL, ShrineType.HIDDEN),
-                (ObjectId.OBJ_SHRINER, ShrineType.MYSTERIOUS),
-                (ObjectId.OBJ_SHRINEL, ShrineType.QUIET),
-                (ObjectId.OBJ_SHRINER, ShrineType.CREEPY),
-                (ObjectId.OBJ_SHRINER, ShrineType.FASCINATING),
-                (ObjectId.OBJ_GOATSHRINE, ShrineType.SACRED),
-            )
-            shrine_spots = [(46, 11), (14, 31), (31, 43)]
-            floor_rng.shuffle(shrine_spots)
-            for sx_s, sy_s in shrine_spots[: floor_rng.randint(1, 2)]:
-                if (sx_s, sy_s) not in solid:
-                    s_oid, s_type = floor_rng.choice(shrine_pool)
-                    objects.append(_SimObject(index=oidx, x=sx_s, y=sy_s, otype=s_oid, shrine_type=s_type, solid=False))
-                    oidx += 1
-            # Authentic Diablo 1 Bookshelves (1-2 per floor on L1-L15 -> drop floor-appropriate Spell Books)
-            if base_lvl_geo <= 15:
-                book_spots = [(12, 10), (31, 26), (12, 42)]
-                floor_rng.shuffle(book_spots)
-                for bx_s, by_s in book_spots[: floor_rng.randint(1, 2)]:
-                    if (bx_s, by_s) not in solid and not any(o.x == bx_s and o.y == by_s for o in objects):
-                        objects.append(_SimObject(index=oidx, x=bx_s, y=by_s, otype=ObjectId.OBJ_BOOKSHELF, solid=True))
-                        oidx += 1
-            if floor_rng.random() < 0.12:
-                ftn_oid = floor_rng.choice((ObjectId.OBJ_BLOODFTN, ObjectId.OBJ_PURIFYINGFTN))
-                fx_f, fy_f = floor_rng.choice(((26, 26), (43, 47), (15, 46)))
-                if (fx_f, fy_f) not in solid:
-                    objects.append(_SimObject(index=oidx, x=fx_f, y=fy_f, otype=ftn_oid, solid=False))
-                    oidx += 1
-        else:
-            shrine_type = ShrineType.DIVINE if lvl % 2 == 1 else ShrineType.SACRED
-            shrine_oid = ObjectId.OBJ_SHRINEL if lvl % 2 == 1 else ObjectId.OBJ_GOATSHRINE
-            objects.append(_SimObject(index=oidx, x=46, y=11, otype=shrine_oid, shrine_type=shrine_type, solid=False))
+        occupied_objs: set[tuple[int, int]] = {(o.x, o.y) for o in objects} | keep_clear
+
+        def add_obj_safe(ox: int, oy: int, otype: int, *, solid_flag: bool = True, shrine_t: int = -1) -> bool:
+            nonlocal oidx
+            if (ox, oy) in solid or (ox, oy) in occupied_objs:
+                return False
+            objects.append(_SimObject(index=oidx, x=ox, y=oy, otype=otype, shrine_type=shrine_t, solid=solid_flag))
+            occupied_objs.add((ox, oy))
             oidx += 1
+            return True
+
+        # Weapon Racks & Armor Stands (2 Weapon Racks + 2 Armor Stands on L1-L15)
+        add_obj_safe(26, 32, ObjectId.OBJ_WEAPONRACK)
+        add_obj_safe(48, 43, ObjectId.OBJ_ARMORSTAND)
+        if base_lvl_geo != 16:
+            add_obj_safe(61, 27, ObjectId.OBJ_WEAPONRACK)
+            add_obj_safe(28, 61, ObjectId.OBJ_ARMORSTAND)
+
+        # Real-game Chest density (~8-12 chests across 16 rooms: Small/Medium/Large & Trapped on L2+)
+        chest_candidates = [
+            (32, 15, ObjectId.OBJ_CHEST1),
+            (12, 26, ObjectId.OBJ_TCHEST2 if lvl >= 2 else ObjectId.OBJ_CHEST2),
+            (31, 47, ObjectId.OBJ_TCHEST1 if lvl >= 3 else ObjectId.OBJ_CHEST1),
+            (48, 26, ObjectId.OBJ_CHEST2),
+            (16, 47, ObjectId.OBJ_CHEST1),
+        ]
+        if base_lvl_geo != 16:
+            chest_candidates.extend([
+                (66, 11, ObjectId.OBJ_CHEST2),
+                (65, 32, ObjectId.OBJ_TCHEST3 if lvl >= 4 else ObjectId.OBJ_CHEST3),
+                (65, 47, ObjectId.OBJ_CHEST1),
+                (11, 64, ObjectId.OBJ_TCHEST2 if lvl >= 2 else ObjectId.OBJ_CHEST2),
+                (31, 64, ObjectId.OBJ_CHEST2),
+                (48, 64, ObjectId.OBJ_TCHEST1 if lvl >= 3 else ObjectId.OBJ_CHEST1),
+                (60, 64, ObjectId.OBJ_CHEST3),
+            ])
+        floor_rng.shuffle(chest_candidates)
+        target_chests = floor_rng.randint(8, 11) if base_lvl_geo != 16 else 4
+        placed_chests = 0
+        for cx, cy, ctype in chest_candidates:
+            if placed_chests >= target_chests:
+                break
+            if add_obj_safe(cx, cy, ctype):
+                placed_chests += 1
+
+        # Real-game Barrel clusters (~28-40 barrels along room corners/walls across all rooms)
+        for r_idx, (rx1, ry1, rx2, ry2) in enumerate(room_specs):
+            # 2-3 barrels per room in corners/walls so corridors stay clear
+            corner_spots = [
+                (rx1 + 1, ry1 + 1), (rx1 + 2, ry1 + 1),
+                (rx2 - 1, ry1 + 1), (rx1 + 1, ry2 - 1),
+                (rx2 - 1, ry2 - 1), (rx2 - 2, ry2 - 1),
+            ]
+            floor_rng.shuffle(corner_spots)
+            want_b = floor_rng.randint(2, 3) if base_lvl_geo != 16 else 1
+            placed_b = 0
+            for bx, by in corner_spots:
+                if placed_b >= want_b:
+                    break
+                if add_obj_safe(bx, by, ObjectId.OBJ_BARREL):
+                    placed_b += 1
+
+        # Shrines, Bookshelves & Fountains
+        shrine_pool = (
+            (ObjectId.OBJ_SHRINEL, ShrineType.DIVINE),
+            (ObjectId.OBJ_SHRINEL, ShrineType.HIDDEN),
+            (ObjectId.OBJ_SHRINER, ShrineType.MYSTERIOUS),
+            (ObjectId.OBJ_SHRINEL, ShrineType.QUIET),
+            (ObjectId.OBJ_SHRINER, ShrineType.CREEPY),
+            (ObjectId.OBJ_SHRINER, ShrineType.FASCINATING),
+            (ObjectId.OBJ_GOATSHRINE, ShrineType.SACRED),
+        )
+        shrine_spots = [(46, 11), (14, 31), (31, 43)]
+        if base_lvl_geo != 16:
+            shrine_spots.extend([(60, 15), (60, 47), (15, 60), (47, 60)])
+        floor_rng.shuffle(shrine_spots)
+        for sx_s, sy_s in shrine_spots[: floor_rng.randint(2, 3) if base_lvl_geo != 16 else 2]:
+            s_oid, s_type = floor_rng.choice(shrine_pool)
+            add_obj_safe(sx_s, sy_s, s_oid, solid_flag=False, shrine_t=s_type)
+
+        if base_lvl_geo <= 15:
+            book_spots = [(12, 10), (31, 26), (12, 42), (65, 16), (25, 59), (43, 59)]
+            floor_rng.shuffle(book_spots)
+            for bx_s, by_s in book_spots[: floor_rng.randint(2, 3)]:
+                add_obj_safe(bx_s, by_s, ObjectId.OBJ_BOOKSHELF)
+        if floor_rng.random() < 0.25:
+            ftn_oid = floor_rng.choice((ObjectId.OBJ_BLOODFTN, ObjectId.OBJ_PURIFYINGFTN))
+            fx_f, fy_f = floor_rng.choice(((26, 26), (43, 47), (15, 46), (62, 32), (32, 62)))
+            add_obj_safe(fx_f, fy_f, ftn_oid, solid_flag=False)
 
         if ((lvl - 1) % 16) + 1 == 16:
             # L16 Unholy Altar maze: Lever 1 in Room 2 unlocks Room 7; Skull Lever in Room 7 unlocks Diablo (Room 8)
@@ -1300,9 +1171,29 @@ class InteractiveDAPIServer:
         )
         for idx, (ex, ey) in enumerate(extra_spots):
             add_mob(pack_names[idx % len(pack_names)], ex, ey, base_pack_hp, base_pack_min, base_pack_max, base_pack_xp)
-        if self.realistic or base_lvl >= 5 or nm_tier >= 1:
-            for idx, (ex, ey) in enumerate(extra_spots_deep):
-                add_mob(pack_names[(idx + 1) % len(pack_names)], ex, ey, base_pack_hp, base_pack_min, base_pack_max, base_pack_xp)
+        for idx, (ex, ey) in enumerate(extra_spots_deep):
+            add_mob(pack_names[(idx + 1) % len(pack_names)], ex, ey, base_pack_hp, base_pack_min, base_pack_max, base_pack_xp)
+
+        if base_lvl != 16:
+            # Populate the 7 outer East & South wing rooms (real-game ~110-130 total monsters/floor)
+            outer_spots = (
+                (60, 11), (64, 12), (66, 15), (61, 15), (65, 10),
+                (60, 27), (64, 28), (66, 31), (61, 32), (65, 26),
+                (60, 43), (64, 44), (66, 47), (61, 48), (65, 42),
+                (11, 59), (15, 60), (16, 64), (12, 65), (14, 61),
+                (26, 59), (30, 60), (32, 64), (27, 65), (29, 62),
+                (43, 59), (47, 60), (49, 64), (44, 65), (46, 62),
+                (60, 59), (64, 60), (62, 63), (66, 61), (61, 65),
+            )
+            ranged_outer_name = (
+                "Skeleton Archer" if base_lvl <= 3
+                else ("Flesh Clan Archer" if base_lvl == 4 else ("Stone Clan Archer" if base_lvl <= 6 else ("Night Clan Archer" if base_lvl <= 8 else ("Viper" if base_lvl <= 12 else "Snow Witch"))))
+            )
+            for idx, (ox_m, oy_m) in enumerate(outer_spots):
+                if idx % 6 == 2 and base_lvl >= 2:
+                    add_mob(ranged_outer_name, ox_m, oy_m, max(4, int(base_pack_hp * 0.85)), base_pack_min, base_pack_max, base_pack_xp, ranged=True)
+                else:
+                    add_mob(pack_names[idx % len(pack_names)], ox_m, oy_m, base_pack_hp, base_pack_min, base_pack_max, base_pack_xp)
 
         unique_rooms = [
             (29, 13, ((28, 14), (30, 14), (27, 13), (31, 13), (29, 15), (28, 12))),
@@ -1314,69 +1205,63 @@ class InteractiveDAPIServer:
             (29, 44, ((28, 46), (30, 46), (27, 44), (31, 44), (29, 46), (28, 43))),
             (46, 45, ((44, 46), (47, 46), (45, 44), (48, 45), (46, 47), (44, 44))),
         ]
-        if self.realistic:
-            # Don't stack random Uniques inside named-boss chambers (Butcher L2, Leoric L3, Lazarus L15, Diablo L16)
-            if base_lvl == 2:
-                unique_rooms = [r for r in unique_rooms if (r[0], r[1]) != (46, 12)]
-            elif base_lvl in {3, 15}:
-                unique_rooms = [r for r in unique_rooms if (r[0], r[1]) != (29, 44)]
-            elif base_lvl == 16:
-                unique_rooms = [r for r in unique_rooms if (r[0], r[1]) != (46, 45)]
+        if base_lvl != 16:
+            unique_rooms.extend([
+                (63, 13, ((62, 14), (64, 14), (61, 13), (65, 13), (63, 15), (62, 12))),
+                (63, 29, ((62, 30), (64, 30), (61, 29), (65, 29), (63, 31), (62, 28))),
+                (63, 45, ((62, 46), (64, 46), (61, 45), (65, 45), (63, 47), (62, 44))),
+                (14, 62, ((13, 63), (15, 63), (12, 62), (16, 62), (14, 64), (13, 61))),
+                (29, 62, ((28, 63), (30, 63), (27, 62), (31, 62), (29, 64), (28, 61))),
+                (46, 62, ((45, 63), (47, 63), (44, 62), (48, 62), (46, 64), (45, 61))),
+            ])
+        # Don't stack random Uniques inside named-boss chambers (Butcher L2, Leoric L3, Lazarus L15, Diablo L16)
+        if base_lvl == 2:
+            unique_rooms = [r for r in unique_rooms if (r[0], r[1]) != (46, 12)]
+        elif base_lvl in {3, 15}:
+            unique_rooms = [r for r in unique_rooms if (r[0], r[1]) != (29, 44)]
+        elif base_lvl == 16:
+            unique_rooms = [r for r in unique_rooms if (r[0], r[1]) != (46, 45)]
         unique_names = ["Blighthorn", "Rotskull", "Goretooth", "Soulburn", "Ashwing", "Dreadclaw"]
-        num_uniques = self.rng.randint(1, 3)
+        num_uniques = self.rng.randint(2, 4) if base_lvl != 16 else self.rng.randint(1, 2)
         chosen_rooms = self.rng.sample(unique_rooms, min(num_uniques, len(unique_rooms)))
-        if self.realistic:
-            unique_base_pools = {
-                1: (("Fallen One", False), ("Skeleton", False), ("Scavenger", False)),
-                2: (("Fallen One", False), ("Skeleton", False), ("Corpse Axe", False)),
-                3: (("Skeleton Captain", False), ("Flesh Clan", False), ("Plague Eater", False)),
-                4: (("Flesh Clan", False), ("Flesh Clan Archer", True), ("Hidden", False), ("Skeleton Captain", False)),
-            }
-            if base_lvl <= 4:
-                u_pool = unique_base_pools[base_lvl]
-            elif base_lvl <= 8:
-                u_pool = (("Stone Clan" if base_lvl <= 6 else "Night Clan", False), ("Stone Clan Archer" if base_lvl <= 6 else "Night Clan Archer", True), ("Gargoyle", False), ("Overlord", False))
-            elif base_lvl <= 12:
-                u_pool = (("Lava Maw", False), ("Viper", True), ("Storm Rider", False), ("Balrog", False))
-            else:
-                u_pool = (("Black Knight", False), ("Snow Witch", True), ("Advocate", True), ("Steel Lord", False))
+        unique_base_pools = {
+            1: (("Fallen One", False), ("Skeleton", False), ("Scavenger", False)),
+            2: (("Fallen One", False), ("Skeleton", False), ("Corpse Axe", False)),
+            3: (("Skeleton Captain", False), ("Flesh Clan", False), ("Plague Eater", False)),
+            4: (("Flesh Clan", False), ("Flesh Clan Archer", True), ("Hidden", False), ("Skeleton Captain", False)),
+        }
+        if base_lvl <= 4:
+            u_pool = unique_base_pools[base_lvl]
+        elif base_lvl <= 8:
+            u_pool = (("Stone Clan" if base_lvl <= 6 else "Night Clan", False), ("Stone Clan Archer" if base_lvl <= 6 else "Night Clan Archer", True), ("Gargoyle", False), ("Overlord", False))
+        elif base_lvl <= 12:
+            u_pool = (("Lava Maw", False), ("Viper", True), ("Storm Rider", False), ("Balrog", False))
+        else:
+            u_pool = (("Black Knight", False), ("Snow Witch", True), ("Advocate", True), ("Steel Lord", False))
         for u_idx, (ux, uy, minions) in enumerate(chosen_rooms):
             uname = f"{unique_names[(lvl + u_idx) % len(unique_names)]} the Unclean"
-            if self.realistic:
-                u_type, u_ranged = u_pool[(lvl + u_idx) % len(u_pool)]
-                # Authentic D1: ~30% of Uniques spawn solo (0 minions); ~70% spawn with a pack of 4-6 same-type minions
-                has_pack = self.rng.random() < 0.70
-                pack_count = self.rng.randint(4, 6) if has_pack else 0
-                add_mob(
-                    f"{uname} ({u_type})",
-                    ux,
-                    uy,
-                    int(base_pack_hp * 2.0),
-                    base_pack_min + 1,
-                    base_pack_max + 2,
-                    base_pack_xp * 3,
-                    ranged=u_ranged,
-                    unique=True,
-                )
-                for mx, my in minions[:pack_count]:
-                    add_mob(u_type, mx, my, base_pack_hp, base_pack_min, base_pack_max, base_pack_xp, ranged=u_ranged)
-            else:
-                add_mob(
-                    uname,
-                    ux,
-                    uy,
-                    int(base_pack_hp * 1.8),
-                    base_pack_min + 1,
-                    base_pack_max + 2,
-                    base_pack_xp * 3,
-                    unique=True,
-                )
-                for mx, my in minions[:2]:
-                    add_mob(pack_names[u_idx % len(pack_names)], mx, my, base_pack_hp, base_pack_min, base_pack_max, base_pack_xp)
+            u_type, u_ranged = u_pool[(lvl + u_idx) % len(u_pool)]
+            # Authentic D1: ~30% of Uniques spawn solo (0 minions); ~70% spawn with a pack of 4-6 same-type minions
+            has_pack = self.rng.random() < 0.70
+            pack_count = self.rng.randint(4, 6) if has_pack else 0
+            add_mob(
+                f"{uname} ({u_type})",
+                ux,
+                uy,
+                int(base_pack_hp * 2.0),
+                base_pack_min + 1,
+                base_pack_max + 2,
+                base_pack_xp * 3,
+                ranged=u_ranged,
+                unique=True,
+            )
+            for mx, my in minions[:pack_count]:
+                add_mob(u_type, mx, my, base_pack_hp, base_pack_min, base_pack_max, base_pack_xp, ranged=u_ranged)
 
+        down_x, down_y = (49, 48) if base_lvl == 16 else (65, 64)
         triggers = [
             _SimTrigger(lvl=lvl - 1, x=10, y=12, ttype=TriggerType.WM_DIABPREVLVL),
-            _SimTrigger(lvl=lvl + 1, x=49, y=48, ttype=TriggerType.WM_DIABNEXTLVL),
+            _SimTrigger(lvl=lvl + 1, x=down_x, y=down_y, ttype=TriggerType.WM_DIABNEXTLVL),
         ]
         fmap = _FloorMap(
             solid=solid,
@@ -2083,10 +1968,7 @@ class InteractiveDAPIServer:
                 if obj.index == idx:
                     if max(abs(obj.x - self.px), abs(obj.y - self.py)) <= op_range:
                         if obj.otype in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR}:
-                            obj.door_state = 1
-                            obj.solid = False
-                            obj.selectable = False
-                            fmap.dpiece_cache.clear()
+                            fmap.open_door(obj)
                         elif obj.otype in {
                             ObjectId.OBJ_BARREL,
                             ObjectId.OBJ_CHEST1,
@@ -2639,357 +2521,68 @@ class InteractiveDAPIServer:
         allow_unique: bool = False,
         unique_chance: float = 0.15,
     ) -> _SimItem:
-        """Spawn a DevilutionX-style class-agnostic gear drop (Weapon/Armor/Shield/Helm/Ring/Amulet)."""
-        eff_lvl = min(30, base_lvl + self.difficulty * 8)
-        is_unique = allow_unique and self.rng.random() < unique_chance
-        if self.realistic:
-            magic_prob = 0.12 if eff_lvl <= 2 else (0.20 if eff_lvl <= 4 else (0.26 + min(0.28, (eff_lvl - 4) * 0.015)))
-        else:
-            magic_prob = 0.30 + min(0.30, eff_lvl * 0.015)
-        is_magic = is_unique or force_magic or (self.rng.random() < magic_prob)
-        quality = ItemQuality.UNIQUE if is_unique else (ItemQuality.MAGIC if is_magic else ItemQuality.NORMAL)
-
-        cat = self.rng.choices(
-            ["sword", "mace", "axe", "bow", "staff", "armor", "shield", "helm", "ring", "amulet"],
-            weights=[12, 10, 8, 12, 10, 14, 10, 10, 8, 6] if is_magic else [14, 12, 10, 14, 10, 16, 12, 12, 0, 0],
-            k=1,
-        )[0]
-
-        pl_dam = 0
-        pl_hit = 0
-        pl_ac = 0
-        pl_hp = 0
-        pl_mana = 0
-        pl_fr = 0
-        pl_lr = 0
-        pl_mr = 0
-        pl_str = 0
-        pl_dex = 0
-        pl_mag = 0
-        pl_vit = 0
-        flags = 0
-        iname = ""
-        val = 120 + eff_lvl * 35
-
-        if cat in {"sword", "mace", "axe", "bow"}:
-            if cat == "sword":
-                if self.realistic and eff_lvl <= 2:
-                    bname, min_d, max_d, dur, r_str, r_dex = (
-                        ("Short Sword", 2, 6, self.rng.randint(20, 24), 18, 0)
-                        if self.rng.random() < 0.6
-                        else ("Dagger", 1, 4, self.rng.randint(14, 18), 0, 0)
-                    )
-                else:
-                    bname, min_d, max_d, dur, r_str, r_dex = (
-                        ("Bastard Sword", 6, 15, 60, 50, 0) if eff_lvl >= 10 else (("Broad Sword", 4, 12, 48, 40, 0) if eff_lvl >= 4 else ("Sabre", 2, 8, 36, 17, 0))
-                    )
-                itype = ItemType.SWORD
-            elif cat == "mace":
-                if self.realistic and eff_lvl <= 2:
-                    bname, min_d, max_d, dur, r_str, r_dex = ("Club", 1, 6, self.rng.randint(16, 20), 0, 0)
-                else:
-                    bname, min_d, max_d, dur, r_str, r_dex = (
-                        ("War Hammer", 5, 11, 50, 50, 0) if eff_lvl >= 9 else (("Morning Star", 2, 10, 40, 26, 0) if eff_lvl >= 3 else ("Mace", 2, 7, 32, 16, 0))
-                    )
-                itype = ItemType.MACE
-            elif cat == "axe":
-                bname, min_d, max_d, dur, r_str, r_dex = (
-                    ("Great Axe", 12, 30, 75, 80, 0) if eff_lvl >= 10 else ("Battle Axe", 8, 22, 60, 55, 0)
-                )
-                itype = ItemType.AXE
-            else:
-                if self.realistic and eff_lvl <= 2:
-                    bname, min_d, max_d, dur, r_str, r_dex = ("Short Bow", 1, 4, self.rng.randint(24, 30), 0, 0)
-                else:
-                    bname, min_d, max_d, dur, r_str, r_dex = (
-                        ("Long War Bow", 4, 14, 60, 0, 80) if eff_lvl >= 10 else (("Long Bow", 3, 10, 40, 0, 50) if eff_lvl >= 5 else ("Hunter's Bow", 2, 6, 36, 0, 30))
-                    )
-                itype = ItemType.BOW
-            if is_magic:
-                affix_roll = self.rng.random()
-                if affix_roll < 0.45:
-                    pl_dam = 20 + eff_lvl * 2
-                    pl_hit = 10 + eff_lvl
-                    iname = f"Knight's {bname}" if cat != "bow" else f"Deadly {bname}"
-                elif affix_roll < 0.75:
-                    pl_dam = 25 + eff_lvl * 2
-                    iname = f"Ruthless {bname}"
-                else:
-                    pl_hit = 15 + eff_lvl
-                    pl_mag = 5 + eff_lvl // 2
-                    iname = f"Strange {bname} of Sorcery"
-                val += 400 + eff_lvl * 80
-            return self._alloc_item(
-                name=bname, iname=iname, itype=itype, durability=dur, max_dur=dur,
-                min_dam=min_d, max_dam=max_d, pl_dam=pl_dam, pl_to_hit=pl_hit, pl_mag=pl_mag,
-                min_str=r_str, min_dex=r_dex, magical=quality, identified=not is_magic, value=val, x=x, y=y,
-            )
-
-        if cat == "staff":
-            sp = self.rng.choice([
-                SpellID.FIREBOLT, SpellID.CHARGED_BOLT, SpellID.HOLY_BOLT, SpellID.HEALING,
-                SpellID.LIGHTNING, SpellID.FIREBALL, SpellID.CHAIN_LIGHTNING,
-            ])
-            sp_label = {
-                SpellID.FIREBOLT: "Firebolt", SpellID.CHARGED_BOLT: "Charged Bolt",
-                SpellID.HOLY_BOLT: "Holy Bolt", SpellID.HEALING: "Healing",
-                SpellID.LIGHTNING: "Lightning", SpellID.FIREBALL: "Fireball",
-                SpellID.CHAIN_LIGHTNING: "Chain Lightning",
-            }[sp]
-            chg = 20 + self.rng.randint(0, 12)
-            return self._alloc_item(
-                name="Long Staff", iname=f"Staff of {sp_label}" if is_magic else "",
-                itype=ItemType.STAFF, durability=30, max_dur=30, min_dam=3, max_dam=7,
-                spell=sp, charges=chg, max_charges=chg, magical=ItemQuality.MAGIC if is_magic else ItemQuality.NORMAL,
-                identified=not is_magic, value=350 + eff_lvl * 55, x=x, y=y,
-            )
-
-        if cat == "armor":
-            if eff_lvl >= 11:
-                bname, itype, ac, dur, r_str = "Plate Mail", ItemType.HEAVY_ARMOR, 42 + eff_lvl, 75, 75
-            elif eff_lvl >= 6:
-                bname, itype, ac, dur, r_str = "Chain Mail", ItemType.MEDIUM_ARMOR, 24 + eff_lvl, 55, 45
-            elif eff_lvl >= (4 if self.realistic else 3):
-                bname, itype, ac, dur, r_str = "Ring Mail", ItemType.MEDIUM_ARMOR, 16 + eff_lvl, 40, 25
-            elif self.realistic and eff_lvl <= 2:
-                bname, itype, ac, dur, r_str = self.rng.choice((
-                    ("Rags", ItemType.LIGHT_ARMOR, self.rng.randint(2, 6), self.rng.randint(6, 12), 0),
-                    ("Cape", ItemType.LIGHT_ARMOR, self.rng.randint(1, 5), self.rng.randint(10, 14), 0),
-                    ("Cloak", ItemType.LIGHT_ARMOR, self.rng.randint(3, 7), self.rng.randint(12, 18), 0),
-                    ("Robe", ItemType.LIGHT_ARMOR, self.rng.randint(4, 7), self.rng.randint(16, 22), 0),
-                ))
-            else:
-                bname, itype, ac, dur, r_str = "Leather Armor", ItemType.LIGHT_ARMOR, 10 + eff_lvl, 28, 0
-            pl_light = 0
-            dmg_red = 0
-            if is_magic:
-                roll = self.rng.random()
-                if roll < 0.35:
-                    pl_ac = 25 + eff_lvl * 2
-                    dmg_red = 1 + (eff_lvl // 5)
-                    iname = f"Awesome {bname} of Stability" if eff_lvl >= 6 else f"Awesome {bname} of Balance"
-                elif roll < 0.65:
-                    res = 20 + eff_lvl
-                    pl_fr, pl_lr, pl_mr = res, res, res
-                    iname = f"{bname} of Resistance"
-                elif roll < 0.85:
-                    pl_hp = 20 + eff_lvl * 2
-                    pl_ac = 15
-                    iname = f"Saintly {bname} of Life"
-                else:
-                    pl_ac = 18 + eff_lvl
-                    pl_light = self.rng.choice((-20, -40, 20))
-                    iname = f"Fine {bname} of the Dark" if pl_light < 0 else f"Fine {bname} of Light"
-                val += 450 + eff_lvl * 90
-            return self._alloc_item(
-                name=bname, iname=iname, itype=itype, durability=dur, max_dur=dur,
-                ac=ac, pl_ac=pl_ac, pl_hp=pl_hp, pl_fr=pl_fr, pl_lr=pl_lr, pl_mr=pl_mr,
-                pl_light=pl_light, dmg_red=dmg_red,
-                min_str=r_str, magical=quality, identified=not is_magic, value=val, x=x, y=y,
-            )
-
-        if cat == "shield":
-            if self.realistic and eff_lvl <= 2:
-                bname, ac, dur, r_str = ("Buckler", self.rng.randint(1, 5), self.rng.randint(14, 18), 0)
-            else:
-                bname, ac, dur, r_str = (
-                    ("Tower Shield", 16 + eff_lvl // 2, 50, 50) if eff_lvl >= 8 else (("Large Shield", 9 + eff_lvl // 2, 36, 25) if eff_lvl >= 3 else ("Buckler", 4 + eff_lvl // 2, 24, 0))
-                )
-            if is_magic:
-                if self.rng.random() < 0.55:
-                    pl_ac = 18 + eff_lvl
-                    flags = 0x00008000
-                    iname = f"{bname} of Blocking"
-                else:
-                    res = 18 + eff_lvl
-                    pl_fr, pl_lr, pl_mr = res, res, res
-                    iname = f"{bname} of Resist All"
-                val += 350 + eff_lvl * 60
-            return self._alloc_item(
-                name=bname, iname=iname, itype=ItemType.SHIELD, durability=dur, max_dur=dur,
-                ac=ac, pl_ac=pl_ac, pl_fr=pl_fr, pl_lr=pl_lr, pl_mr=pl_mr, flags=flags,
-                min_str=r_str, magical=quality, identified=not is_magic, value=val, x=x, y=y,
-            )
-
-        if cat == "helm":
-            if self.realistic and eff_lvl <= 2:
-                bname, ac, dur, r_str = ("Cap", self.rng.randint(1, 3), self.rng.randint(10, 15), 0)
-            else:
-                bname, ac, dur, r_str = (
-                    ("Full Helm", 10 + eff_lvl // 2, 45, 35) if eff_lvl >= 7 else (("Helm", 6 + eff_lvl // 2, 30, 20) if eff_lvl >= 3 else ("Cap", 3 + eff_lvl // 2, 20, 0))
-                )
-            pl_light_h = 0
-            dmg_red_h = 0
-            if is_magic:
-                h_roll = self.rng.random()
-                if h_roll < 0.40:
-                    pl_ac = 15 + eff_lvl
-                    pl_vit = 5 + eff_lvl // 2
-                    iname = f"Fine {bname} of Vitality"
-                elif h_roll < 0.75:
-                    pl_mag = 8 + eff_lvl // 2
-                    pl_mana = 15 + eff_lvl
-                    iname = f"{bname} of the Mind"
-                else:
-                    pl_ac = 12 + eff_lvl
-                    pl_light_h = self.rng.choice((-20, -40, 20, 40))
-                    dmg_red_h = 1 if pl_light_h < 0 else 0
-                    iname = (
-                        f"{bname} of the Night" if pl_light_h == -40
-                        else (f"{bname} of the Dark" if pl_light_h < 0 else f"{bname} of Radiance")
-                    )
-                val += 300 + eff_lvl * 55
-            return self._alloc_item(
-                name=bname, iname=iname, itype=ItemType.HELM, durability=dur, max_dur=dur,
-                ac=ac, pl_ac=pl_ac, pl_vit=pl_vit, pl_mag=pl_mag, pl_mana=pl_mana,
-                pl_light=pl_light_h, dmg_red=dmg_red_h,
-                min_str=r_str, magical=quality, identified=not is_magic, value=val, x=x, y=y,
-            )
-
-        # Ring or Amulet (always magic)
-        itype = ItemType.RING if cat == "ring" else ItemType.AMULET
-        bname = "Ring" if cat == "ring" else "Amulet"
-        pl_light_j = 0
-        j_roll = self.rng.random()
-        if j_roll < 0.35:
-            res = 18 + eff_lvl
-            pl_fr, pl_lr, pl_mr = res, res, res
-            iname = f"{bname} of Resist All"
-        elif j_roll < 0.62:
-            pl_str = 6 + eff_lvl // 2
-            pl_dex = 6 + eff_lvl // 2
-            pl_vit = 5 + eff_lvl // 2
-            iname = f"{bname} of the Zodiac"
-        elif j_roll < 0.85:
-            pl_hp = 18 + eff_lvl * 2
-            pl_mana = 18 + eff_lvl * 2
-            iname = f"Dragon's {bname} of Life"
-        else:
-            pl_light_j = self.rng.choice((-20, -40, 20))
-            pl_dex = 4 + eff_lvl // 3
-            iname = f"{bname} of the Dark" if pl_light_j < 0 else f"{bname} of Light"
-        return self._alloc_item(
-            name=bname, iname=iname, itype=itype, durability=0, max_dur=0,
-            pl_fr=pl_fr, pl_lr=pl_lr, pl_mr=pl_mr, pl_str=pl_str, pl_dex=pl_dex,
-            pl_vit=pl_vit, pl_hp=pl_hp, pl_mana=pl_mana, pl_light=pl_light_j,
-            magical=quality, identified=False, value=500 + eff_lvl * 90, x=x, y=y,
+        """Spawn a Jarulf/DevilutionX-style class-agnostic gear drop (Weapon/Armor/Shield/Helm/Ring/Amulet)."""
+        ilvl = compute_ilvl(base_lvl, self.difficulty)
+        kw = generate_equipment_kwargs(
+            self.rng,
+            ilvl=ilvl,
+            x=x,
+            y=y,
+            onlygood=force_magic,
+            allow_unique=allow_unique,
+            dropped_uniques=self._dropped_uniques,
         )
+        return self._alloc_item(**kw)
 
     def _spawn_consumable(self, fmap: _FloorMap, x: int, y: int, *, base_lvl: int) -> None:
-        roll = self.rng.random()
-        if self.realistic and base_lvl <= 4 and self.difficulty == 0:
-            if roll < 0.26:
-                it = self._alloc_item(name="Potion of Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_HEAL, value=50, x=x, y=y)
-            elif roll < 0.46:
-                it = self._alloc_item(name="Potion of Mana", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_MANA, value=50, x=x, y=y)
-            elif roll < 0.58:
-                it = self._alloc_item(name="Potion of Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_REJUV, value=100, x=x, y=y)
-            elif roll < 0.76:
-                it = self._alloc_item(name="Scroll of Identify", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_SCROLL, spell=SpellID.IDENTIFY, value=100, x=x, y=y)
-            elif roll < 0.86:
-                pool = [SpellID.FIREBOLT, SpellID.CHARGED_BOLT, SpellID.HOLY_BOLT, SpellID.HEALING]
-                if base_lvl >= 4:
-                    pool.extend([SpellID.LIGHTNING, SpellID.FIREBALL, SpellID.MANA_SHIELD, SpellID.STONE_CURSE])
-                sp = self.rng.choice(pool)
-                sp_names = {
-                    SpellID.FIREBOLT: "Book of Firebolt", SpellID.CHARGED_BOLT: "Book of Charged Bolt",
-                    SpellID.HOLY_BOLT: "Book of Holy Bolt", SpellID.HEALING: "Book of Healing",
-                    SpellID.LIGHTNING: "Book of Lightning", SpellID.FIREBALL: "Book of Fireball",
-                    SpellID.MANA_SHIELD: "Book of Mana Shield", SpellID.STONE_CURSE: "Book of Stone Curse",
-                }
-                min_mag = {
-                    SpellID.FIREBOLT: 15, SpellID.CHARGED_BOLT: 15, SpellID.HOLY_BOLT: 17, SpellID.HEALING: 17,
-                    SpellID.LIGHTNING: 20, SpellID.FIREBALL: 28, SpellID.MANA_SHIELD: 25, SpellID.STONE_CURSE: 24,
-                }[sp]
-                it = self._alloc_item(
-                    name=sp_names[sp], itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_BOOK,
-                    spell=sp, min_mag=min_mag, value=450, x=x, y=y,
-                )
-            else:
-                self.gold += self.rng.randint(10, 30)
-                return
-            fmap.ground_items.append(it.id)
-            return
-        if roll < 0.36:
-            if base_lvl >= 6 or self.difficulty > 0:
-                it = self._alloc_item(name="Potion of Full Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLHEAL, value=100, x=x, y=y)
-            else:
-                it = self._alloc_item(name="Potion of Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_HEAL, value=50, x=x, y=y)
-        elif roll < 0.56:
-            if base_lvl >= 6 or self.difficulty > 0:
-                it = self._alloc_item(name="Potion of Full Mana", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLMANA, value=100, x=x, y=y)
-            else:
-                it = self._alloc_item(name="Potion of Mana", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_MANA, value=50, x=x, y=y)
-        elif roll < 0.74:
-            if base_lvl >= 9 or self.difficulty > 0:
-                it = self._alloc_item(name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=160, x=x, y=y)
-            else:
-                it = self._alloc_item(name="Potion of Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_REJUV, value=100, x=x, y=y)
-        elif roll < 0.88:
-            it = self._alloc_item(name="Scroll of Identify", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_SCROLL, spell=SpellID.IDENTIFY, value=100, x=x, y=y)
-        else:
-            pool = [SpellID.FIREBOLT, SpellID.CHARGED_BOLT, SpellID.HOLY_BOLT, SpellID.HEALING]
-            if base_lvl >= 4 or self.difficulty > 0:
-                pool.extend([SpellID.LIGHTNING, SpellID.FIREBALL, SpellID.MANA_SHIELD, SpellID.STONE_CURSE])
-            if base_lvl >= 8 or self.difficulty > 0:
-                pool.extend([SpellID.CHAIN_LIGHTNING, SpellID.BONE_SPIRIT])
-            sp = self.rng.choice(pool)
-            sp_names = {
-                SpellID.FIREBOLT: "Book of Firebolt", SpellID.CHARGED_BOLT: "Book of Charged Bolt",
-                SpellID.HOLY_BOLT: "Book of Holy Bolt", SpellID.HEALING: "Book of Healing",
-                SpellID.LIGHTNING: "Book of Lightning", SpellID.FIREBALL: "Book of Fireball",
-                SpellID.MANA_SHIELD: "Book of Mana Shield", SpellID.STONE_CURSE: "Book of Stone Curse",
-                SpellID.CHAIN_LIGHTNING: "Book of Chain Lightning", SpellID.BONE_SPIRIT: "Book of Bone Spirit",
-            }
-            min_mag = {
-                SpellID.FIREBOLT: 15, SpellID.CHARGED_BOLT: 15, SpellID.HOLY_BOLT: 17, SpellID.HEALING: 17,
-                SpellID.LIGHTNING: 20, SpellID.FIREBALL: 28, SpellID.MANA_SHIELD: 25, SpellID.STONE_CURSE: 24,
-                SpellID.CHAIN_LIGHTNING: 34, SpellID.BONE_SPIRIT: 32,
-            }[sp]
-            it = self._alloc_item(
-                name=sp_names[sp], itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_BOOK,
-                spell=sp, min_mag=min_mag, value=450, x=x, y=y,
-            )
+        ilvl = compute_ilvl(base_lvl, self.difficulty)
+        kw = generate_consumable_kwargs(self.rng, ilvl=ilvl, x=x, y=y)
+        it = self._alloc_item(**kw)
         fmap.ground_items.append(it.id)
 
     def _spawn_mob_loot(self, fmap: _FloorMap, target: _SimMonster) -> None:
-        """DevilutionX-like regular monster drop table (~22% drop rate in realistic mode)."""
-        drop_rate = 0.22 if self.realistic else 0.30
-        if self.rng.random() >= drop_rate:
+        """Jarulf 3.8.1 regular monster drop table (59.0% nothing, 30.3% gold, 10.7% item at ilvl=mlvl)."""
+        roll = self.rng.random()
+        if roll < 0.590:
             return
-        base_lvl = ((self.currlevel - 1) % 16) + 1
-        if self.rng.random() < 0.65:
-            self._spawn_consumable(fmap, target.x, target.y, base_lvl=base_lvl)
+        ilvl_m = compute_ilvl(max(1, int(target.mlvl)), self.difficulty)
+        if roll < 0.893:
+            # Gold drop (30.3%): credit directly to avoid bloating frame.itemData with uncollected ground piles
+            self.gold += self.rng.randint(5 * ilvl_m, 15 * ilvl_m + 10)
+            return
+        # Item drop (10.7%): consumables dominate early Cathedral qlvl pool, equipment grows deeper
+        cons_prob = 0.55 if ilvl_m <= 4 else (0.45 if ilvl_m <= 10 else 0.35)
+        if self.rng.random() < cons_prob:
+            self._spawn_consumable(fmap, target.x, target.y, base_lvl=max(1, int(target.mlvl)))
         else:
-            it = self._spawn_random_equipment(fmap, target.x, target.y, base_lvl=base_lvl)
+            it = self._spawn_random_equipment(fmap, target.x, target.y, base_lvl=max(1, int(target.mlvl)))
             fmap.ground_items.append(it.id)
 
     def _spawn_boss_loot(self, fmap: _FloorMap, target: _SimMonster) -> None:
-        """Drop DevilutionX-style Unique/Magic gear and boss potions when a Unique or Quest boss is slain."""
-        base_lvl = ((self.currlevel - 1) % 16) + 1
+        """Drop Jarulf 3.8.1 Unique/Magic gear (ilvl=mlvl+4, onlygood=True) when a Unique or Quest boss is slain."""
         tname = target.name.lower()
         if "butcher" in tname:
             pot = self._alloc_item(
-                name="Potion of Full Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLHEAL, value=100, x=target.x, y=target.y
+                name="Potion of Full Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLHEAL, value=150, x=target.x, y=target.y
             )
             fmap.ground_items.append(pot.id)
         elif "leoric" in tname:
             pot = self._alloc_item(
-                name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=160, x=target.x, y=target.y
+                name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=250, x=target.x, y=target.y
             )
             fmap.ground_items.append(pot.id)
         elif "lazarus" in tname or "diablo" in tname:
             pot = self._alloc_item(
-                name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=160, x=target.x, y=target.y
+                name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=250, x=target.x, y=target.y
             )
             fmap.ground_items.append(pot.id)
         elif self.rng.random() < 0.45:
-            self._spawn_consumable(fmap, target.x, target.y, base_lvl=base_lvl)
+            self._spawn_consumable(fmap, target.x, target.y, base_lvl=max(1, int(target.mlvl)))
 
-        # Multiplayer drop table: Butcher/Leoric drop boosted-ilvl Magic/Unique gear rather than SP quest rewards
+        # Jarulf 3.8.1: Unique/Boss monsters guarantee Magic/Unique item(s) at ilvl = mlvl + 4 (onlygood=True)
         is_mp_boss = "leoric" in tname or "butcher" in tname
         drops = 2 if (is_mp_boss or "lazarus" in tname or "diablo" in tname) else 1
-        drop_lvl = base_lvl + (5 if "leoric" in tname else (4 if "butcher" in tname else 0))
+        drop_lvl = max(1, int(target.mlvl)) + 4
         u_chance = 0.40 if is_mp_boss else 0.15
         for _ in range(drops):
             it = self._spawn_random_equipment(
@@ -2998,76 +2591,20 @@ class InteractiveDAPIServer:
             fmap.ground_items.append(it.id)
 
     def _spawn_container_loot(self, fmap: _FloorMap, obj: _SimObject) -> None:
-        roll = self.rng.random()
         base_lvl = ((self.currlevel - 1) % 16) + 1
-        if obj.otype == ObjectId.OBJ_WEAPONRACK:
-            if self.realistic and base_lvl <= 2 and self.difficulty == 0:
-                wname, wtype, wmin, wmax, wdur = self.rng.choice((
-                    ("Short Sword", ItemType.SWORD, 2, 6, 22),
-                    ("Club", ItemType.MACE, 1, 6, 18),
-                    ("Short Bow", ItemType.BOW, 1, 4, 28),
-                ))
-                it = self._alloc_item(
-                    name=wname, itype=wtype, durability=wdur, max_dur=wdur,
-                    min_dam=wmin, max_dam=wmax, value=75, x=obj.x, y=obj.y,
-                )
-            else:
-                it = self._alloc_item(
-                    name="Morning Star" if self.currlevel >= 2 else "Mace",
-                    itype=ItemType.MACE,
-                    durability=28,
-                    max_dur=28,
-                    min_dam=4 + self.currlevel,
-                    max_dam=8 + self.currlevel,
-                    value=150,
-                    x=obj.x,
-                    y=obj.y,
-                )
+        item_kws, gold_bonus = generate_container_drops(
+            self.rng,
+            otype=obj.otype,
+            dlvl=base_lvl,
+            difficulty=self.difficulty,
+            x=obj.x,
+            y=obj.y,
+            dropped_uniques=self._dropped_uniques,
+        )
+        self.gold += gold_bonus
+        for kw in item_kws:
+            it = self._alloc_item(**kw)
             fmap.ground_items.append(it.id)
-        elif self.realistic:
-            if roll < 0.28:
-                pot = self._alloc_item(
-                    name="Potion of Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_HEAL, value=50, x=obj.x, y=obj.y
-                )
-                fmap.ground_items.append(pot.id)
-            elif roll < 0.45:
-                sc = self._alloc_item(
-                    name="Scroll of Identify", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_SCROLL, spell=SpellID.IDENTIFY, value=100, x=obj.x, y=obj.y
-                )
-                fmap.ground_items.append(sc.id)
-            elif roll < 0.62:
-                if base_lvl <= 2 and self.difficulty == 0:
-                    aname, atype, aac, adur = self.rng.choice((
-                        ("Rags", ItemType.LIGHT_ARMOR, self.rng.randint(2, 6), self.rng.randint(6, 12)),
-                        ("Cape", ItemType.LIGHT_ARMOR, self.rng.randint(1, 5), self.rng.randint(10, 14)),
-                        ("Cloak", ItemType.LIGHT_ARMOR, self.rng.randint(3, 6), self.rng.randint(12, 16)),
-                        ("Cap", ItemType.HELM, self.rng.randint(1, 3), self.rng.randint(10, 15)),
-                    ))
-                    arm = self._alloc_item(
-                        name=aname, itype=atype, durability=adur, max_dur=adur, ac=aac, value=45, x=obj.x, y=obj.y
-                    )
-                else:
-                    arm = self._alloc_item(
-                        name="Leather Armor", itype=ItemType.LIGHT_ARMOR, durability=24, max_dur=24, ac=11, value=180, x=obj.x, y=obj.y
-                    )
-                fmap.ground_items.append(arm.id)
-            else:
-                self.gold += self.rng.randint(8, 25)
-        elif roll < 0.55:
-            pot = self._alloc_item(
-                name="Potion of Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_HEAL, value=50, x=obj.x, y=obj.y
-            )
-            fmap.ground_items.append(pot.id)
-        elif roll < 0.75:
-            sc = self._alloc_item(
-                name="Scroll of Identify", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_SCROLL, spell=SpellID.IDENTIFY, value=100, x=obj.x, y=obj.y
-            )
-            fmap.ground_items.append(sc.id)
-        else:
-            arm = self._alloc_item(
-                name="Leather Armor", itype=ItemType.LIGHT_ARMOR, durability=24, max_dur=24, ac=11, value=180, x=obj.x, y=obj.y
-            )
-            fmap.ground_items.append(arm.id)
 
     def _refresh_pepin_stock(self) -> None:
         self.store_stock.clear()
@@ -3088,8 +2625,8 @@ class InteractiveDAPIServer:
             ("Buckler", ItemType.SHIELD, 4, 16, 0, 0, 55),
             ("Skull Cap", ItemType.HELM, 4, 20, 0, 0, 95),
             ("Quilted Armor", ItemType.LIGHT_ARMOR, 8, 24, 0, 0, 150),
-            ("Club", ItemType.MACE, 0, 20, 2, 5, 40),
-            ("Short Bow", ItemType.BOW, 0, 30, 2, 5, 100),
+            ("Club", ItemType.MACE, 0, 20, 1, 6, 40),
+            ("Short Bow", ItemType.BOW, 0, 30, 1, 4, 100),
         )
         for name, itype, ac, dur, min_d, max_d, val in stock:
             it = self._alloc_item(
@@ -3359,10 +2896,7 @@ class InteractiveDAPIServer:
                 for obj in fmap.objects:
                     if obj.index == oidx and max(abs(obj.x - self.px), abs(obj.y - self.py)) <= op_range:
                         if obj.otype in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR}:
-                            obj.door_state = 1
-                            obj.solid = False
-                            obj.selectable = False
-                            fmap.dpiece_cache.clear()
+                            fmap.open_door(obj)
                         elif obj.otype in {
                             ObjectId.OBJ_BARREL,
                             ObjectId.OBJ_CHEST1,
@@ -3445,10 +2979,20 @@ class InteractiveDAPIServer:
         )
         in_doorway = choke_walls >= 2
 
+        pcx = self.px >> 4
+        pcy = self.py >> 4
+        local_mobs: list[_SimMonster] = []
+        mob_chunks = fmap.mob_by_chunk
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                cm = mob_chunks.get((pcx + dcx, pcy + dcy))
+                if cm:
+                    local_mobs.extend(cm)
+
         adjacent_attackers = [
             m
-            for m in fmap.monsters
-            if m.mode != MonsterMode.DEATH and max(abs(m.x - self.px), abs(m.y - self.py)) <= 1
+            for m in local_mobs
+            if m.mode != MonsterMode.DEATH and abs(m.x - self.px) <= 1 and abs(m.y - self.py) <= 1
         ]
         # In a doorway choke, at most 1 monster can strike in melee
         max_strikers = 1 if in_doorway else len(adjacent_attackers)
@@ -3460,60 +3004,55 @@ class InteractiveDAPIServer:
         dmg_red_total = 0
         fhr_bonus = 0
         total_dex = self.base_dex
-        if self.realistic:
-            for iid_r in self.inv_body:
-                if iid_r >= 0 and iid_r in self.items:
-                    rit = self.items[iid_r]
-                    if rit.max_dur != DUR_INDESTRUCTIBLE and rit.max_dur > 0 and rit.durability <= 0:
-                        continue
-                    total_dex += rit.pl_dex
-                    res_fr += rit.pl_fr
-                    res_lr += rit.pl_lr
-                    res_mr += rit.pl_mr
-                    pl_light_total += rit.pl_light
-                    dmg_red_total += rit.dmg_red
-                    rname_l = ((rit.iname or "") + " " + (rit.name or "")).lower()
-                    if "harmony" in rname_l:
-                        fhr_bonus = max(fhr_bonus, 3)
-                    elif "stability" in rname_l:
-                        fhr_bonus = max(fhr_bonus, 2)
-                    elif "balance" in rname_l:
-                        fhr_bonus = max(fhr_bonus, 1)
-            res_fr = max(0, min(75, res_fr))
-            res_lr = max(0, min(75, res_lr))
-            res_mr = max(0, min(75, res_mr))
+        for iid_r in self.inv_body:
+            if iid_r >= 0 and iid_r in self.items:
+                rit = self.items[iid_r]
+                if rit.max_dur != DUR_INDESTRUCTIBLE and rit.max_dur > 0 and rit.durability <= 0:
+                    continue
+                total_dex += rit.pl_dex
+                res_fr += rit.pl_fr
+                res_lr += rit.pl_lr
+                res_mr += rit.pl_mr
+                pl_light_total += rit.pl_light
+                dmg_red_total += rit.dmg_red
+                rname_l = ((rit.iname or "") + " " + (rit.name or "")).lower()
+                if "harmony" in rname_l:
+                    fhr_bonus = max(fhr_bonus, 3)
+                elif "stability" in rname_l:
+                    fhr_bonus = max(fhr_bonus, 2)
+                elif "balance" in rname_l:
+                    fhr_bonus = max(fhr_bonus, 1)
+        res_fr = max(0, min(75, res_fr))
+        res_lr = max(0, min(75, res_lr))
+        res_mr = max(0, min(75, res_mr))
         wake_radius = max(4, min(11, 7 + (pl_light_total // 10)))
 
-        # Light-radius vision wake-up & pack chain-aggro for sleeping monsters
-        if self.realistic:
-            newly_woken: list[tuple[int, int, int]] = []
-            for m in fmap.monsters:
-                if m.mode == MonsterMode.DEATH or m.awake:
+        # Light-radius vision wake-up & pack chain-aggro for sleeping monsters (O(local_chunks))
+        newly_woken: list[tuple[int, int, int]] = []
+        for m in local_mobs:
+            if m.mode == MonsterMode.DEATH or m.awake:
+                continue
+            if "butcher" in m.name.lower():
+                butcher_door_closed = any(
+                    max(abs(dx - m.x), abs(dy - m.y)) <= 12
+                    for dx, dy in fmap.closed_doors
+                )
+                if butcher_door_closed:
                     continue
-                if "butcher" in m.name.lower():
-                    butcher_door_closed = any(
-                        o.otype in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR} and o.door_state == 0
-                        and max(abs(o.x - m.x), abs(o.y - m.y)) <= 12
-                        for o in fmap.objects
-                    )
-                    if butcher_door_closed:
-                        continue
-                mdist_w = max(abs(m.x - self.px), abs(m.y - self.py))
-                if mdist_w <= wake_radius and self._has_los(fmap, m.x, m.y, self.px, self.py, missile=True):
+            if abs(m.x - self.px) <= wake_radius and abs(m.y - self.py) <= wake_radius:
+                if self._has_los(fmap, m.x, m.y, self.px, self.py, missile=True):
                     m.awake = True
                     newly_woken.append((m.x, m.y, m.pack_id))
-            if newly_woken:
-                for m in fmap.monsters:
-                    if m.mode == MonsterMode.DEATH or m.awake:
-                        continue
-                    if "butcher" in m.name.lower():
-                        continue
-                    if any(
-                        max(abs(m.x - wx), abs(m.y - wy)) <= 5
-                        or (m.pack_id == wp and max(abs(m.x - wx), abs(m.y - wy)) <= 8)
-                        for wx, wy, wp in newly_woken
-                    ):
-                        m.awake = True
+        if newly_woken:
+            for m in local_mobs:
+                if m.mode == MonsterMode.DEATH or m.awake or "butcher" in m.name.lower():
+                    continue
+                if any(
+                    max(abs(m.x - wx), abs(m.y - wy)) <= 5
+                    or (m.pack_id == wp and max(abs(m.x - wx), abs(m.y - wy)) <= 8)
+                    for wx, wy, wp in newly_woken
+                ):
+                    m.awake = True
 
         shield_iid = self.inv_body[EquipSlot.RIGHTHAND]
         shield_it = self.items.get(shield_iid) if shield_iid >= 0 else None
@@ -3807,7 +3346,7 @@ class InteractiveDAPIServer:
                                 best_flee = (nx, ny)
                     if best_flee is not None:
                         occupied.discard((m.x, m.y))
-                        m.x, m.y = best_flee
+                        fmap.move_monster(m, best_flee[0], best_flee[1])
                         occupied.add(best_flee)
                         m.mode = MonsterMode.MOVE_SIDEWAYS
                     continue
@@ -3828,7 +3367,7 @@ class InteractiveDAPIServer:
                                         best_kite = (nx, ny)
                             if best_kite is not None:
                                 occupied.discard((m.x, m.y))
-                                m.x, m.y = best_kite
+                                fmap.move_monster(m, best_kite[0], best_kite[1])
                                 occupied.add(best_kite)
                                 m.mode = MonsterMode.MOVE_SIDEWAYS
                         continue
@@ -3848,7 +3387,7 @@ class InteractiveDAPIServer:
                                     best_kite = (nx, ny)
                         if best_kite is not None:
                             occupied.discard((m.x, m.y))
-                            m.x, m.y = best_kite
+                            fmap.move_monster(m, best_kite[0], best_kite[1])
                             occupied.add(best_kite)
                             m.mode = MonsterMode.MOVE_SIDEWAYS
                     continue
@@ -3868,7 +3407,7 @@ class InteractiveDAPIServer:
                     move_mod = 10  # Standard monsters (slightly slower than player's 8)
                 if self.tick % move_mod != 0:
                     continue
-            chase_range = 13 if self.realistic else 7
+            chase_range = 13
             if dist <= chase_range:
                 step = self._next_step_toward(fmap, m.x, m.y, self.px, self.py)
                 if step is None or step in occupied:
@@ -3886,7 +3425,7 @@ class InteractiveDAPIServer:
                     step = best_flank
                 if step is not None and step not in occupied:
                     occupied.discard((m.x, m.y))
-                    m.x, m.y = step
+                    fmap.move_monster(m, step[0], step[1])
                     occupied.add(step)
                     m.mode = MonsterMode.MOVE_SIDEWAYS
                 else:
@@ -3960,18 +3499,14 @@ class InteractiveDAPIServer:
         p.SpdList.extend(self.spd_list)
 
         # Visible tiles (`is_tile_on_screen`), cached per (px, py, chrflag)
-        cache_key = (self.px, self.py, self.chrflag)
+        px = self.px
+        py = self.py
+        cache_key = (px, py, self.chrflag)
         cached_tiles = fmap.dpiece_cache.get(cache_key)
         if cached_tiles is None:
             offsets = _CHAR_PANEL_SCREEN_OFFSETS if self.chrflag else _NORMAL_SCREEN_OFFSETS
             solid = fmap.solid
-            closed_doors_dp = {
-                (o.x, o.y)
-                for o in fmap.objects
-                if o.otype in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR} and o.door_state == 0
-            }
-            px = self.px
-            py = self.py
+            closed_doors_dp = fmap.closed_doors
             cached_tiles = []
             for ox, oy in offsets:
                 x = px + ox
@@ -3992,7 +3527,7 @@ class InteractiveDAPIServer:
 
         # Triggers
         for trig in fmap.triggers:
-            if is_tile_on_screen(self.px, self.py, trig.x, trig.y, char_panel_open=self.chrflag):
+            if abs(trig.x - px) <= 13 and abs(trig.y - py) <= 13 and is_tile_on_screen(px, py, trig.x, trig.y, char_panel_open=self.chrflag):
                 f.triggerData.append(trig.to_proto())
 
         if self.inject_leaks and self.currlevel > 0:
@@ -4002,13 +3537,25 @@ class InteractiveDAPIServer:
             leak_trig.y = 46
             leak_trig.type = TriggerType.WM_DIABSETLVL
 
-        # Monsters & Objects
-        for m in fmap.monsters:
-            if is_tile_on_screen(self.px, self.py, m.x, m.y, char_panel_open=self.chrflag):
-                f.monsterData.append(m.to_proto())
-        for o in fmap.objects:
-            if is_tile_on_screen(self.px, self.py, o.x, o.y, char_panel_open=self.chrflag):
-                f.objectData.append(o.to_proto())
+        # Monsters & Objects (O(visible) via 16x16 spatial chunks + fast bbox pre-check)
+        pcx = px >> 4
+        pcy = py >> 4
+        mob_chunks = fmap.mob_by_chunk
+        obj_chunks = fmap.obj_by_chunk
+        chr_open = self.chrflag
+        for dcx in (-1, 0, 1):
+            for dcy in (-1, 0, 1):
+                ck = (pcx + dcx, pcy + dcy)
+                cm = mob_chunks.get(ck)
+                if cm:
+                    for m in cm:
+                        if abs(m.x - px) <= 13 and abs(m.y - py) <= 13 and is_tile_on_screen(px, py, m.x, m.y, char_panel_open=chr_open):
+                            f.monsterData.append(m.to_proto())
+                co = obj_chunks.get(ck)
+                if co:
+                    for o in co:
+                        if abs(o.x - px) <= 13 and abs(o.y - py) <= 13 and is_tile_on_screen(px, py, o.x, o.y, char_panel_open=chr_open):
+                            f.objectData.append(o.to_proto())
 
         # Items (owned + visible ground + store)
         emitted_items: set[int] = set()
@@ -4019,7 +3566,7 @@ class InteractiveDAPIServer:
 
         for gid in fmap.ground_items:
             it = self.items[gid]
-            if is_tile_on_screen(self.px, self.py, it.x, it.y, char_panel_open=self.chrflag):
+            if abs(it.x - px) <= 13 and abs(it.y - py) <= 13 and is_tile_on_screen(px, py, it.x, it.y, char_panel_open=chr_open):
                 f.groundItemID.append(gid)
                 if gid not in emitted_items:
                     f.itemData.append(it.to_proto(partial=True))

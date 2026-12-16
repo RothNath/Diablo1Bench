@@ -701,6 +701,16 @@ class FogOfWarMapper:
             path = self.astar_path(mem, (px, py), pos, monster_positions=monster_positions)
             if path is None or len(path) < 2 or len(path) > 12:
                 continue
+            unvisited_closed_alcove = (
+                pos not in mem.visited_tiles
+                and len(path) >= 4
+                and any(
+                    mem.doors.get((cx + ox, cy + oy), (0, 1))[1] == 0
+                    for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                )
+            )
+            if cur_adj >= 1 and unvisited_closed_alcove:
+                continue
             step1 = path[1]
             step1_adj = sum(
                 1 for mx, my in monster_positions if max(abs(mx - step1[0]), abs(my - step1[1])) <= 1
@@ -722,6 +732,7 @@ class FogOfWarMapper:
                 + doorway_bonus
                 + visited_bonus
                 + away_bonus
+                - (20.0 if unvisited_closed_alcove else 0.0)
                 - cand_open8 * 6.0
                 + min(4, min_enemy_dist) * 1.0
                 - len(path) * 1.5

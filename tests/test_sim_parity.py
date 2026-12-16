@@ -184,3 +184,107 @@ def test_sim_pack_chain_aggro_flanking_and_pillars() -> None:
     sim._step_monsters()
     assert (m2.x, m2.y) != (15, 13)
     assert max(abs(m2.x - sim.px), abs(m2.y - sim.py)) <= 2
+
+
+def test_jarulf_item_drops_qlvl_racks_cursed_and_uniques() -> None:
+    """Verify Jarulf 3.1-3.8 qlvl gating, Weapon Rack / Armor Stand drops, cursed affixes, and unique dedup."""
+    import random
+    from dait.constants import ItemQuality, WEAPON_ITEM_TYPES
+    from dait.simulator.item_drops import (
+        BASE_ITEMS,
+        compute_ilvl,
+        generate_consumable_kwargs,
+        generate_container_drops,
+        generate_equipment_kwargs,
+    )
+
+    assert compute_ilvl(1, 0) == 1
+    assert compute_ilvl(4, 1) == 19
+    assert compute_ilvl(4, 2) == 30
+
+    base_qlvl = {b.name: b.qlvl for b in BASE_ITEMS}
+    rng = random.Random(12345)
+
+    # 1. ilvl=1 strictly respects qlvl <= 1 and never drops high-level staves/books
+    for _ in range(400):
+        kw = generate_equipment_kwargs(rng, ilvl=1, x=1, y=1, onlygood=False, allow_unique=False)
+        assert base_qlvl[kw["name"]] <= 1
+        if kw["itype"] == ItemType.STAFF and kw.get("spell"):
+            assert kw["spell"] in {SpellID.FIREBOLT, SpellID.CHARGED_BOLT, SpellID.HOLY_BOLT, SpellID.HEALING}
+    for _ in range(200):
+        ckw = generate_consumable_kwargs(rng, ilvl=1, x=1, y=1)
+        if ckw.get("misc_id") == ItemMiscId.IMISC_BOOK:
+            assert ckw["spell"] in {SpellID.FIREBOLT, SpellID.CHARGED_BOLT, SpellID.HOLY_BOLT, SpellID.HEALING}
+
+    # 2. Weapon Racks drop diverse weapons (including bows!) and Armor Stands drop armor/helm/shield at 2*dlvl
+    rack_types: set[int] = set()
+    stand_types: set[int] = set()
+    for _ in range(200):
+        r_items, r_gold = generate_container_drops(rng, otype=ObjectId.OBJ_WEAPONRACK, dlvl=3, difficulty=0, x=5, y=5)
+        assert len(r_items) == 1 and r_gold == 0
+        assert r_items[0]["itype"] in WEAPON_ITEM_TYPES
+        assert base_qlvl[r_items[0]["name"]] <= 6
+        rack_types.add(r_items[0]["itype"])
+
+        s_items, s_gold = generate_container_drops(rng, otype=ObjectId.OBJ_ARMORSTAND, dlvl=3, difficulty=0, x=5, y=5)
+        assert len(s_items) == 1 and s_gold == 0
+        assert s_items[0]["itype"] in {
+            ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR, ItemType.HELM, ItemType.SHIELD
+        }
+        assert base_qlvl[s_items[0]["name"]] <= 6
+        stand_types.add(s_items[0]["itype"])
+    assert ItemType.BOW in rack_types and len(rack_types) >= 4
+    assert ItemType.LIGHT_ARMOR in stand_types and ItemType.HELM in stand_types
+
+    # 3. Normal magic drops can be cursed; onlygood=True drops are never cursed and can yield deduplicated Uniques
+    saw_cursed = False
+    for _ in range(600):
+        kw = generate_equipment_kwargs(rng, ilvl=8, x=1, y=1, onlygood=False, allow_unique=False)
+        if kw["magical"] == ItemQuality.MAGIC and (
+            kw.get("pl_dam", 0) < 0 or kw.get("pl_ac", 0) < 0 or kw.get("pl_str", 0) < 0 or kw.get("pl_hp", 0) < 0
+        ):
+            saw_cursed = True
+            break
+    assert saw_cursed is True
+
+    dropped_uniques: set[str] = set()
+    for _ in range(600):
+        kw = generate_equipment_kwargs(
+            rng, ilvl=12, x=1, y=1, onlygood=True, allow_unique=True, dropped_uniques=dropped_uniques
+        )
+        assert kw["magical"] in {ItemQuality.MAGIC, ItemQuality.UNIQUE}
+        if kw["magical"] == ItemQuality.MAGIC:
+            assert kw.get("pl_dam", 0) >= 0 and kw.get("pl_ac", 0) >= 0 and kw.get("pl_hp", 0) >= 0
+    assert len(dropped_uniques) >= 5
+
+    # 4. Normal monster drop rates match Jarulf 3.8.1 (~10.7% items, ~30.3% gold)
+    #    and real-game 16-room floors have authentic barrel/chest/rack/monster density.
+    sim = InteractiveDAPIServer(seed=99, hero_class=HeroClass.ROGUE, max_ticks=200)
+    sim.start_sync()
+    sim._descend_to(2)
+    fmap = sim._current_floor()
+    assert sim._map_size == 96
+    barrels = [o for o in fmap.objects if o.otype in {ObjectId.OBJ_BARREL, ObjectId.OBJ_BARRELEX}]
+    chests = [o for o in fmap.objects if o.otype in {ObjectId.OBJ_CHEST1, ObjectId.OBJ_CHEST2, ObjectId.OBJ_CHEST3}]
+    racks = [o for o in fmap.objects if o.otype == ObjectId.OBJ_WEAPONRACK]
+    stands = [o for o in fmap.objects if o.otype == ObjectId.OBJ_ARMORSTAND]
+    assert len(barrels) >= 25
+    assert len(chests) >= 7
+    assert len(racks) >= 1 and len(stands) >= 1
+    assert len(fmap.monsters) >= 95
+
+    mob = next(m for m in fmap.monsters if not m.unique)
+    fmap.ground_items.clear()
+    gold_drops = 0
+    item_drops = 0
+    trials = 1000
+    for _ in range(trials):
+        g0, i0 = sim.gold, len(fmap.ground_items)
+        sim._spawn_mob_loot(fmap, mob)
+        if len(fmap.ground_items) > i0:
+            item_drops += 1
+        elif sim.gold > g0:
+            gold_drops += 1
+    assert 0.075 <= item_drops / trials <= 0.145
+    assert 0.25 <= gold_drops / trials <= 0.36
+

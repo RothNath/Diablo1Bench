@@ -58,7 +58,6 @@ async def _run_one(
         port=0,
         max_ticks=max_ticks,
         max_depth_cap=8,
-        realistic=True,
     ) as sim:
         proxy = IronmanEvaluatorProxy(
             engine_host="127.0.0.1",

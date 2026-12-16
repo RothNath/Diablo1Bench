@@ -355,6 +355,7 @@ class EpsilonResourceManager:
         active_monsters: list | None = None,
     ) -> command_pb2.Command | None:
         self._pot_cooldown = max(0, self._pot_cooldown - 1)
+        self._heal_cast_cooldown = max(0, self._heal_cast_cooldown - 1)
         p = self._local_player(frame)
         if p is None:
             return None
@@ -494,10 +495,17 @@ class EpsilonResourceManager:
                 else:
                     buf = 6 if visible_enemies >= 2 else 3
                 fragile_volley = (
-                    p._pClass == HeroClass.SORCERER
-                    and max_hp <= 75
-                    and base_lvl_now >= 3
-                    and (visible_enemies >= 3 or (is_boss_fight and visible_enemies >= 2))
+                    (
+                        p._pClass == HeroClass.SORCERER
+                        and max_hp <= 75
+                        and base_lvl_now >= 3
+                        and (visible_enemies >= 3 or (is_boss_fight and visible_enemies >= 2))
+                    )
+                    or (
+                        p._pClass == HeroClass.ROGUE
+                        and max_hp <= 75
+                        and (adj_enemies >= 2 or (is_boss_fight and visible_enemies >= 2))
+                    )
                 )
                 hit_mult = 2 if ((adj_enemies >= 2 and total_heals >= 10) or (fragile_volley and total_heals >= 2)) else 1
                 safe_hp_floor = est_max_hit * hit_mult + buf
@@ -560,6 +568,35 @@ class EpsilonResourceManager:
         else:
             chosen_heal = _pick_preferred(small_heals) or _pick_preferred(full_heals)
 
+        has_heal_spell_mem = (
+            p._pClass != HeroClass.SORCERER
+            and frame.currlevel > 0
+            and p.HoldItem < 0
+            and bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
+            and not divine_visible
+        )
+        if has_heal_spell_mem:
+            safe_cast_hp = hp > est_max_hit * max(1, min(2, adj_enemies)) + 4
+            want_spell_heal = (
+                (adj_enemies == 0 and hp > est_max_hit + 4 and hp_pct <= max(effective_thresh, 0.58))
+                or (
+                    adj_enemies >= 1
+                    and total_heals <= 3
+                    and safe_cast_hp
+                    and hp_pct <= max(effective_thresh, 0.55)
+                )
+            )
+            if p._pmode == PlayerMode.PM_STAND and self._heal_cast_cooldown == 0 and want_spell_heal:
+                if mana >= 12:
+                    if p._pRSpell != SpellID.HEALING or p._pRsplType != SpellType.SPELL:
+                        return cmd_set_spell(SpellID.HEALING, SpellType.SPELL)
+                    self._heal_cast_cooldown = 10 if config.wait_while_busy else 1
+                    return cmd_cast_xy(int(p._px), int(p._py))
+                if total_heals <= 3 and mana_pots and hp_pct <= 0.58:
+                    pick_m = _pick_preferred(mana_pots)
+                    if pick_m is not None:
+                        return emit_pot(pick_m, set_heal_cd=False)
+
         if hp_pct <= rejuv_thresh:
             pick_rejuv = _pick_preferred(rejuvs)
             if pick_rejuv is not None:
@@ -592,6 +629,21 @@ class EpsilonResourceManager:
                     if pick_scroll is not None:
                         return emit_pot(pick_scroll, is_scroll=True)
 
+        if (
+            has_heal_spell_mem
+            and total_heals == 0
+            and (hp_pct <= 0.65 or hp <= est_max_hit * 2 + 6)
+        ):
+            if mana >= 12 and p._pmode == PlayerMode.PM_STAND and self._heal_cast_cooldown == 0:
+                if p._pRSpell != SpellID.HEALING or p._pRsplType != SpellType.SPELL:
+                    return cmd_set_spell(SpellID.HEALING, SpellType.SPELL)
+                self._heal_cast_cooldown = 10 if config.wait_while_busy else 1
+                return cmd_cast_xy(int(p._px), int(p._py))
+            if mana < 12 and mana_pots:
+                pick_m = _pick_preferred(mana_pots)
+                if pick_m is not None:
+                    return emit_pot(pick_m, set_heal_cd=False)
+
         if p._pClass == HeroClass.SORCERER:
             if (
                 not bool(p.pManaShield)
@@ -620,6 +672,29 @@ class EpsilonResourceManager:
                 if pick_m is not None:
                     return emit_pot(pick_m, set_heal_cd=False)
         elif (
+            p._pClass == HeroClass.ROGUE
+            and visible_enemies > 0
+            and mana_pots
+            and bool(int(p._pMemSpells) & (1 << (SpellID.HOLY_BOLT - 1)))
+            and any(
+                max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 7
+                and (
+                    "leoric" in (m.name or "").lower()
+                    or "skeleton king" in (m.name or "").lower()
+                    or (
+                        m.unique
+                        and any(sub in (m.name or "").lower() for sub in UNDEAD_MONSTER_SUBSTRS)
+                    )
+                )
+                for m in active_monsters
+            )
+            and mana < (19 if has_heal_spell_mem else 7)
+            and (not has_heal_spell_mem or (total_heals >= 5 and len(mana_pots) >= 2))
+        ):
+            pick_m = _pick_preferred(mana_pots)
+            if pick_m is not None:
+                return emit_pot(pick_m, set_heal_cd=False)
+        elif (
             visible_enemies == 0
             and hp_pct < 0.68
             and mana < 12
@@ -645,7 +720,6 @@ class EpsilonResourceManager:
             return self.pending_actions.popleft()
 
         self._repair_cast_cooldown = max(0, self._repair_cast_cooldown - 1)
-        self._heal_cast_cooldown = max(0, self._heal_cast_cooldown - 1)
         for _iid in list(self._equip_swap_cooldowns):
             self._equip_swap_cooldowns[_iid] -= 1
             if self._equip_swap_cooldowns[_iid] <= 0:
@@ -795,7 +869,8 @@ class EpsilonResourceManager:
                 and (
                     not active_monsters
                     or all(
-                        max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) > 7
+                        max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py)))
+                        > (6 if any(sub in (m.name or "").lower() for sub in _RANGED_MONSTER_SUBSTRS) else 3)
                         for m in active_monsters
                     )
                 )
@@ -1195,22 +1270,25 @@ class EpsilonResourceManager:
                 mult = self._monster_class_multiplier(int(it._itype), target_monster.name or "")
             else:
                 mult = self._weapon_class_multiplier(int(it._itype), int(frame.currlevel))
-            base_avg = (it._iMinDam + it._iMaxDam) / 2.0
+            eff_min = max(1, int(it._iMinDam) + (int(it._iMinDam) * max(0, int(it._iPLDam))) // 100)
+            eff_max = max(eff_min, int(it._iMaxDam) + (int(it._iMaxDam) * max(0, int(it._iPLDam))) // 100)
+            base_avg = (eff_min + eff_max) / 2.0
             # Reward single-hit max damage & crossing Diablo 1 monster hit-recovery (stunlock) threshold
             est_stun_thresh = min(30, max(1, int(frame.currlevel)) * 2) + 3
             stunlock_bonus = 8.0 if (base_avg * mult >= est_stun_thresh and p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}) else 0.0
-            stunlock_dam = max(0, it._iMaxDam) * 0.45 * mult
-            pl_dam_wt = 0.12 if p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE} else 0.08
+            stunlock_dam = max(0, eff_max) * 0.45 * mult
             light_rad_w = int(getattr(it, "_iPLLight", 0))
             light_bonus_w = (-light_rad_w * 0.18) if light_rad_w < 0 else (-light_rad_w * 0.10)
             # Soft-cap +To-Hit valuation above +60 so redundant To-Hit doesn't drown out higher base-damage bows/weapons
             raw_to_hit = max(0, int(it._iPLToHit))
             eff_to_hit_score = min(60, raw_to_hit) * 0.18 + max(0, raw_to_hit - 60) * 0.04
+            if p._pClass == HeroClass.ROGUE and it._itype == ItemType.BOW:
+                eff_to_hit_score *= 0.25 if frame.currlevel <= 8 else 0.65
             s = (
                 base_avg * mult * 1.8
                 + stunlock_dam
                 + stunlock_bonus
-                + max(0, it._iPLDam) * pl_dam_wt * mult
+                + max(0, int(it._iPLDam)) * 0.008 * mult
                 + eff_to_hit_score
                 + max(0, it._iPLAC) * 0.65
                 + light_bonus_w
@@ -1961,6 +2039,31 @@ class EpsilonResourceManager:
                 for iid in p.InvList
             )
             emergency_weapon_need = weapon_actually_broken and not has_id_backup
+            body_id = p.InvBody[EquipSlot.BODY] if len(p.InvBody) > EquipSlot.BODY else -1
+            body_it = items_by_id.get(body_id)
+            body_broken_or_empty = body_it is None or (
+                body_it._iMaxDur != DUR_INDESTRUCTIBLE and body_it._iMaxDur > 0 and body_it._iDurability <= 0
+            )
+            body_about_to_break = body_broken_or_empty or (
+                body_it._iMaxDur != DUR_INDESTRUCTIBLE and body_it._iMaxDur > 0 and body_it._iDurability <= 2
+            )
+            body_weak = body_broken_or_empty or (int(body_it._iAC) + max(0, int(body_it._iPLAC)) <= 7)
+            _armor_types = {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}
+            has_id_armor_backup = any(
+                iid >= 0
+                and iid in items_by_id
+                and items_by_id[iid]._itype in _armor_types
+                and (int(items_by_id[iid]._iMagical) == ItemQuality.NORMAL or items_by_id[iid]._iIdentified)
+                and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 1)
+                and int(items_by_id[iid]._iMinStr) <= int(p._pStrength)
+                for iid in p.InvList
+            )
+            emergency_armor_need = (
+                frame.currlevel >= 2
+                and body_about_to_break
+                and not has_id_armor_backup
+                and any(it._itype in _armor_types and int(it._iMinStr) <= int(p._pStrength) for it in candidates)
+            )
             empty_acc_slot = any(
                 sl < len(p.InvBody) and p.InvBody[sl] < 0
                 for sl in (EquipSlot.AMULET, EquipSlot.LEFTRING, EquipSlot.RIGHTRING)
@@ -1971,16 +2074,41 @@ class EpsilonResourceManager:
                 for it in candidates
                 if it._iMagical == ItemQuality.UNIQUE
                 or (empty_acc_slot and it._itype in {ItemType.AMULET, ItemType.RING})
+                or (emergency_armor_need and it._itype in _armor_types and int(it._iMinStr) <= int(p._pStrength))
+                or (
+                    scroll_count >= 2
+                    and frame.currlevel >= 2
+                    and body_weak
+                    and not has_id_armor_backup
+                    and it._itype in _armor_types
+                    and int(it._iMinStr) <= int(p._pStrength)
+                )
                 or (
                     starter_weapon
                     and (
-                        (p._pClass == HeroClass.ROGUE and it._itype == ItemType.BOW)
+                        (
+                            p._pClass == HeroClass.ROGUE
+                            and it._itype == ItemType.BOW
+                            and (weapon is None or int(it._iMaxDam) >= int(weapon._iMaxDam))
+                        )
                         or (p._pClass == HeroClass.WARRIOR and it._itype in {ItemType.SWORD, ItemType.MACE})
                     )
                 )
             ]
-            has_critical_id = emergency_weapon_need or any(
-                it._iMagical == ItemQuality.UNIQUE for it in candidates
+            urgent_bow_upgrade = (
+                p._pClass == HeroClass.ROGUE
+                and starter_weapon
+                and any(
+                    it._itype == ItemType.BOW
+                    and (weapon is None or int(it._iMaxDam) > int(weapon._iMaxDam))
+                    for it in candidates
+                )
+            )
+            has_critical_id = (
+                emergency_weapon_need
+                or emergency_armor_need
+                or urgent_bow_upgrade
+                or any(it._iMagical == ItemQuality.UNIQUE for it in candidates)
             )
             if scroll_count <= 1 and not has_critical_id:
                 return None
