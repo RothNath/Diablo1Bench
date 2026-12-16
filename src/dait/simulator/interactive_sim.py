@@ -56,6 +56,13 @@ from dait.simulator.item_drops import (
     generate_container_drops,
     generate_equipment_kwargs,
 )
+from dait.simulator.monsters import (
+    AIKind,
+    Race,
+    UniqueMod,
+    classify_monster,
+    roll_unique_mods,
+)
 
 _NORMAL_SCREEN_OFFSETS: tuple[tuple[int, int], ...] = tuple(
     (ox, oy)
@@ -182,6 +189,57 @@ class _SimMonster:
     hit_recovery_ticks: int = 0
     awake: bool = False
     pack_id: int = 0
+    unique_mods: int = UniqueMod.NONE
+    # Precomputed once in __post_init__ (zero per-tick string scanning)
+    race: int = Race.DEMON
+    ai_kind: int = AIKind.MELEE
+    fire_res: int = 0
+    light_res: int = 0
+    magic_res: int = 0
+    ac_bonus: int = 0
+    to_hit_bonus: int = 0
+    is_spell_caster: bool = False
+    is_splash_spell: bool = False
+    is_acid: bool = False
+    immune_stone_curse: bool = False
+    stone_form: bool = False
+    charge_cd: int = 0
+    blink_cd: int = 0
+    scav_healed: bool = False
+
+    def __post_init__(self) -> None:
+        prof = classify_monster(
+            self.name,
+            is_ranged=self.is_ranged,
+            is_shaman=self.is_shaman,
+            unique=self.unique,
+        )
+        self.race = prof.race
+        self.ai_kind = prof.ai_kind
+        self.fire_res = prof.fire_res
+        self.light_res = prof.light_res
+        self.magic_res = prof.magic_res
+        self.ac_bonus = prof.ac_bonus
+        self.to_hit_bonus = prof.to_hit_bonus
+        self.is_spell_caster = prof.is_spell_caster
+        self.is_splash_spell = prof.is_splash_spell
+        self.is_acid = prof.is_acid
+        self.immune_stone_curse = prof.immune_stone_curse
+        self.stone_form = prof.starts_stone
+        if self.unique_mods:
+            if self.unique_mods & UniqueMod.EXTRA_STRONG:
+                self.min_dam = max(self.min_dam + 1, int(self.min_dam * 1.35))
+                self.max_dam = max(self.max_dam + 2, int(self.max_dam * 1.35))
+            if self.unique_mods & UniqueMod.FIRE_ENCHANTED:
+                self.fire_res = max(self.fire_res, 75)
+            if self.unique_mods & UniqueMod.LIGHT_ENCHANTED:
+                self.light_res = max(self.light_res, 75)
+            if self.unique_mods & UniqueMod.MAGIC_RESISTANT:
+                self.fire_res = max(self.fire_res, 50)
+                self.light_res = max(self.light_res, 50)
+                self.magic_res = max(self.magic_res, 50)
+            if self.unique_mods & UniqueMod.STONE_SKIN:
+                self.ac_bonus += 15
 
     def to_proto(self) -> data_pb2.MonsterData:
         m = data_pb2.MonsterData()
@@ -209,6 +267,7 @@ class _SimObject:
     selectable: bool = True
     used: bool = False
     disarmed: bool = False
+    trap_type: int = 0  # 0=none, 1=arrow, 2=firebolt, 3=nova
     unlock_tiles: tuple[tuple[int, int], ...] = ()
 
     def to_proto(self) -> data_pb2.ObjectData:
@@ -257,6 +316,7 @@ class _SimMissile:
     is_spell: bool
     r_hit_chance: float
     is_splash: bool
+    element: int = 0  # 0=physical, 1=fire, 2=lightning, 3=magic, 4=acid
 
 
 @dataclass
@@ -305,6 +365,15 @@ class _FloorMap:
                 except ValueError:
                     pass
             self.mob_by_chunk.setdefault(new_ck, []).append(m)
+
+    def find_monster_at(self, x: int, y: int) -> _SimMonster | None:
+        cm = self.mob_by_chunk.get((x >> 4, y >> 4))
+        if not cm:
+            return None
+        for m in cm:
+            if m.hp > 0 and m.mode != MonsterMode.DEATH and m.x == x and m.y == y:
+                return m
+        return None
 
     def open_door(self, obj: _SimObject) -> None:
         obj.door_state = 1
@@ -770,12 +839,22 @@ class InteractiveDAPIServer:
                 carve_rect(34, 60, 41, 62)
                 objects = [o for o in objects if (o.x, o.y) != (38, 61)]
 
+        # Randomized downstairs location across the 4 far outer-wing rooms (L1-L15)
+        if base_lvl_geo == 16:
+            down_x, down_y = 49, 48
+        else:
+            down_x, down_y = floor_rng.choice(((65, 12), (65, 46), (12, 64), (65, 64)))
+
         # Pillars in rooms (authentic Cathedral 2x2 spaced pillar clusters + jittered center pillars)
         pillar_bases = (
             (28, 12), (45, 13), (45, 29), (28, 29), (28, 45), (45, 45),
             *(((62, 13), (62, 29), (62, 45), (28, 61), (45, 61)) if base_lvl_geo != 16 else ()),
         )
-        keep_clear = {(11, 12), (10, 12), (49, 48), (49, 12), (65, 64), (64, 64)}
+        keep_clear = {
+            (11, 12), (10, 12), (49, 48), (49, 12),
+            (down_x, down_y), (down_x - 1, down_y), (down_x + 1, down_y),
+            (down_x, down_y - 1), (down_x, down_y + 1),
+        }
         for px_p, py_p in pillar_bases:
             px_p += floor_rng.randint(-1, 1)
             py_p += floor_rng.randint(-1, 1)
@@ -798,19 +877,55 @@ class InteractiveDAPIServer:
                         if (qx, qy) not in keep_clear and not any(o.x == qx and o.y == qy for o in objects):
                             solid.add((qx, qy))
 
-        # Grated sightline walls
+        # Grated sightline walls & act-specific shoot-over terrain (jail bars / lava rivers / hell chasms)
         grated: set[tuple[int, int]] = set()
         for gx, gy in ((21, 10), (38, 28), (21, 27), (38, 11), (54, 28), (54, 44), (38, 59)):
             if (gx, gy) in solid:
                 grated.add((gx, gy))
+        if 1 <= base_lvl_geo <= 4:
+            # Cathedral grated jail cell wall segments (shootable over, non-walkable)
+            for gx_j in (21, 38, 54):
+                for gy_j in (15, 16, 31, 32, 47, 48):
+                    if (gx_j, gy_j) in solid:
+                        grated.add((gx_j, gy_j))
+        elif 9 <= base_lvl_geo <= 15:
+            # Caves (L9-L12) lava rivers & Hell (L13-L15) blood/lava chasms (shoot-over obstacles with wide walkways)
+            chasm_rooms = (4, 10, 13) if base_lvl_geo <= 12 else (3, 11, 14)
+            for r_idx in chasm_rooms:
+                if r_idx >= len(room_specs):
+                    continue
+                rx1, ry1, rx2, ry2 = room_specs[r_idx]
+                mid_y = (ry1 + ry2) // 2
+                for cx_l in range(rx1 + 3, rx2 - 2):
+                    if (cx_l, mid_y) not in keep_clear and not any(o.x == cx_l and o.y == mid_y for o in objects):
+                        solid.add((cx_l, mid_y))
+                        grated.add((cx_l, mid_y))
 
         occupied_objs: set[tuple[int, int]] = {(o.x, o.y) for o in objects} | keep_clear
 
-        def add_obj_safe(ox: int, oy: int, otype: int, *, solid_flag: bool = True, shrine_t: int = -1) -> bool:
+        def add_obj_safe(
+            ox: int,
+            oy: int,
+            otype: int,
+            *,
+            solid_flag: bool = True,
+            shrine_t: int = -1,
+            trap_t: int = 0,
+        ) -> bool:
             nonlocal oidx
             if (ox, oy) in solid or (ox, oy) in occupied_objs:
                 return False
-            objects.append(_SimObject(index=oidx, x=ox, y=oy, otype=otype, shrine_type=shrine_t, solid=solid_flag))
+            objects.append(
+                _SimObject(
+                    index=oidx,
+                    x=ox,
+                    y=oy,
+                    otype=otype,
+                    shrine_type=shrine_t,
+                    solid=solid_flag,
+                    trap_type=trap_t,
+                )
+            )
             occupied_objs.add((ox, oy))
             oidx += 1
             return True
@@ -846,12 +961,13 @@ class InteractiveDAPIServer:
         for cx, cy, ctype in chest_candidates:
             if placed_chests >= target_chests:
                 break
-            if add_obj_safe(cx, cy, ctype):
+            is_trapped = ctype in {ObjectId.OBJ_TCHEST1, ObjectId.OBJ_TCHEST2, ObjectId.OBJ_TCHEST3}
+            t_type = floor_rng.choice((1, 2, 3) if base_lvl_geo >= 5 else (1, 2)) if is_trapped else 0
+            if add_obj_safe(cx, cy, ctype, trap_t=t_type):
                 placed_chests += 1
 
-        # Real-game Barrel clusters (~28-40 barrels along room corners/walls across all rooms)
+        # Real-game Barrel clusters (~28-40 barrels along room corners/walls; ~12% explosive OBJ_BARRELEX)
         for r_idx, (rx1, ry1, rx2, ry2) in enumerate(room_specs):
-            # 2-3 barrels per room in corners/walls so corridors stay clear
             corner_spots = [
                 (rx1 + 1, ry1 + 1), (rx1 + 2, ry1 + 1),
                 (rx2 - 1, ry1 + 1), (rx1 + 1, ry2 - 1),
@@ -863,10 +979,12 @@ class InteractiveDAPIServer:
             for bx, by in corner_spots:
                 if placed_b >= want_b:
                     break
-                if add_obj_safe(bx, by, ObjectId.OBJ_BARREL):
+                is_ex = base_lvl_geo >= 2 and floor_rng.random() < 0.12
+                b_oid = ObjectId.OBJ_BARRELEX if is_ex else ObjectId.OBJ_BARREL
+                if add_obj_safe(bx, by, b_oid, trap_t=(3 if is_ex else 0)):
                     placed_b += 1
 
-        # Shrines, Bookshelves & Fountains
+        # Shrines, Bookshelves & Fountains (expanded authentic Shrine pool)
         shrine_pool = (
             (ObjectId.OBJ_SHRINEL, ShrineType.DIVINE),
             (ObjectId.OBJ_SHRINEL, ShrineType.HIDDEN),
@@ -875,6 +993,14 @@ class InteractiveDAPIServer:
             (ObjectId.OBJ_SHRINER, ShrineType.CREEPY),
             (ObjectId.OBJ_SHRINER, ShrineType.FASCINATING),
             (ObjectId.OBJ_GOATSHRINE, ShrineType.SACRED),
+            (ObjectId.OBJ_SHRINEL, ShrineType.ELDRITCH),
+            (ObjectId.OBJ_SHRINER, ShrineType.CRYPTIC),
+            (ObjectId.OBJ_SHRINEL, ShrineType.THAUMATURGIC),
+            (ObjectId.OBJ_SHRINER, ShrineType.RELIGIOUS),
+            (ObjectId.OBJ_SHRINEL, ShrineType.GLIMMERING),
+            (ObjectId.OBJ_SHRINER, ShrineType.EERIE),
+            (ObjectId.OBJ_SHRINEL, ShrineType.ABANDONED),
+            (ObjectId.OBJ_SHRINER, ShrineType.MAGICAL),
         )
         shrine_spots = [(46, 11), (14, 31), (31, 43)]
         if base_lvl_geo != 16:
@@ -958,8 +1084,9 @@ class InteractiveDAPIServer:
                     min_dam=s_min,
                     max_dam=s_max,
                     xp=s_xp,
-                    mlvl=min(50, floor_mlvl + (2 if (self.realistic and unique) else 0)),
+                    mlvl=min(50, floor_mlvl + (2 if unique else 0)),
                     unique=unique,
+                    unique_mods=roll_unique_mods(floor_rng, name) if unique else UniqueMod.NONE,
                     is_black_death=bd,
                     is_ranged=ranged,
                     is_shaman=shaman,
@@ -1256,7 +1383,6 @@ class InteractiveDAPIServer:
             for mx, my in minions[:pack_count]:
                 add_mob(u_type, mx, my, base_pack_hp, base_pack_min, base_pack_max, base_pack_xp, ranged=u_ranged)
 
-        down_x, down_y = (49, 48) if base_lvl == 16 else (65, 64)
         triggers = [
             _SimTrigger(lvl=lvl - 1, x=10, y=12, ttype=TriggerType.WM_DIABPREVLVL),
             _SimTrigger(lvl=lvl + 1, x=down_x, y=down_y, ttype=TriggerType.WM_DIABNEXTLVL),
@@ -1969,6 +2095,7 @@ class InteractiveDAPIServer:
                             fmap.open_door(obj)
                         elif obj.otype in {
                             ObjectId.OBJ_BARREL,
+                            ObjectId.OBJ_BARRELEX,
                             ObjectId.OBJ_CHEST1,
                             ObjectId.OBJ_CHEST2,
                             ObjectId.OBJ_CHEST3,
@@ -1981,12 +2108,24 @@ class InteractiveDAPIServer:
                             obj.used = True
                             obj.solid = False
                             obj.selectable = False
-                            if (
-                                self.realistic
-                                and not obj.disarmed
-                                and obj.otype in {ObjectId.OBJ_TCHEST1, ObjectId.OBJ_TCHEST2, ObjectId.OBJ_TCHEST3}
-                            ):
-                                self._apply_damage(10 + self.currlevel * 2)
+                            is_trapped_obj = obj.trap_type > 0 or obj.otype in {
+                                ObjectId.OBJ_BARRELEX,
+                                ObjectId.OBJ_TCHEST1,
+                                ObjectId.OBJ_TCHEST2,
+                                ObjectId.OBJ_TCHEST3,
+                            }
+                            if not obj.disarmed and is_trapped_obj:
+                                t_kind = obj.trap_type or (3 if obj.otype == ObjectId.OBJ_BARRELEX else 1)
+                                base_trap = 6 + self.currlevel * 2 if t_kind == 1 else (10 + self.currlevel * 2 if t_kind == 2 else 12 + self.currlevel * 3)
+                                res_trap = 0
+                                if t_kind in {2, 3}:
+                                    for iid_t in self.inv_body:
+                                        if iid_t >= 0 and iid_t in self.items:
+                                            tit = self.items[iid_t]
+                                            if tit.max_dur == DUR_INDESTRUCTIBLE or tit.max_dur <= 0 or tit.durability > 0:
+                                                res_trap += tit.pl_fr if t_kind == 2 else tit.pl_lr
+                                    res_trap = max(0, min(75, res_trap))
+                                self._apply_damage(max(1, int(base_trap * (100 - res_trap) / 100.0)))
                                 if self.hp <= 0:
                                     self.pmode = PlayerMode.PM_DEATH
                                     return
@@ -2000,55 +2139,82 @@ class InteractiveDAPIServer:
                         elif obj.otype in {ObjectId.OBJ_BOOKSHELF, ObjectId.OBJ_BOOKCASEL, ObjectId.OBJ_BOOKCASER, ObjectId.OBJ_BOOKSTAND} and not obj.used:
                             obj.used = True
                             obj.selectable = False
-                            if self.realistic:
-                                base_lvl_b = ((max(1, self.currlevel) - 1) % 16) + 1
-                                b_pool = [SpellID.FIREBOLT, SpellID.CHARGED_BOLT, SpellID.HOLY_BOLT, SpellID.HEALING]
-                                if base_lvl_b >= 3:
-                                    b_pool.append(SpellID.LIGHTNING)
-                                if base_lvl_b >= 5:
-                                    b_pool.extend([SpellID.FIREBALL, SpellID.MANA_SHIELD, SpellID.STONE_CURSE])
-                                if base_lvl_b >= 9:
-                                    b_pool.extend([SpellID.CHAIN_LIGHTNING, SpellID.BONE_SPIRIT])
-                                sp_b = self.rng.choice(b_pool)
-                                sp_b_names = {
-                                    SpellID.FIREBOLT: "Book of Firebolt", SpellID.CHARGED_BOLT: "Book of Charged Bolt",
-                                    SpellID.HOLY_BOLT: "Book of Holy Bolt", SpellID.HEALING: "Book of Healing",
-                                    SpellID.LIGHTNING: "Book of Lightning", SpellID.FIREBALL: "Book of Fireball",
-                                    SpellID.MANA_SHIELD: "Book of Mana Shield", SpellID.STONE_CURSE: "Book of Stone Curse",
-                                    SpellID.CHAIN_LIGHTNING: "Book of Chain Lightning", SpellID.BONE_SPIRIT: "Book of Bone Spirit",
-                                }
-                                sp_b_mag = {
-                                    SpellID.FIREBOLT: 15, SpellID.CHARGED_BOLT: 15, SpellID.HOLY_BOLT: 15,
-                                    SpellID.HEALING: 17, SpellID.LIGHTNING: 20, SpellID.FIREBALL: 28,
-                                    SpellID.MANA_SHIELD: 33, SpellID.STONE_CURSE: 35,
-                                    SpellID.CHAIN_LIGHTNING: 34, SpellID.BONE_SPIRIT: 32,
-                                }
-                                bk = self._alloc_item(
-                                    name=sp_b_names[sp_b], itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_BOOK,
-                                    spell=sp_b, min_mag=sp_b_mag[sp_b], value=400 + base_lvl_b * 50, x=self.px, y=self.py,
-                                )
-                                fmap.ground_items.append(bk.id)
+                            base_lvl_b = ((max(1, self.currlevel) - 1) % 16) + 1
+                            b_pool = [SpellID.FIREBOLT, SpellID.CHARGED_BOLT, SpellID.HOLY_BOLT, SpellID.HEALING]
+                            if base_lvl_b >= 3:
+                                b_pool.append(SpellID.LIGHTNING)
+                            if base_lvl_b >= 5:
+                                b_pool.extend([SpellID.FIREBALL, SpellID.MANA_SHIELD, SpellID.STONE_CURSE])
+                            if base_lvl_b >= 9:
+                                b_pool.extend([SpellID.CHAIN_LIGHTNING, SpellID.BONE_SPIRIT])
+                            sp_b = self.rng.choice(b_pool)
+                            sp_b_names = {
+                                SpellID.FIREBOLT: "Book of Firebolt", SpellID.CHARGED_BOLT: "Book of Charged Bolt",
+                                SpellID.HOLY_BOLT: "Book of Holy Bolt", SpellID.HEALING: "Book of Healing",
+                                SpellID.LIGHTNING: "Book of Lightning", SpellID.FIREBALL: "Book of Fireball",
+                                SpellID.MANA_SHIELD: "Book of Mana Shield", SpellID.STONE_CURSE: "Book of Stone Curse",
+                                SpellID.CHAIN_LIGHTNING: "Book of Chain Lightning", SpellID.BONE_SPIRIT: "Book of Bone Spirit",
+                            }
+                            sp_b_mag = {
+                                SpellID.FIREBOLT: 15, SpellID.CHARGED_BOLT: 15, SpellID.HOLY_BOLT: 15,
+                                SpellID.HEALING: 17, SpellID.LIGHTNING: 20, SpellID.FIREBALL: 28,
+                                SpellID.MANA_SHIELD: 33, SpellID.STONE_CURSE: 35,
+                                SpellID.CHAIN_LIGHTNING: 34, SpellID.BONE_SPIRIT: 32,
+                            }
+                            bk = self._alloc_item(
+                                name=sp_b_names[sp_b], itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_BOOK,
+                                spell=sp_b, min_mag=sp_b_mag[sp_b], value=400 + base_lvl_b * 50, x=self.px, y=self.py,
+                            )
+                            fmap.ground_items.append(bk.id)
                         elif obj.otype in {ObjectId.OBJ_SHRINEL, ObjectId.OBJ_SHRINER, ObjectId.OBJ_GOATSHRINE, ObjectId.OBJ_CAULDRON} and not obj.used:
                             obj.used = True
                             if obj.shrine_type == ShrineType.DIVINE:
                                 self.hp = self.max_hp
                                 self.mana = self.max_mana
-                                if self.realistic:
-                                    for _ in range(self.rng.randint(1, 2)):
-                                        pot_s = self._alloc_item(
-                                            name="Potion of Full Rejuvenation" if self.currlevel >= 5 else "Potion of Healing",
-                                            itype=ItemType.MISC,
-                                            misc_id=ItemMiscId.IMISC_FULLREJUV if self.currlevel >= 5 else ItemMiscId.IMISC_HEAL,
-                                            value=150, x=obj.x, y=obj.y,
-                                        )
-                                        fmap.ground_items.append(pot_s.id)
-                            elif obj.shrine_type == ShrineType.QUIET and self.realistic:
+                                for _ in range(self.rng.randint(1, 2)):
+                                    pot_s = self._alloc_item(
+                                        name="Potion of Full Rejuvenation" if self.currlevel >= 5 else "Potion of Healing",
+                                        itype=ItemType.MISC,
+                                        misc_id=ItemMiscId.IMISC_FULLREJUV if self.currlevel >= 5 else ItemMiscId.IMISC_HEAL,
+                                        value=150, x=obj.x, y=obj.y,
+                                    )
+                                    fmap.ground_items.append(pot_s.id)
+                            elif obj.shrine_type in {ShrineType.QUIET, ShrineType.EERIE}:
                                 self.base_mag += 2
                                 self.max_mana += 4 if self.hero_class == HeroClass.SORCERER else 2
                                 self.mana = min(self.max_mana, self.mana + 4)
-                            elif obj.shrine_type == ShrineType.CREEPY and self.realistic:
+                            elif obj.shrine_type == ShrineType.CREEPY:
                                 self.base_str += 2
-                            elif obj.shrine_type == ShrineType.HIDDEN and self.realistic:
+                            elif obj.shrine_type == ShrineType.ABANDONED:
+                                self.base_dex += 2
+                            elif obj.shrine_type == ShrineType.RELIGIOUS:
+                                for iid_eq in self.inv_body:
+                                    if iid_eq >= 0 and iid_eq in self.items:
+                                        it_eq = self.items[iid_eq]
+                                        if it_eq.max_dur != DUR_INDESTRUCTIBLE and it_eq.max_dur > 0:
+                                            it_eq.durability = it_eq.max_dur
+                            elif obj.shrine_type == ShrineType.GLIMMERING:
+                                for iid_g in (*self.inv_body, *self.inv_list):
+                                    if iid_g >= 0 and iid_g in self.items:
+                                        self.items[iid_g].identified = True
+                            elif obj.shrine_type == ShrineType.ELDRITCH:
+                                for iid_e in (*self.spd_list, *self.inv_list):
+                                    if iid_e >= 0 and iid_e in self.items:
+                                        it_e = self.items[iid_e]
+                                        if it_e.misc_id in {ItemMiscId.IMISC_HEAL, ItemMiscId.IMISC_MANA, ItemMiscId.IMISC_FULLHEAL, ItemMiscId.IMISC_FULLMANA}:
+                                            is_full = it_e.misc_id in {ItemMiscId.IMISC_FULLHEAL, ItemMiscId.IMISC_FULLMANA}
+                                            it_e.misc_id = ItemMiscId.IMISC_FULLREJUV if is_full else ItemMiscId.IMISC_REJUV
+                                            it_e.name = "Potion of Full Rejuvenation" if is_full else "Potion of Rejuvenation"
+                            elif obj.shrine_type == ShrineType.CRYPTIC:
+                                self.mana = self.max_mana
+                            elif obj.shrine_type == ShrineType.MAGICAL:
+                                self.mana_shield = True
+                            elif obj.shrine_type == ShrineType.THAUMATURGIC:
+                                for co in fmap.objects:
+                                    if co.otype in {ObjectId.OBJ_CHEST1, ObjectId.OBJ_CHEST2, ObjectId.OBJ_CHEST3} and co.used:
+                                        co.used = False
+                                        co.selectable = True
+                            elif obj.shrine_type == ShrineType.HIDDEN:
                                 eq_dur = [self.items[iid] for iid in self.inv_body if iid >= 0 and iid in self.items and self.items[iid].max_dur != DUR_INDESTRUCTIBLE and self.items[iid].max_dur > 0]
                                 if eq_dur:
                                     victim = self.rng.choice(eq_dur)
@@ -2058,13 +2224,13 @@ class InteractiveDAPIServer:
                                         else:
                                             it_d.max_dur += 10
                                             it_d.durability = min(it_d.max_dur, it_d.durability + 10)
-                            elif obj.shrine_type == ShrineType.MYSTERIOUS and self.realistic:
+                            elif obj.shrine_type == ShrineType.MYSTERIOUS:
                                 boost_idx = self.rng.randint(0, 3)
                                 self.base_str = max(1, self.base_str + (5 if boost_idx == 0 else -1))
                                 self.base_mag = max(1, self.base_mag + (5 if boost_idx == 1 else -1))
                                 self.base_dex = max(1, self.base_dex + (5 if boost_idx == 2 else -1))
                                 self.base_vit = max(1, self.base_vit + (5 if boost_idx == 3 else -1))
-                            elif obj.shrine_type == ShrineType.FASCINATING and self.realistic:
+                            elif obj.shrine_type == ShrineType.FASCINATING:
                                 self.max_mana = max(0, int(self.max_mana * 0.9))
                                 self.mana = min(self.mana, self.max_mana)
                                 self.mem_spells |= 1 << (int(SpellID.FIREBOLT) - 1)
@@ -2213,35 +2379,10 @@ class InteractiveDAPIServer:
         return max(min_c, base_c - (slvl - 1))
 
     def _monster_ac_and_tohit(self, m: _SimMonster) -> tuple[int, int]:
-        """Authentic Diablo 1 (Jarulf's Guide) monster AC and base To-Hit by monster tier."""
-        n = m.name.lower()
-        if "diablo" in n:
-            ac_m, th_m = 75, 120
-        elif "butcher" in n:
-            ac_m, th_m = 20, 50
-        elif "leoric" in n:
-            ac_m, th_m = 25, 45
-        elif any(k in n for k in ("lazarus", "blackjade", "red vex", "blood knight", "steel lord")):
-            ac_m, th_m = 80, 115
-        elif any(k in n for k in ("black knight", "advocate", "snow witch", "hell spawn")):
-            ac_m, th_m = 68, 100
-        elif any(k in n for k in ("balrog", "storm rider")):
-            ac_m, th_m = 56, 85
-        elif any(k in n for k in ("lava maw", "viper")):
-            ac_m, th_m = 46, 75
-        elif any(k in n for k in ("horned", "overlord", "gargoyle", "night clan")):
-            ac_m, th_m = 34, 60
-        elif any(k in n for k in ("stone clan", "fire clan", "acid")):
-            ac_m, th_m = 25, 50
-        elif any(k in n for k in ("flesh clan", "hidden", "skeleton captain", "black death", "plague eater")):
-            ac_m, th_m = 16, 35
-        elif any(k in n for k in ("scavenger", "corpse", "shaman")):
-            ac_m, th_m = 6, 25
-        elif any(k in n for k in ("fallen", "skeleton", "zombie")):
-            ac_m, th_m = 2, 20
-        else:
-            ac_m, th_m = m.mlvl * 2, 25 + m.mlvl * 2
-        if m.unique and not any(k in n for k in ("diablo", "butcher", "leoric", "lazarus", "blackjade", "red vex")):
+        """O(1) Jarulf's Guide monster AC and base To-Hit from precomputed tier flags."""
+        ac_m = max(2, m.mlvl * 2 + m.ac_bonus)
+        th_m = max(18, 20 + m.mlvl * 2 + m.to_hit_bonus)
+        if m.unique and m.ai_kind not in {AIKind.DIABLO, AIKind.BUTCHER, AIKind.LEORIC}:
             ac_m += 8
             th_m += 10
         if self.difficulty == 1:
@@ -2252,6 +2393,18 @@ class InteractiveDAPIServer:
             th_m += 120
         return ac_m, th_m
 
+    def _find_ray_blocker(self, fmap: _FloorMap, target: _SimMonster) -> _SimMonster:
+        """O(ray_len) line-of-fire collision via spatial chunk map."""
+        if max(abs(target.x - self.px), abs(target.y - self.py)) <= 1:
+            return target
+        for cx, cy in self._ray_tiles(self.px, self.py, target.x, target.y):
+            if cx == target.x and cy == target.y:
+                break
+            blocker = fmap.find_monster_at(cx, cy)
+            if blocker is not None and blocker.index != target.index:
+                return blocker
+        return target
+
     def _resolve_player_attack(self, fmap: _FloorMap, target: _SimMonster, *, is_bow: bool, use_spell: bool) -> None:
         min_d, max_d, _ = self._player_stats()
         if use_spell:
@@ -2261,151 +2414,126 @@ class InteractiveDAPIServer:
                 staff_it.charges = max(0, staff_it.charges - 1)
             else:
                 self.mana = max(0, self.mana - self._spell_mana_cost(sp_id))
-            if self.realistic and sp_id == SpellID.STONE_CURSE:
-                # Authentic Diablo 1: Diablo and Archbishop Lazarus are immune to Stone Curse
-                if not any(s in target.name.lower() for s in ("diablo", "lazarus")):
+            if sp_id == SpellID.STONE_CURSE:
+                if not target.immune_stone_curse:
                     target.stone_ticks = 30
                 self.pmode = PlayerMode.PM_SPELL
                 return
-            if self.realistic:
-                total_mag = self._total_mag()
-                slvl = max(1, self.spell_levels.get(sp_id, 1))
-                # Authentic Diablo 1 (Jarulf's Guide) Spell To-Hit for projectile spells:
-                # FTH = clamp(50 + MAG + cls_bonus (+20 Sorcerer) - 2 * mlvl, 5, 95)
-                if sp_id in {
-                    int(SpellID.FIREBOLT),
-                    int(SpellID.FIREBALL),
-                    int(SpellID.HOLY_BOLT),
-                    int(SpellID.BONE_SPIRIT),
-                    int(SpellID.BLOOD_STAR),
-                }:
-                    cls_sp_hit = 20 if self.hero_class == HeroClass.SORCERER else 0
-                    fth_sp = max(5, min(95, 50 + total_mag + cls_sp_hit - 2 * target.mlvl))
-                    if self.rng.random() > (fth_sp / 100.0):
-                        self.pmode = PlayerMode.PM_SPELL
-                        return
-                # Authentic Diablo 1 (Jarulf's Guide) spell damage formulas
-                if sp_id == int(SpellID.FIREBOLT):
-                    dmg = self.rng.randint(1, 10) + slvl + (total_mag // 8)
-                elif sp_id == int(SpellID.CHARGED_BOLT):
-                    bolts_hit = 2 if max(abs(target.x - self.px), abs(target.y - self.py)) <= 3 else 1
-                    dmg = sum(self.rng.randint(1, max(1, 1 + total_mag // 4)) for _ in range(bolts_hit))
-                elif sp_id == int(SpellID.HOLY_BOLT):
-                    dmg = self.rng.randint(9 + self.plevel, 18 + self.plevel) + slvl
-                elif sp_id == int(SpellID.FIREBALL):
-                    fb_mult = (9.0 / 8.0) ** min(15, slvl)
-                    fb_min = max(4, int((4 + 2 * self.plevel) * fb_mult * 0.5))
-                    fb_max = max(fb_min, int((40 + 2 * self.plevel) * fb_mult))
-                    dmg = self.rng.randint(fb_min, fb_max)
-                elif sp_id == int(SpellID.LIGHTNING):
-                    # Beam hits ~2-3 frames as it passes through a tile
-                    dmg = sum(self.rng.randint(2, 2 + self.plevel) for _ in range(2))
-                elif sp_id == int(SpellID.CHAIN_LIGHTNING):
-                    dmg = sum(self.rng.randint(4, 4 + 2 * self.plevel) for _ in range(2))
-                elif sp_id == int(SpellID.BONE_SPIRIT):
-                    # Authentic D1: 1/3 of target's current HP as Magic damage + 6 HP self-cost
-                    self.hp = max(1, self.hp - 6)
-                    dmg = max(1, target.hp // 3)
-                elif sp_id == int(SpellID.BLOOD_STAR):
-                    self.hp = max(1, self.hp - 6)
-                    dmg = self.rng.randint(6 + self.plevel, 14 + 2 * self.plevel) + slvl * 2
-                else:
-                    dmg = 10 + total_mag // 4 + self.rng.randint(0, 5)
-                mname_sp = target.name.lower()
-                # Authentic D1: Leoric is Undead; Diablo is uniquely vulnerable to Holy Bolt in D1
-                is_undead_sp = any(s in mname_sp for s in ("skeleton", "leoric", "zombie", "ghoul", "black death", "corpse", "burning dead", "horror", "lich", "knight", "lord", "diablo"))
-                if sp_id == SpellID.HOLY_BOLT and not is_undead_sp:
-                    dmg = 0
-                elif sp_id in {SpellID.FIREBOLT, SpellID.FIREBALL} and any(
-                    s in mname_sp for s in ("burning dead", "magma demon", "lava lord", "balrog", "hell spawn", "obsidian lord", "soul burner", "advocate", "lazarus", "diablo")
-                ):
-                    dmg = 0
-                elif sp_id in {SpellID.CHARGED_BOLT, SpellID.LIGHTNING, SpellID.CHAIN_LIGHTNING} and any(
-                    s in mname_sp for s in ("storm rider", "vortex lord", "lightning demon", "steel lord", "blood knight", "snow witch", "azure drake")
-                ):
-                    dmg = 0
-                elif sp_id in {SpellID.BONE_SPIRIT, SpellID.BLOOD_STAR} and any(
-                    s in mname_sp for s in ("advocate", "cabalist", "magistrate", "counsellor", "leoric", "lazarus", "diablo")
-                ):
-                    dmg = 0
-                elif sp_id in {SpellID.FIREBOLT, SpellID.FIREBALL} and any(
-                    s in mname_sp for s in ("fire clan", "leoric", "blackjade", "red vex")
-                ):
-                    dmg = 0 if (self.difficulty >= 1 and "fire clan" in mname_sp) else max(1, dmg // 4)
-                elif sp_id in {SpellID.CHARGED_BOLT, SpellID.LIGHTNING, SpellID.CHAIN_LIGHTNING} and any(
-                    s in mname_sp for s in ("stone clan", "night clan", "leoric", "lazarus", "diablo")
-                ):
-                    dmg = 0 if (self.difficulty >= 2 and any(s in mname_sp for s in ("stone clan", "night clan", "diablo"))) else max(1, dmg // 4)
-                elif sp_id in {SpellID.BONE_SPIRIT, SpellID.BLOOD_STAR} and any(
-                    s in mname_sp for s in ("blackjade", "red vex")
-                ):
-                    dmg = max(1, dmg // 4)
+            # Single-target projectile spells collide with the first monster in line of fire
+            if sp_id in {
+                int(SpellID.FIREBOLT),
+                int(SpellID.HOLY_BOLT),
+                int(SpellID.CHARGED_BOLT),
+                int(SpellID.BONE_SPIRIT),
+                int(SpellID.BLOOD_STAR),
+            }:
+                target = self._find_ray_blocker(fmap, target)
+            total_mag = self._total_mag()
+            slvl = max(1, self.spell_levels.get(sp_id, 1))
+            if sp_id in {
+                int(SpellID.FIREBOLT),
+                int(SpellID.FIREBALL),
+                int(SpellID.HOLY_BOLT),
+                int(SpellID.BONE_SPIRIT),
+                int(SpellID.BLOOD_STAR),
+            }:
+                cls_sp_hit = 20 if self.hero_class == HeroClass.SORCERER else 0
+                fth_sp = max(5, min(95, 50 + total_mag + cls_sp_hit - 2 * target.mlvl))
+                if self.rng.random() > (fth_sp / 100.0):
+                    self.pmode = PlayerMode.PM_SPELL
+                    return
+            if sp_id == int(SpellID.FIREBOLT):
+                dmg = self.rng.randint(1, 10) + slvl + (total_mag // 8)
+            elif sp_id == int(SpellID.CHARGED_BOLT):
+                bolts_hit = 2 if max(abs(target.x - self.px), abs(target.y - self.py)) <= 3 else 1
+                dmg = sum(self.rng.randint(1, max(1, 1 + total_mag // 4)) for _ in range(bolts_hit))
+            elif sp_id == int(SpellID.HOLY_BOLT):
+                dmg = self.rng.randint(9 + self.plevel, 18 + self.plevel) + slvl
+            elif sp_id == int(SpellID.FIREBALL):
+                fb_mult = (9.0 / 8.0) ** min(15, slvl)
+                fb_min = max(4, int((4 + 2 * self.plevel) * fb_mult * 0.5))
+                fb_max = max(fb_min, int((40 + 2 * self.plevel) * fb_mult))
+                dmg = self.rng.randint(fb_min, fb_max)
+            elif sp_id == int(SpellID.LIGHTNING):
+                dmg = sum(self.rng.randint(2, 2 + self.plevel) for _ in range(2))
+            elif sp_id == int(SpellID.CHAIN_LIGHTNING):
+                dmg = sum(self.rng.randint(4, 4 + 2 * self.plevel) for _ in range(2))
+            elif sp_id == int(SpellID.BONE_SPIRIT):
+                self.hp = max(1, self.hp - 6)
+                dmg = max(1, target.hp // 3)
+            elif sp_id == int(SpellID.BLOOD_STAR):
+                self.hp = max(1, self.hp - 6)
+                dmg = self.rng.randint(6 + self.plevel, 14 + 2 * self.plevel) + slvl * 2
             else:
-                dmg = 10 + self.base_mag // 4 + self.rng.randint(0, 5)
+                dmg = 10 + total_mag // 4 + self.rng.randint(0, 5)
+            # O(1) Jarulf elemental resistances & immunities
+            if sp_id == SpellID.HOLY_BOLT and target.race != Race.UNDEAD and target.ai_kind != AIKind.DIABLO:
+                dmg = 0
+            elif sp_id in {SpellID.FIREBOLT, SpellID.FIREBALL}:
+                res = target.fire_res
+                if res >= 100 or (res >= 50 and self.difficulty >= 2):
+                    dmg = 0
+                elif res >= 50:
+                    dmg = max(1, dmg // 4)
+            elif sp_id in {SpellID.CHARGED_BOLT, SpellID.LIGHTNING, SpellID.CHAIN_LIGHTNING}:
+                res = target.light_res
+                if res >= 100 or (res >= 50 and self.difficulty >= 2):
+                    dmg = 0
+                elif res >= 50:
+                    dmg = max(1, dmg // 4)
+            elif sp_id in {SpellID.BONE_SPIRIT, SpellID.BLOOD_STAR}:
+                res = target.magic_res
+                if res >= 100:
+                    dmg = 0
+                elif res >= 50:
+                    dmg = max(1, dmg // 4)
             self.pmode = PlayerMode.PM_SPELL
         else:
-            if self.realistic and is_bow and max(abs(target.x - self.px), abs(target.y - self.py)) > 1:
-                ray = self._ray_tiles(self.px, self.py, target.x, target.y)
-                if ray:
-                    ray_index = {pt: i for i, pt in enumerate(ray)}
-                    blocker: _SimMonster | None = None
-                    best_i = len(ray)
-                    for m in fmap.monsters:
-                        if m.mode == MonsterMode.DEATH or m.index == target.index:
-                            continue
-                        ri = ray_index.get((m.x, m.y))
-                        if ri is not None and ri < best_i:
-                            best_i = ri
-                            blocker = m
-                    if blocker is not None:
-                        target = blocker
-            if self.realistic:
-                pl_hit = 0
-                total_dex_hit = self.base_dex
-                for iid_h in self.inv_body:
-                    if iid_h >= 0 and iid_h in self.items:
-                        hit_it = self.items[iid_h]
-                        if hit_it.max_dur == DUR_INDESTRUCTIBLE or hit_it.max_dur <= 0 or hit_it.durability > 0:
-                            pl_hit += hit_it.pl_to_hit
-                            total_dex_hit += hit_it.pl_dex
-                monster_ac, _ = self._monster_ac_and_tohit(target)
-                if is_bow:
-                    # Authentic Diablo 1 (Jarulf's Guide) Bow To-Hit:
-                    # 50 + total_dex + pl_hit + clvl + cls_bonus - (dist^2 // 2) - monster_ac
-                    cls_hit = 20 if self.hero_class == HeroClass.ROGUE else (10 if self.hero_class == HeroClass.WARRIOR else 0)
-                    shot_dist = max(abs(target.x - self.px), abs(target.y - self.py))
-                    dist_pen = (shot_dist * shot_dist) // 2
-                    fth = 50 + total_dex_hit + pl_hit + self.plevel + cls_hit - dist_pen - monster_ac
-                else:
-                    # Authentic Diablo 1 (Jarulf's Guide) Melee To-Hit:
-                    # 50 + total_dex // 2 + pl_hit + clvl + cls_bonus - monster_ac
-                    cls_hit = 20 if self.hero_class == HeroClass.WARRIOR else 0
-                    fth = 50 + total_dex_hit // 2 + pl_hit + self.plevel + cls_hit - monster_ac
-                to_hit = max(0.05, min(0.95, fth / 100.0))
-                if self.rng.random() > to_hit:
-                    self.pmode = PlayerMode.PM_RATTACK if is_bow else PlayerMode.PM_ATTACK
-                    return
+            if is_bow:
+                target = self._find_ray_blocker(fmap, target)
+            pl_hit = 0
+            total_dex_hit = self.base_dex
+            for iid_h in self.inv_body:
+                if iid_h >= 0 and iid_h in self.items:
+                    hit_it = self.items[iid_h]
+                    if hit_it.max_dur == DUR_INDESTRUCTIBLE or hit_it.max_dur <= 0 or hit_it.durability > 0:
+                        pl_hit += hit_it.pl_to_hit
+                        total_dex_hit += hit_it.pl_dex
+            monster_ac, _ = self._monster_ac_and_tohit(target)
+            if is_bow:
+                cls_hit = 20 if self.hero_class == HeroClass.ROGUE else (10 if self.hero_class == HeroClass.WARRIOR else 0)
+                shot_dist = max(abs(target.x - self.px), abs(target.y - self.py))
+                dist_pen = (shot_dist * shot_dist) // 2
+                fth = 50 + total_dex_hit + pl_hit + self.plevel + cls_hit - dist_pen - monster_ac
+            else:
+                cls_hit = 20 if self.hero_class == HeroClass.WARRIOR else 0
+                fth = 50 + total_dex_hit // 2 + pl_hit + self.plevel + cls_hit - monster_ac
+            to_hit = max(0.05, min(0.95, fth / 100.0))
+            if self.rng.random() > to_hit:
+                self.pmode = PlayerMode.PM_RATTACK if is_bow else PlayerMode.PM_ATTACK
+                return
             dmg = self.rng.randint(min_d, max_d)
-            if self.realistic and self.hero_class == HeroClass.WARRIOR and not is_bow:
+            if self.hero_class == HeroClass.WARRIOR and not is_bow:
                 if self.rng.random() < (self.plevel / 100.0):
                     dmg *= 2
-            if self.realistic and self.inv_body[EquipSlot.LEFTHAND] >= 0:
+            if self.inv_body[EquipSlot.LEFTHAND] >= 0:
                 eq_w = self.items[self.inv_body[EquipSlot.LEFTHAND]]
-                mname = target.name.lower()
-                is_undead = any(s in mname for s in ("skeleton", "leoric", "zombie", "ghoul", "black death", "corpse", "burning dead"))
-                is_animal = any(s in mname for s in ("scavenger", "acid", "spitter", "plague eater", "shadow beast", "clan"))
                 if eq_w.itype == ItemType.MACE:
-                    if is_undead:
+                    if target.race == Race.UNDEAD:
                         dmg = max(1, (dmg * 3) // 2)
-                    elif is_animal:
+                    elif target.race == Race.ANIMAL:
                         dmg = max(1, dmg // 2)
                 elif eq_w.itype in {ItemType.SWORD, ItemType.AXE}:
-                    if is_animal:
+                    if target.race == Race.ANIMAL:
                         dmg = max(1, (dmg * 3) // 2)
-                    elif is_undead:
+                    elif target.race == Race.UNDEAD:
                         dmg = max(1, dmg // 2)
-            # Authentic Life/Mana Leech on physical hits (e.g. Helm of Spirits, Undead Crown, Blood/Leech/Vampire)
-            if self.realistic and dmg > 0:
+            # Gargoyle stone-form halves physical damage on first hit and breaks stone form
+            if target.stone_form and dmg > 0:
+                dmg = max(1, dmg // 2)
+                target.stone_form = False
+            # Authentic Life/Mana Leech on physical hits
+            if dmg > 0:
                 life_leech_pct = 0.0
                 mana_leech_pct = 0.0
                 for iid_l in self.inv_body:
@@ -2427,86 +2555,75 @@ class InteractiveDAPIServer:
             self._swing_counter += 1
             if not is_bow and self._swing_counter % 2 == 0:
                 self._wear_slot(EquipSlot.LEFTHAND)
+
+        target.stone_form = False
         target.hp -= dmg
-        if use_spell and self.realistic and int(self.rspell) in {SpellID.FIREBALL, SpellID.CHAIN_LIGHTNING} and dmg > 0:
+        tcx, tcy = target.x >> 4, target.y >> 4
+        if use_spell and int(self.rspell) in {SpellID.FIREBALL, SpellID.CHAIN_LIGHTNING} and dmg > 0:
             splash_dmg = max(1, dmg // 2)
             splash_hits = 0
-            for ally in fmap.monsters:
-                if ally.index == target.index or ally.mode == MonsterMode.DEATH:
-                    continue
-                if max(abs(ally.x - target.x), abs(ally.y - target.y)) <= 2:
-                    aname = ally.name.lower()
-                    if int(self.rspell) == SpellID.FIREBALL and any(
-                        s in aname for s in ("burning dead", "magma demon", "lava lord", "balrog", "hell spawn", "obsidian lord", "soul burner", "advocate", "lazarus", "diablo")
-                    ):
-                        continue
-                    if int(self.rspell) == SpellID.CHAIN_LIGHTNING and any(
-                        s in aname for s in ("storm rider", "vortex lord", "lightning demon", "steel lord", "blood knight", "snow witch", "azure drake")
-                    ):
-                        continue
-                    ally.hp -= splash_dmg
-                    splash_hits += 1
-                    if ally.hp <= 0:
-                        ally.hp = 0
-                        ally.mode = MonsterMode.DEATH
-                        self._grant_xp(ally.xp, mlvl=ally.mlvl)
-                        if ally.unique:
-                            self._spawn_boss_loot(fmap, ally)
-                        else:
-                            self._spawn_mob_loot(fmap, ally)
+            is_fb = int(self.rspell) == SpellID.FIREBALL
+            for dcx in (-1, 0, 1):
+                for dcy in (-1, 0, 1):
+                    for ally in fmap.mob_by_chunk.get((tcx + dcx, tcy + dcy), ()):
+                        if ally.index == target.index or ally.mode == MonsterMode.DEATH:
+                            continue
+                        if max(abs(ally.x - target.x), abs(ally.y - target.y)) <= 2:
+                            if is_fb and ally.fire_res >= 100:
+                                continue
+                            if (not is_fb) and ally.light_res >= 100:
+                                continue
+                            ally.hp -= splash_dmg
+                            splash_hits += 1
+                            if ally.hp <= 0:
+                                ally.hp = 0
+                                ally.mode = MonsterMode.DEATH
+                                self._grant_xp(ally.xp, mlvl=ally.mlvl)
+                                if ally.unique:
+                                    self._spawn_boss_loot(fmap, ally)
+                                else:
+                                    self._spawn_mob_loot(fmap, ally)
+                            if splash_hits >= 2:
+                                break
                     if splash_hits >= 2:
                         break
         if target.hp <= 0:
             target.hp = 0
             target.mode = MonsterMode.DEATH
             self._grant_xp(target.xp, mlvl=target.mlvl)
-            if self.realistic and "fallen" in target.name.lower():
-                for ally in fmap.monsters:
-                    if ally.mode != MonsterMode.DEATH and "fallen" in ally.name.lower() and not ally.is_shaman:
-                        if max(abs(ally.x - target.x), abs(ally.y - target.y)) <= 5:
-                            ally.flee_ticks = 25
-            if self.realistic and ("acid" in target.name.lower() or "spitter" in target.name.lower()):
+            if target.ai_kind == AIKind.FALLEN:
+                for dcx in (-1, 0, 1):
+                    for dcy in (-1, 0, 1):
+                        for ally in fmap.mob_by_chunk.get((tcx + dcx, tcy + dcy), ()):
+                            if ally.mode != MonsterMode.DEATH and ally.ai_kind == AIKind.FALLEN:
+                                if max(abs(ally.x - target.x), abs(ally.y - target.y)) <= 5:
+                                    ally.flee_ticks = max(ally.flee_ticks, 25)
+            if target.is_acid:
                 fmap.acid_puddles[(target.x, target.y)] = 3
-            if self.realistic and target.unique:
+            if target.unique:
                 self._spawn_boss_loot(fmap, target)
-            elif self.realistic:
+            else:
                 self._spawn_mob_loot(fmap, target)
-            if target.name.lower() == "diablo":
+            if target.ai_kind == AIKind.DIABLO:
                 self._on_diablo_slain()
         else:
-            if self.realistic and is_bow and max(abs(target.x - self.px), abs(target.y - self.py)) > 1:
-                ray = self._ray_tiles(self.px, self.py, target.x, target.y)
-                if ray:
-                    ray_index = {pt: i for i, pt in enumerate(ray)}
-                    blocker: _SimMonster | None = None
-                    best_i = len(ray)
-                    for m in fmap.monsters:
-                        if m.mode == MonsterMode.DEATH or m.index == target.index:
+            target.awake = True
+            for dcx in (-1, 0, 1):
+                for dcy in (-1, 0, 1):
+                    for ally in fmap.mob_by_chunk.get((tcx + dcx, tcy + dcy), ()):
+                        if ally.mode == MonsterMode.DEATH or ally.awake or ally.ai_kind == AIKind.BUTCHER:
                             continue
-                        ri = ray_index.get((m.x, m.y))
-                        if ri is not None and ri < best_i:
-                            best_i = ri
-                            blocker = m
-                    if blocker is not None:
-                        target = blocker
-            if self.realistic:
-                target.awake = True
-                for ally in fmap.monsters:
-                    if ally.mode == MonsterMode.DEATH or ally.awake or "butcher" in ally.name.lower():
-                        continue
-                    if (ally.pack_id == target.pack_id and max(abs(ally.x - target.x), abs(ally.y - target.y)) <= 8) or (
-                        max(abs(ally.x - target.x), abs(ally.y - target.y)) <= 5
-                    ):
-                        ally.awake = True
-            if self.realistic and dmg > 0:
+                        if (ally.pack_id == target.pack_id and max(abs(ally.x - target.x), abs(ally.y - target.y)) <= 8) or (
+                            max(abs(ally.x - target.x), abs(ally.y - target.y)) <= 5
+                        ):
+                            ally.awake = True
+            if dmg > 0:
                 stun_thresh = max(12, target.max_hp // 8) if target.unique else (target.mlvl + 3)
                 if dmg >= stun_thresh:
                     rec_ticks = 3 if target.unique else 6
                     target.hit_recovery_ticks = max(target.hit_recovery_ticks, rec_ticks)
                     target.attack_cd = max(target.attack_cd, rec_ticks)
                     target.mode = MonsterMode.HIT_RECOVERY
-            else:
-                target.mode = MonsterMode.HIT_RECOVERY
 
     def _spawn_random_equipment(
         self,
@@ -3030,7 +3147,7 @@ class InteractiveDAPIServer:
         for m in local_mobs:
             if m.mode == MonsterMode.DEATH or m.awake:
                 continue
-            if "butcher" in m.name.lower():
+            if m.ai_kind == AIKind.BUTCHER:
                 butcher_door_closed = any(
                     max(abs(dx - m.x), abs(dy - m.y)) <= 12
                     for dx, dy in fmap.closed_doors
@@ -3043,7 +3160,7 @@ class InteractiveDAPIServer:
                     newly_woken.append((m.x, m.y, m.pack_id))
         if newly_woken:
             for m in local_mobs:
-                if m.mode == MonsterMode.DEATH or m.awake or "butcher" in m.name.lower():
+                if m.mode == MonsterMode.DEATH or m.awake or m.ai_kind == AIKind.BUTCHER:
                     continue
                 if any(
                     max(abs(m.x - wx), abs(m.y - wy)) <= 5
@@ -3063,243 +3180,237 @@ class InteractiveDAPIServer:
         max_single_hit = 0
         blocked_hit = False
         # Authentic Diablo 1 (Jarulf's Guide): shields can ONLY block while standing still or doing a melee attack
-        can_block = (not self.realistic) or self.pmode in {
+        can_block = self.pmode in {
             PlayerMode.PM_STAND,
             PlayerMode.PM_ATTACK,
         }
         for m in strikers:
-            if self.realistic:
-                if m.stone_ticks > 0 or m.hit_recovery_ticks > 0 or m.attack_cd > 0:
-                    continue
-                m.attack_cd = 7 if "butcher" in m.name.lower() else 15
+            if m.stone_ticks > 0 or m.hit_recovery_ticks > 0 or m.attack_cd > 0:
+                continue
+            m.stone_form = False
+            base_cd = 7 if m.ai_kind == AIKind.BUTCHER else 15
+            if m.unique_mods & UniqueMod.EXTRA_FAST:
+                base_cd = max(6, int(base_cd * 0.7))
+            m.attack_cd = base_cd
             m.mode = MonsterMode.MELEE_ATTACK
-            if self.realistic:
-                min_hit = 0.15 if self.difficulty == 0 else (0.25 if self.difficulty == 1 else 0.30)
-                _, mob_th = self._monster_ac_and_tohit(m)
-                hit_chance = max(min_hit, min(0.95, (30 + mob_th + (m.mlvl - self.plevel) * 2 - ac) / 100.0))
-            else:
-                hit_chance = max(0.30, min(0.85, 0.70 + (m.mlvl * 2 - ac) * 0.012))
+            min_hit = 0.15 if self.difficulty == 0 else (0.25 if self.difficulty == 1 else 0.30)
+            _, mob_th = self._monster_ac_and_tohit(m)
+            hit_chance = max(min_hit, min(0.95, (30 + mob_th + (m.mlvl - self.plevel) * 2 - ac) / 100.0))
             if self.rng.random() > hit_chance:
                 continue
             if has_shield and can_block:
-                if self.realistic:
-                    cls_blk = 30 if self.hero_class == HeroClass.WARRIOR else (20 if self.hero_class == HeroClass.ROGUE else 10)
-                    block_chance = max(0.0, min(1.0, (total_dex + cls_blk + (self.plevel - m.mlvl) * 2) / 100.0))
-                else:
-                    block_chance = 0.35 if self.hero_class == HeroClass.WARRIOR else 0.20
+                cls_blk = 30 if self.hero_class == HeroClass.WARRIOR else (20 if self.hero_class == HeroClass.ROGUE else 10)
+                block_chance = max(0.0, min(1.0, (total_dex + cls_blk + (self.plevel - m.mlvl) * 2) / 100.0))
                 if self.rng.random() < block_chance:
                     blocked_hit = True
-                    if self.rng.random() < (0.50 if self.realistic else 0.35):
+                    if self.rng.random() < 0.50:
                         self._wear_slot(EquipSlot.RIGHTHAND)
                     continue
             raw_dmg = self.rng.randint(m.min_dam, m.max_dam)
-            if self.realistic:
-                mitigated = max(1, raw_dmg - dmg_red_total)
-            else:
-                mitigated = max(1, raw_dmg - (ac // 4))
+            mitigated = max(1, raw_dmg - dmg_red_total)
+            if m.unique_mods & UniqueMod.FIRE_ENCHANTED:
+                mitigated += max(1, int((2 + m.mlvl // 3) * (100 - res_fr) / 100.0))
+            if m.unique_mods & UniqueMod.LIGHT_ENCHANTED:
+                mitigated += max(1, int((2 + m.mlvl // 3) * (100 - res_lr) / 100.0))
             hp_lost = self._apply_damage(mitigated)
             hits_taken += 1
             if hp_lost > max_single_hit:
                 max_single_hit = hp_lost
-            if self.realistic and "leoric" in m.name.lower() and mitigated > 0:
+            if m.ai_kind == AIKind.LEORIC and mitigated > 0:
                 m.hp = min(m.max_hp, m.hp + mitigated)
-            wear_prob = 0.55 if self.realistic else 0.35
-            if self.rng.random() < wear_prob:
-                if self.realistic:
-                    wear_candidates = [s for s in (EquipSlot.BODY, EquipSlot.HEAD, EquipSlot.RIGHTHAND) if self.inv_body[s] >= 0]
-                    if wear_candidates:
-                        self._wear_slot(self.rng.choice(wear_candidates))
-                else:
-                    self._wear_slot(EquipSlot.RIGHTHAND if self.inv_body[EquipSlot.RIGHTHAND] >= 0 else EquipSlot.BODY)
+            if self.rng.random() < 0.55:
+                wear_candidates = [s for s in (EquipSlot.BODY, EquipSlot.HEAD, EquipSlot.RIGHTHAND) if self.inv_body[s] >= 0]
+                if wear_candidates:
+                    self._wear_slot(self.rng.choice(wear_candidates))
             if m.is_black_death:
                 self.max_hp = max(1, self.max_hp - 1)
                 self.hp = min(self.hp, self.max_hp)
 
-        if self.realistic:
-            for m in fmap.monsters:
-                if m.mode == MonsterMode.DEATH or not m.is_ranged or not m.awake or m.stone_ticks > 0 or m.hit_recovery_ticks > 0:
-                    continue
-                dist = max(abs(m.x - self.px), abs(m.y - self.py))
-                if 2 <= dist <= 10 and m.attack_cd <= 0 and self._has_los(fmap, m.x, m.y, self.px, self.py, missile=True):
-                    m.attack_cd = 20 if m.unique else 32
-                    m.mode = MonsterMode.RANGED_ATTACK
-                    mname = m.name.lower()
-                    is_spell_ranged = any(
-                        kw in mname for kw in ("shaman", "acid", "witch", "hell spawn", "advocate", "lazarus", "blackjade", "red vex", "diablo", "viper", "lightning demon")
+        # Ranged attacks (O(local_chunks) instead of scanning all floor monsters)
+        for m in local_mobs:
+            if m.mode == MonsterMode.DEATH or not m.is_ranged or not m.awake or m.stone_ticks > 0 or m.hit_recovery_ticks > 0:
+                continue
+            dist = max(abs(m.x - self.px), abs(m.y - self.py))
+            if 2 <= dist <= 10 and m.attack_cd <= 0 and self._has_los(fmap, m.x, m.y, self.px, self.py, missile=True):
+                r_cd = 20 if m.unique else 32
+                if m.unique_mods & UniqueMod.EXTRA_FAST:
+                    r_cd = max(12, int(r_cd * 0.7))
+                m.attack_cd = r_cd
+                m.mode = MonsterMode.RANGED_ATTACK
+                is_spell_ranged = m.is_spell_caster
+                if is_spell_ranged:
+                    r_hit_chance = 0.72
+                else:
+                    min_hit_r = 0.05 if self.difficulty == 0 else (0.10 if self.difficulty == 1 else 0.15)
+                    _, mob_th_r = self._monster_ac_and_tohit(m)
+                    r_hit_chance = max(min_hit_r, min(0.95, (30 + mob_th_r + (m.mlvl - self.plevel) * 2 - ac) / 100.0))
+                vx = float(self.px - m.x)
+                vy = float(self.py - m.y)
+                vlen = max(1.0, (vx * vx + vy * vy) ** 0.5)
+                raw_dmg = self.rng.randint(m.min_dam, m.max_dam)
+                if m.is_acid:
+                    elem = 4
+                elif m.ai_kind == AIKind.SUCCUBUS:
+                    elem = 3
+                elif m.light_res >= 100 and is_spell_ranged:
+                    elem = 2
+                elif is_spell_ranged:
+                    elem = 1
+                else:
+                    elem = 0
+                step_mod = 1 if (not is_spell_ranged or elem == 2) else 2
+                fmap.missiles.append(
+                    _SimMissile(
+                        x=float(m.x) + vx / vlen,
+                        y=float(m.y) + vy / vlen,
+                        dx=vx / vlen,
+                        dy=vy / vlen,
+                        step_mod=step_mod,
+                        ttl=14,
+                        raw_dmg=raw_dmg,
+                        mlvl=m.mlvl,
+                        mname=m.name,
+                        is_spell=is_spell_ranged,
+                        r_hit_chance=r_hit_chance,
+                        is_splash=m.is_splash_spell,
+                        element=elem,
                     )
-                    if is_spell_ranged:
-                        r_hit_chance = 0.72
-                    else:
-                        min_hit_r = 0.05 if self.difficulty == 0 else (0.10 if self.difficulty == 1 else 0.15)
-                        _, mob_th_r = self._monster_ac_and_tohit(m)
-                        r_hit_chance = max(min_hit_r, min(0.95, (30 + mob_th_r + (m.mlvl - self.plevel) * 2 - ac) / 100.0))
-                    # Spawn lightweight travelling projectile (enables perpendicular dodging & realistic flight time)
-                    vx = float(self.px - m.x)
-                    vy = float(self.py - m.y)
-                    vlen = max(1.0, (vx * vx + vy * vy) ** 0.5)
-                    raw_dmg = self.rng.randint(m.min_dam, m.max_dam)
-                    is_splash_spell = any(kw in mname for kw in ("advocate", "lazarus", "diablo"))
-                    step_mod = 1 if (not is_spell_ranged or "lightning" in mname) else 2
-                    fmap.missiles.append(
-                        _SimMissile(
-                            x=float(m.x) + vx / vlen,
-                            y=float(m.y) + vy / vlen,
-                            dx=vx / vlen,
-                            dy=vy / vlen,
-                            step_mod=step_mod,
-                            ttl=14,
-                            raw_dmg=raw_dmg,
-                            mlvl=m.mlvl,
-                            mname=mname,
-                            is_spell=is_spell_ranged,
-                            r_hit_chance=r_hit_chance,
-                            is_splash=is_splash_spell,
-                        )
-                    )
+                )
 
-            # Advance active enemy projectiles (O(M), typically 0-8 active)
-            if fmap.missiles:
-                closed_doors_m = {
-                    (o.x, o.y)
-                    for o in fmap.objects
-                    if o.otype in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR} and o.door_state == 0
-                }
-                next_missiles: list[_SimMissile] = []
-                for ms in fmap.missiles:
-                    ms.ttl -= 1
-                    if ms.ttl <= 0:
-                        continue
-                    if self.tick % ms.step_mod == 0:
-                        ms.x += ms.dx
-                        ms.y += ms.dy
-                    ix, iy = int(round(ms.x)), int(round(ms.y))
-                    if ((ix, iy) in fmap.solid and (ix, iy) not in fmap.grated) or (ix, iy) in closed_doors_m:
-                        continue
-                    if ix == self.px and iy == self.py:
-                        if self.rng.random() < ms.r_hit_chance:
-                            if (not ms.is_spell) and has_shield and can_block:
-                                cls_blk_r = 30 if self.hero_class == HeroClass.WARRIOR else (20 if self.hero_class == HeroClass.ROGUE else 10)
-                                blk_r = max(0.0, min(1.0, (total_dex + cls_blk_r + (self.plevel - ms.mlvl) * 2) / 100.0))
-                                if self.rng.random() < blk_r:
+        # Advance active enemy projectiles (O(M), typically 0-8 active)
+        if fmap.missiles:
+            closed_doors_m = fmap.closed_doors
+            next_missiles: list[_SimMissile] = []
+            for ms in fmap.missiles:
+                ms.ttl -= 1
+                if ms.ttl <= 0:
+                    continue
+                if self.tick % ms.step_mod == 0:
+                    ms.x += ms.dx
+                    ms.y += ms.dy
+                ix, iy = int(round(ms.x)), int(round(ms.y))
+                if ((ix, iy) in fmap.solid and (ix, iy) not in fmap.grated) or (ix, iy) in closed_doors_m:
+                    continue
+                if ix == self.px and iy == self.py:
+                    if self.rng.random() < ms.r_hit_chance:
+                        if (not ms.is_spell) and has_shield and can_block:
+                            cls_blk_r = 30 if self.hero_class == HeroClass.WARRIOR else (20 if self.hero_class == HeroClass.ROGUE else 10)
+                            blk_r = max(0.0, min(1.0, (total_dex + cls_blk_r + (self.plevel - ms.mlvl) * 2) / 100.0))
+                            if self.rng.random() < blk_r:
+                                blocked_hit = True
+                                if self.rng.random() < 0.35:
+                                    self._wear_slot(EquipSlot.RIGHTHAND)
+                                continue
+                        if ms.is_spell:
+                            if ms.element == 2:
+                                r_pct = res_lr
+                            elif ms.element == 3:
+                                r_pct = res_mr
+                            else:
+                                r_pct = res_fr
+                            if r_pct == 0 and has_shield and can_block:
+                                cls_blk_s = 30 if self.hero_class == HeroClass.WARRIOR else (20 if self.hero_class == HeroClass.ROGUE else 10)
+                                blk_s = max(0.0, min(1.0, (total_dex + cls_blk_s + (self.plevel - ms.mlvl) * 2) / 100.0))
+                                if self.rng.random() < blk_s:
                                     blocked_hit = True
                                     if self.rng.random() < 0.35:
                                         self._wear_slot(EquipSlot.RIGHTHAND)
-                                    continue
-                            if ms.is_spell:
-                                if "lightning" in ms.mname:
-                                    r_pct = res_lr
-                                elif any(kw in ms.mname for kw in ("witch", "hell spawn", "viper", "blackjade", "red vex")):
-                                    r_pct = res_mr
+                                    if not ms.is_splash:
+                                        continue
+                                    r_mit = max(1, ms.raw_dmg // 2)
                                 else:
-                                    r_pct = res_fr
-                                # Authentic Diablo 1: shields can block projectile spells ONLY at 0% resist for that element;
-                                # Fireball splash cannot be blocked alongside the direct projectile.
-                                if r_pct == 0 and has_shield and can_block:
-                                    cls_blk_s = 30 if self.hero_class == HeroClass.WARRIOR else (20 if self.hero_class == HeroClass.ROGUE else 10)
-                                    blk_s = max(0.0, min(1.0, (total_dex + cls_blk_s + (self.plevel - ms.mlvl) * 2) / 100.0))
-                                    if self.rng.random() < blk_s:
-                                        blocked_hit = True
-                                        if self.rng.random() < 0.35:
-                                            self._wear_slot(EquipSlot.RIGHTHAND)
-                                        if not ms.is_splash:
-                                            continue
-                                        r_mit = max(1, ms.raw_dmg // 2)
-                                    else:
-                                        r_mit = max(1, ms.raw_dmg)
-                                else:
-                                    r_mit = max(1, int(ms.raw_dmg * (100 - r_pct) / 100.0))
+                                    r_mit = max(1, ms.raw_dmg)
                             else:
-                                r_mit = max(1, ms.raw_dmg - dmg_red_total)
-                            hp_lost_r = self._apply_damage(r_mit)
-                            if "acid" in ms.mname or "spitter" in ms.mname:
-                                fmap.acid_puddles[(self.px, self.py)] = 3
-                            hits_taken += 1
-                            if hp_lost_r > max_single_hit:
-                                max_single_hit = hp_lost_r
-                        continue
-                    next_missiles.append(ms)
-                fmap.missiles = next_missiles
+                                r_mit = max(1, int(ms.raw_dmg * (100 - r_pct) / 100.0))
+                        else:
+                            r_mit = max(1, ms.raw_dmg - dmg_red_total)
+                        hp_lost_r = self._apply_damage(r_mit)
+                        if ms.element == 4:
+                            fmap.acid_puddles[(self.px, self.py)] = 3
+                        hits_taken += 1
+                        if hp_lost_r > max_single_hit:
+                            max_single_hit = hp_lost_r
+                    continue
+                next_missiles.append(ms)
+            fmap.missiles = next_missiles
 
-            # Tick active Acid Beast / Spitter puddles
-            if fmap.acid_puddles:
-                if (self.px, self.py) in fmap.acid_puddles and self.tick % 4 == 0:
-                    base_lvl_p = ((max(1, self.currlevel) - 1) % 16) + 1
-                    puddle_dmg = max(1, int((2 + base_lvl_p // 2) * (100 - res_fr) / 100.0))
-                    self._apply_damage(puddle_dmg)
-                expired_p = [pos_p for pos_p, rem_p in fmap.acid_puddles.items() if rem_p <= 1]
-                for pos_p in expired_p:
-                    fmap.acid_puddles.pop(pos_p, None)
-                for pos_p in list(fmap.acid_puddles):
-                    fmap.acid_puddles[pos_p] -= 1
+        # Tick active Acid Beast / Spitter puddles
+        if fmap.acid_puddles:
+            if (self.px, self.py) in fmap.acid_puddles and self.tick % 4 == 0:
+                base_lvl_p = ((max(1, self.currlevel) - 1) % 16) + 1
+                puddle_dmg = max(1, int((2 + base_lvl_p // 2) * (100 - res_fr) / 100.0))
+                self._apply_damage(puddle_dmg)
+            expired_p = [pos_p for pos_p, rem_p in fmap.acid_puddles.items() if rem_p <= 1]
+            for pos_p in expired_p:
+                fmap.acid_puddles.pop(pos_p, None)
+            for pos_p in list(fmap.acid_puddles):
+                fmap.acid_puddles[pos_p] -= 1
 
         if self.hp <= 0:
             self.pmode = PlayerMode.PM_DEATH
             return
-        if self.realistic:
-            if max_single_hit >= self.plevel:
-                self.pmode = PlayerMode.PM_GOTHIT
-                # Authentic Diablo 1 (Jarulf's Guide) hit recovery frames at 20 FPS: Warrior 6, Rogue 7, Sorcerer 8
-                base_rec = 6 if self.hero_class == HeroClass.WARRIOR else (7 if self.hero_class == HeroClass.ROGUE else 8)
-                self._action_ticks_left = max(3, base_rec - fhr_bonus)
-                self._pending_walk_target = None
-                self._pending_attack_target = None
-                self._pending_attack_xy = None
-                self._pending_operate_idx = None
-                self._pending_get_item_id = None
-                self._queued_action_cmd = None
-                self._pending_scroll_cast = None
-            elif blocked_hit:
-                # Authentic DevilutionX StartPlrBlock: always interrupts into PM_BLOCK (cancels un-landed attacks)
-                self.pmode = PlayerMode.PM_BLOCK
-                self._pending_walk_target = None
-                self._pending_attack_target = None
-                self._pending_attack_xy = None
-                self._pending_operate_idx = None
-                self._pending_get_item_id = None
-                self._queued_action_cmd = None
-                self._pending_scroll_cast = None
-                sh_name = ((shield_it.iname or "") + " " + (shield_it.name or "")).lower() if shield_it is not None else ""
-                has_fb = shield_it is not None and (bool(shield_it.flags & 0x00008000) or "blocking" in sh_name or "stormshield" in sh_name)
-                if has_fb or self.hero_class == HeroClass.WARRIOR:
-                    self._action_ticks_left = 2
-                elif self.hero_class == HeroClass.ROGUE:
-                    self._action_ticks_left = 4
-                else:
-                    self._action_ticks_left = 6
-        elif hits_taken >= 2 and self.hp > 0:
+        if max_single_hit >= self.plevel:
             self.pmode = PlayerMode.PM_GOTHIT
+            base_rec = 6 if self.hero_class == HeroClass.WARRIOR else (7 if self.hero_class == HeroClass.ROGUE else 8)
+            self._action_ticks_left = max(3, base_rec - fhr_bonus)
+            self._pending_walk_target = None
+            self._pending_attack_target = None
+            self._pending_attack_xy = None
+            self._pending_operate_idx = None
+            self._pending_get_item_id = None
+            self._queued_action_cmd = None
+            self._pending_scroll_cast = None
+        elif blocked_hit:
+            self.pmode = PlayerMode.PM_BLOCK
+            self._pending_walk_target = None
+            self._pending_attack_target = None
+            self._pending_attack_xy = None
+            self._pending_operate_idx = None
+            self._pending_get_item_id = None
+            self._queued_action_cmd = None
+            self._pending_scroll_cast = None
+            sh_name = ((shield_it.iname or "") + " " + (shield_it.name or "")).lower() if shield_it is not None else ""
+            has_fb = shield_it is not None and (bool(shield_it.flags & 0x00008000) or "blocking" in sh_name or "stormshield" in sh_name)
+            if has_fb or self.hero_class == HeroClass.WARRIOR:
+                self._action_ticks_left = 2
+            elif self.hero_class == HeroClass.ROGUE:
+                self._action_ticks_left = 4
+            else:
+                self._action_ticks_left = 6
 
-        # Move non-adjacent aggroed monsters toward player
-        occupied = {(self.px, self.py)} | {(m.x, m.y) for m in fmap.monsters if m.mode != MonsterMode.DEATH}
-        for m in fmap.monsters:
-            if self.realistic and m.attack_cd > 0:
+        # Move non-adjacent aggroed monsters toward player (O(local_chunks) occupied set)
+        occupied = {(self.px, self.py)} | {(m.x, m.y) for m in local_mobs if m.mode != MonsterMode.DEATH}
+        adj_set = set(id(m) for m in adjacent_attackers)
+        for m in local_mobs:
+            if m.attack_cd > 0:
                 m.attack_cd -= 1
-            if m.mode == MonsterMode.DEATH:
+            if m.charge_cd > 0:
+                m.charge_cd -= 1
+            if m.blink_cd > 0:
+                m.blink_cd -= 1
+            if m.mode == MonsterMode.DEATH or not m.awake:
                 continue
-            if self.realistic and not m.awake:
-                continue
-            if self.realistic and m.stone_ticks > 0:
+            if m.stone_ticks > 0:
                 m.stone_ticks -= 1
                 m.mode = MonsterMode.STAND
                 continue
-            if self.realistic and m.hit_recovery_ticks > 0:
+            if m.hit_recovery_ticks > 0:
                 m.hit_recovery_ticks -= 1
                 m.mode = MonsterMode.HIT_RECOVERY
                 continue
-            if self.realistic and "butcher" in m.name.lower():
+            if m.ai_kind == AIKind.BUTCHER:
                 butcher_door_closed = any(
-                    o.otype in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR} and o.door_state == 0
-                    and max(abs(o.x - m.x), abs(o.y - m.y)) <= 12
-                    for o in fmap.objects
+                    max(abs(dx - m.x), abs(dy - m.y)) <= 12
+                    for dx, dy in fmap.closed_doors
                 )
                 if butcher_door_closed:
                     m.mode = MonsterMode.STAND
                     continue
-            if self.realistic and "leoric" in m.name.lower() and m.attack_cd <= 0:
+            if m.ai_kind == AIKind.LEORIC and m.attack_cd <= 0:
                 dead_skel = next(
                     (
-                        d for d in fmap.monsters
-                        if d.mode == MonsterMode.DEATH and "skeleton" in d.name.lower()
+                        d for d in local_mobs
+                        if d.mode == MonsterMode.DEATH and d.race == Race.UNDEAD and d.ai_kind == AIKind.MELEE
                         and max(abs(d.x - m.x), abs(d.y - m.y)) <= 6 and (d.x, d.y) not in occupied
                     ),
                     None,
@@ -3310,11 +3421,11 @@ class InteractiveDAPIServer:
                     occupied.add((dead_skel.x, dead_skel.y))
                     m.attack_cd = 40
                     continue
-            if self.realistic and m.is_shaman and m.attack_cd <= 0:
+            if m.ai_kind == AIKind.SHAMAN and m.attack_cd <= 0:
                 dead_fallen = next(
                     (
-                        d for d in fmap.monsters
-                        if d.mode == MonsterMode.DEATH and "fallen" in d.name.lower() and not d.is_shaman
+                        d for d in local_mobs
+                        if d.mode == MonsterMode.DEATH and d.ai_kind == AIKind.FALLEN
                         and max(abs(d.x - m.x), abs(d.y - m.y)) <= 5 and (d.x, d.y) not in occupied
                     ),
                     None,
@@ -3325,58 +3436,81 @@ class InteractiveDAPIServer:
                     occupied.add((dead_fallen.x, dead_fallen.y))
                     m.attack_cd = 35
                     continue
-            if m in adjacent_attackers:
-                continue
             dist = max(abs(m.x - self.px), abs(m.y - self.py))
-            if self.realistic:
-                if m.flee_ticks > 0:
-                    m.flee_ticks -= 1
-                    if self.tick % 6 != 0:
-                        continue
-                    best_flee = None
-                    best_fd = dist
-                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        nx, ny = m.x + dx, m.y + dy
-                        if (nx, ny) not in occupied and self._is_walkable(fmap, nx, ny):
-                            nd = max(abs(nx - self.px), abs(ny - self.py))
-                            if nd > best_fd:
-                                best_fd = nd
-                                best_flee = (nx, ny)
-                    if best_flee is not None:
-                        occupied.discard((m.x, m.y))
-                        fmap.move_monster(m, best_flee[0], best_flee[1])
-                        occupied.add(best_flee)
-                        m.mode = MonsterMode.MOVE_SIDEWAYS
+            # MAI_Garg: Gargoyles stay in stone form (regenerating 1 HP / 8 ticks) until player closes within 4 tiles
+            if m.ai_kind == AIKind.GARGOYLE and m.stone_form:
+                if dist <= 4:
+                    m.stone_form = False
+                else:
+                    if self.tick % 8 == 0 and m.hp < m.max_hp:
+                        m.hp += 1
+                    m.mode = MonsterMode.STAND
                     continue
-                mname_sp = m.name.lower()
-                is_skel_bow = "skeleton archer" in mname_sp or "corpse bow" in mname_sp or "burning dead archer" in mname_sp or "horror archer" in mname_sp
-                if m.is_ranged and dist <= 3 and "diablo" not in mname_sp:
-                    # Authentic MAI_SkelBow: Skeleton Archers barely move/kite compared to Goat Archers & Hell casters
-                    if is_skel_bow:
-                        if self.tick % 28 == 0 and self.rng.random() < 0.35:
-                            best_kite = None
-                            best_kd = dist
-                            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                                nx, ny = m.x + dx, m.y + dy
-                                if (nx, ny) not in occupied and self._is_walkable(fmap, nx, ny):
-                                    nd = max(abs(nx - self.px), abs(ny - self.py))
-                                    if nd > best_kd:
-                                        best_kd = nd
-                                        best_kite = (nx, ny)
-                            if best_kite is not None:
-                                occupied.discard((m.x, m.y))
-                                fmap.move_monster(m, best_kite[0], best_kite[1])
-                                occupied.add(best_kite)
-                                m.mode = MonsterMode.MOVE_SIDEWAYS
+            # MAI_Scav: Scavengers flee at <=40% HP to eat a nearby corpse and heal 40% once
+            if m.ai_kind == AIKind.SCAVENGER and (not m.scav_healed) and m.hp * 5 <= m.max_hp * 2:
+                m.scav_healed = True
+                m.flee_ticks = max(m.flee_ticks, 18)
+                m.hp = min(m.max_hp, m.hp + max(2, int(m.max_hp * 0.4)))
+            # MAI_Mage: Advocates / Cabalists / Lazarus blink away when player closes to dist <= 2
+            if m.ai_kind == AIKind.MAGE and dist <= 2 and m.blink_cd <= 0:
+                blink_dest = None
+                for bdx, bdy in ((4, 0), (-4, 0), (0, 4), (0, -4), (3, 3), (-3, 3), (3, -3), (-3, -3)):
+                    bx, by = m.x + bdx, m.y + bdy
+                    if (bx, by) not in occupied and self._is_walkable(fmap, bx, by) and max(abs(bx - self.px), abs(by - self.py)) >= 4:
+                        blink_dest = (bx, by)
+                        break
+                if blink_dest is not None:
+                    occupied.discard((m.x, m.y))
+                    fmap.move_monster(m, blink_dest[0], blink_dest[1])
+                    occupied.add(blink_dest)
+                    m.blink_cd = 35
+                    m.mode = MonsterMode.STAND
+                    continue
+            if id(m) in adj_set:
+                continue
+            # MAI_Horned: Horned Demons perform a 2-tile linear charge when 3-6 tiles away in straight/diagonal line
+            if m.ai_kind == AIKind.HORNED and m.charge_cd <= 0 and 3 <= dist <= 6:
+                dx_h = self.px - m.x
+                dy_h = self.py - m.y
+                if dx_h == 0 or dy_h == 0 or abs(dx_h) == abs(dy_h):
+                    sx_h = (1 if dx_h > 0 else (-1 if dx_h < 0 else 0))
+                    sy_h = (1 if dy_h > 0 else (-1 if dy_h < 0 else 0))
+                    n1 = (m.x + sx_h, m.y + sy_h)
+                    n2 = (m.x + sx_h * 2, m.y + sy_h * 2)
+                    if n1 not in occupied and self._is_walkable(fmap, n1[0], n1[1]):
+                        dest_h = n2 if (n2 not in occupied and self._is_walkable(fmap, n2[0], n2[1])) else n1
+                        occupied.discard((m.x, m.y))
+                        fmap.move_monster(m, dest_h[0], dest_h[1])
+                        occupied.add(dest_h)
+                        m.charge_cd = 28
+                        m.mode = MonsterMode.MOVE_SIDEWAYS
                         continue
-                    kite_mod = (
-                        9 if any(s in mname_sp for s in ("clan archer", "goat archer"))
-                        else (10 if any(s in mname_sp for s in ("witch", "succub", "hell spawn", "advocate", "lazarus", "blackjade", "red vex", "viper")) else 14)
-                    )
-                    if self.tick % kite_mod == 0:
+            if m.flee_ticks > 0:
+                m.flee_ticks -= 1
+                if self.tick % 6 != 0:
+                    continue
+                best_flee = None
+                best_fd = dist
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nx, ny = m.x + dx, m.y + dy
+                    if (nx, ny) not in occupied and self._is_walkable(fmap, nx, ny):
+                        nd = max(abs(nx - self.px), abs(ny - self.py))
+                        if nd > best_fd:
+                            best_fd = nd
+                            best_flee = (nx, ny)
+                if best_flee is not None:
+                    occupied.discard((m.x, m.y))
+                    fmap.move_monster(m, best_flee[0], best_flee[1])
+                    occupied.add(best_flee)
+                    m.mode = MonsterMode.MOVE_SIDEWAYS
+                continue
+            is_skel_bow = m.ai_kind == AIKind.SKEL_BOW
+            if m.is_ranged and dist <= 3 and m.ai_kind != AIKind.DIABLO:
+                if is_skel_bow:
+                    if self.tick % 28 == 0 and self.rng.random() < 0.35:
                         best_kite = None
                         best_kd = dist
-                        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                             nx, ny = m.x + dx, m.y + dy
                             if (nx, ny) not in occupied and self._is_walkable(fmap, nx, ny):
                                 nd = max(abs(nx - self.px), abs(ny - self.py))
@@ -3389,22 +3523,41 @@ class InteractiveDAPIServer:
                             occupied.add(best_kite)
                             m.mode = MonsterMode.MOVE_SIDEWAYS
                     continue
-                if m.is_ranged and "diablo" not in mname_sp and 3 <= dist <= 6 and self._has_los(fmap, m.x, m.y, self.px, self.py, missile=True):
-                    continue
-                if is_skel_bow:
-                    move_mod = 24  # MAI_SkelBow barely walks even when out of LoS
-                elif "butcher" in mname_sp:
-                    move_mod = 6  # Famously faster than player (8 ticks/tile)
-                elif any(s in mname_sp for s in ("zombie", "ghoul", "rotting", "black death")):
-                    move_mod = 16  # Slow undead (~half player speed)
-                elif any(s in mname_sp for s in ("scavenger", "hidden", "horned", "blood knight", "steel lord", "storm rider", "diablo")):
-                    move_mod = 8  # Matches player walk speed (8 ticks/tile)
-                elif any(s in mname_sp for s in ("clan archer", "goat archer")):
-                    move_mod = 9  # Fast cowardly Goat Archers
-                else:
-                    move_mod = 10  # Standard monsters (slightly slower than player's 8)
-                if self.tick % move_mod != 0:
-                    continue
+                kite_mod = 9 if m.ai_kind == AIKind.GOAT_BOW else (10 if m.ai_kind in {AIKind.SUCCUBUS, AIKind.MAGE} else 14)
+                if self.tick % kite_mod == 0:
+                    best_kite = None
+                    best_kd = dist
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                        nx, ny = m.x + dx, m.y + dy
+                        if (nx, ny) not in occupied and self._is_walkable(fmap, nx, ny):
+                            nd = max(abs(nx - self.px), abs(ny - self.py))
+                            if nd > best_kd:
+                                best_kd = nd
+                                best_kite = (nx, ny)
+                    if best_kite is not None:
+                        occupied.discard((m.x, m.y))
+                        fmap.move_monster(m, best_kite[0], best_kite[1])
+                        occupied.add(best_kite)
+                        m.mode = MonsterMode.MOVE_SIDEWAYS
+                continue
+            if m.is_ranged and m.ai_kind != AIKind.DIABLO and 3 <= dist <= 6 and self._has_los(fmap, m.x, m.y, self.px, self.py, missile=True):
+                continue
+            if is_skel_bow:
+                move_mod = 24
+            elif m.ai_kind == AIKind.BUTCHER:
+                move_mod = 6
+            elif m.is_black_death or (m.race == Race.UNDEAD and m.mlvl <= 4 and m.ai_kind == AIKind.MELEE and m.max_hp >= 11):
+                move_mod = 16
+            elif m.ai_kind in {AIKind.SCAVENGER, AIKind.HORNED, AIKind.DIABLO}:
+                move_mod = 8
+            elif m.ai_kind == AIKind.GOAT_BOW:
+                move_mod = 9
+            else:
+                move_mod = 10
+            if m.unique_mods & UniqueMod.EXTRA_FAST:
+                move_mod = max(5, int(move_mod * 0.7))
+            if self.tick % move_mod != 0:
+                continue
             chase_range = 13
             if dist <= chase_range:
                 step = self._next_step_toward(fmap, m.x, m.y, self.px, self.py)

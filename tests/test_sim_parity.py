@@ -287,3 +287,80 @@ def test_jarulf_item_drops_qlvl_racks_cursed_and_uniques() -> None:
     assert 0.075 <= item_drops / trials <= 0.145
     assert 0.25 <= gold_drops / trials <= 0.36
 
+
+def test_sim_realism_ai_projectiles_traps_shrines_and_randomized_stairs() -> None:
+    from dait.constants import MonsterMode, ShrineType, TriggerType
+    from dait.simulator.interactive_sim import _SimMonster, _SimObject
+    from dait.simulator.monsters import AIKind, Race, classify_monster
+
+    # 1. Randomized downstairs placement across seeds & Caves shoot-over lava chasms
+    down_coords = set()
+    for s in range(1, 15):
+        sim_s = InteractiveDAPIServer(seed=s, hero_class=HeroClass.ROGUE, max_ticks=100)
+        sim_s.start_sync()
+        sim_s._descend_to(1)
+        f1 = sim_s._current_floor()
+        dn = next(t for t in f1.triggers if t.ttype == TriggerType.WM_DIABNEXTLVL)
+        down_coords.add((dn.x, dn.y))
+    assert len(down_coords) >= 3
+
+    sim_caves = InteractiveDAPIServer(seed=7, hero_class=HeroClass.ROGUE, max_ticks=100)
+    sim_caves.start_sync()
+    sim_caves._descend_to(9)
+    f9 = sim_caves._current_floor()
+    assert len(f9.grated) >= 12  # Caves lava rivers are solid + grated (shoot-over)
+
+    # 2. Pre-indexed Jarulf monster classifications
+    p_garg = classify_monster("Gargoyle")
+    assert p_garg.ai_kind == AIKind.GARGOYLE and p_garg.starts_stone is True
+    p_adv = classify_monster("Advocate", is_ranged=True)
+    assert p_adv.ai_kind == AIKind.MAGE and p_adv.fire_res == 100 and p_adv.magic_res == 100
+    p_skel = classify_monster("Skeleton Captain")
+    assert p_skel.race == Race.UNDEAD
+
+    # 3. O(ray_len) projectile line-of-fire blocking
+    sim = InteractiveDAPIServer(seed=42, hero_class=HeroClass.ROGUE, max_ticks=200)
+    sim.start_sync()
+    sim._descend_to(1)
+    fmap = sim._current_floor()
+    fmap.monsters.clear()
+    sim.px, sim.py = 10, 12
+    blocker = _SimMonster(index=901, name="Skeleton", x=12, y=12, hp=30, max_hp=30, min_dam=1, max_dam=2, xp=10)
+    back = _SimMonster(index=902, name="Fallen Shaman", x=15, y=12, hp=30, max_hp=30, min_dam=1, max_dam=2, xp=10, is_ranged=True, is_shaman=True)
+    fmap.monsters.extend([blocker, back])
+    fmap.rebuild_spatial_index()
+    assert sim._find_ray_blocker(fmap, back).index == blocker.index
+
+    # 4. AI archetypes: Scavenger low-HP flee+heal, Horned linear charge, Mage blink away
+    fmap.monsters.clear()
+    scav = _SimMonster(index=910, name="Scavenger", x=10, y=15, hp=4, max_hp=20, min_dam=1, max_dam=2, xp=10, awake=True)
+    horned = _SimMonster(index=911, name="Horned Demon", x=14, y=12, hp=40, max_hp=40, min_dam=2, max_dam=4, xp=10, awake=True)
+    mage = _SimMonster(index=912, name="Advocate", x=11, y=12, hp=40, max_hp=40, min_dam=2, max_dam=4, xp=10, is_ranged=True, awake=True)
+    fmap.monsters.extend([scav, horned, mage])
+    fmap.rebuild_spatial_index()
+    sim._step_monsters()
+    assert scav.scav_healed is True and scav.hp > 4 and scav.flee_ticks > 0
+    assert horned.x == 12 and horned.charge_cd > 0
+    assert max(abs(mage.x - sim.px), abs(mage.y - sim.py)) >= 4 and mage.blink_cd > 0
+
+    # 5. Explosive barrel trap & Eldritch shrine (potions -> Rejuvenation)
+    fmap.monsters.clear()
+    fmap.rebuild_spatial_index()
+    sim.pmode = PlayerMode.PM_STAND
+    sim._action_ticks_left = 0
+    hp0 = sim.hp
+    ex_barrel = _SimObject(index=990, x=11, y=12, otype=ObjectId.OBJ_BARRELEX, solid=True, trap_type=3)
+    eld_shrine = _SimObject(index=991, x=10, y=13, otype=ObjectId.OBJ_SHRINEL, shrine_type=ShrineType.ELDRITCH, solid=False)
+    fmap.objects.extend([ex_barrel, eld_shrine])
+    fmap.rebuild_spatial_index()
+    sim.step_sync([cmd_operate_object(990)])
+    sim.step_sync([])
+    sim.step_sync([])
+    assert sim.hp < hp0
+    sim.step_sync([cmd_operate_object(991)])
+    sim.step_sync([])
+    sim.step_sync([])
+    belt_items = [sim.items[iid] for iid in sim.spd_list if iid >= 0 and iid in sim.items]
+    assert any(it.misc_id == ItemMiscId.IMISC_REJUV for it in belt_items)
+
+
