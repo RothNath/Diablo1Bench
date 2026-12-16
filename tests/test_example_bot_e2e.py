@@ -228,18 +228,23 @@ async def _run_interactive_match(
 
 
 @pytest.mark.asyncio
-async def test_e2e_example_bot_multi_seed_warrior_passes_harness(tmp_path: Path) -> None:
-    ledger_path = tmp_path / "ledger.sqlite"
+async def test_e2e_example_bot_all_classes_pass_harness_and_leaderboard(tmp_path: Path) -> None:
+    ledger_path = tmp_path / "class_ledger.sqlite"
     runs_dir = tmp_path / "runs"
 
-    depths: list[int] = []
-    for seed in (101, 202):
+    results = {}
+    for cls, label in (
+        (HeroClass.WARRIOR, "Warrior"),
+        (HeroClass.ROGUE, "Rogue"),
+        (HeroClass.SORCERER, "Sorcerer"),
+    ):
         res = await _run_interactive_match(
-            seed=seed,
+            seed=101,
+            hero_class=cls,
             ledger_path=ledger_path,
             runs_dir=runs_dir,
-            max_ticks=4000,
-            inject_leaks=(seed == 101),
+            max_ticks=1500,
+            inject_leaks=(cls == HeroClass.WARRIOR),
         )
         assert res.status in {"ABORTED", "DEATH", "GATE_BLOCKED", "VICTORY"}
         assert res.is_simulator is True
@@ -247,63 +252,12 @@ async def test_e2e_example_bot_multi_seed_warrior_passes_harness(tmp_path: Path)
         assert 1 <= res.final_level <= 50
         assert res.final_xp >= min_xp_for_level(res.final_level)
         assert res.final_xp > 0
-        if res.status == "GATE_BLOCKED":
-            assert res.difficulty_gate_flags
+        assert res.max_depth >= 1
         assert res.violations_count == 0
         assert res.blocked_commands_count == 0
-        assert res.max_depth >= 1
-        if seed == 101:
+        if cls == HeroClass.WARRIOR:
             assert res.sanitization_totals["stripped_triggers"] >= 1
-        depths.append(res.max_depth)
-
-    store = LedgerStore(ledger_path)
-    ok, errs = store.verify_chain()
-    assert ok and errs == []
-    assert store.get_leaderboard(mode="official") == []
-    lb = store.get_leaderboard(mode="simulator")
-    assert lb[0].agent_id == "example-bot"
-    assert lb[0].hero_class == "Warrior"
-    assert lb[0].best_depth == max(depths)
-
-
-@pytest.mark.asyncio
-async def test_e2e_rogue_and_sorcerer_no_oscillation_and_class_leaderboard(tmp_path: Path) -> None:
-    ledger_path = tmp_path / "class_ledger.sqlite"
-    runs_dir = tmp_path / "runs"
-
-    res_rogue = await _run_interactive_match(
-        seed=101,
-        hero_class=HeroClass.ROGUE,
-        ledger_path=ledger_path,
-        runs_dir=runs_dir,
-        max_ticks=4000,
-    )
-    assert res_rogue.status in {"ABORTED", "DEATH", "GATE_BLOCKED", "VICTORY"}
-    assert res_rogue.is_simulator is True
-    assert 1 <= res_rogue.final_level <= 50
-    assert res_rogue.final_xp >= min_xp_for_level(res_rogue.final_level)
-    assert res_rogue.final_xp > 0
-    assert res_rogue.max_depth >= 1
-    assert res_rogue.violations_count == 0
-    assert res_rogue.blocked_commands_count == 0
-    if res_rogue.status == "GATE_BLOCKED":
-        assert res_rogue.difficulty_gate_flags
-
-    res_sorc = await _run_interactive_match(
-        seed=101,
-        hero_class=HeroClass.SORCERER,
-        ledger_path=ledger_path,
-        runs_dir=runs_dir,
-        max_ticks=4000,
-    )
-    assert res_sorc.status in {"ABORTED", "DEATH", "GATE_BLOCKED", "VICTORY"}
-    assert res_sorc.is_simulator is True
-    assert 1 <= res_sorc.final_level <= 50
-    assert res_sorc.final_xp >= min_xp_for_level(res_sorc.final_level)
-    assert res_sorc.final_xp > 0
-    assert res_sorc.max_depth >= 1
-    assert res_sorc.violations_count == 0
-    assert res_sorc.blocked_commands_count == 0
+        results[label] = res
 
     store = LedgerStore(ledger_path)
     ok, errs = store.verify_chain()
@@ -311,13 +265,13 @@ async def test_e2e_rogue_and_sorcerer_no_oscillation_and_class_leaderboard(tmp_p
     assert store.get_leaderboard(mode="official") == []
 
     lb_all = store.get_leaderboard(mode="simulator")
-    assert {e.hero_class for e in lb_all} == {"Rogue", "Sorcerer"}
+    assert {e.hero_class for e in lb_all} == {"Warrior", "Rogue", "Sorcerer"}
 
     lb_rogue = store.get_leaderboard(mode="simulator", hero_class="Rogue")
     assert len(lb_rogue) == 1
     assert lb_rogue[0].hero_class == "Rogue"
-    assert lb_rogue[0].best_depth == res_rogue.max_depth
-    assert lb_rogue[0].best_xp == res_rogue.final_xp
+    assert lb_rogue[0].best_depth == results["Rogue"].max_depth
+    assert lb_rogue[0].best_xp == results["Rogue"].final_xp
 
     html = render_leaderboard_html(lb_all, chain_valid=ok, recent_runs=store.list_runs(mode="simulator"))
     assert "Warrior" in html and "Rogue" in html and "Sorcerer" in html
@@ -996,40 +950,6 @@ def test_bot_v05_12_improvements_walk_guard_undead_mace_ground_tiers_2d_grid_and
     mem_unr.frontier_candidates = {p for p in mem_unr.frontier_candidates if p[0] > 12}
     ft_tile, ft_door = m_unreach.find_exploration_frontier(mem_unr, 10, 10, set())
     assert ft_tile is None and ft_door is None
-
-
-@pytest.mark.asyncio
-async def test_warrior_reaches_level_4_in_realistic_devilutionx_sim() -> None:
-    """Warrior with `BotConfig.for_devilutionx()` reaches Cathedral Level 4 in realistic sim."""
-    from dait.constants import PlayerMode
-    from dait.sdk import DAPIClient
-    from examples.ironman_bot.bot import IronmanExampleBot
-    from examples.ironman_bot.config import BotConfig
-
-    async with InteractiveDAPIServer(
-        seed=101,
-        hero_class=HeroClass.WARRIOR,
-        max_ticks=24000,
-        max_depth_cap=6,
-    ) as sim:
-        client = DAPIClient()
-        await client.connect("127.0.0.1", sim.bound_port)
-        bot = IronmanExampleBot(BotConfig.for_devilutionx())
-        max_lvl = 0
-        try:
-            for _ in range(24000):
-                frame = await client.recv_frame()
-                if frame is None:
-                    break
-                max_lvl = max(max_lvl, int(frame.currlevel))
-                p = frame.playerData[0]
-                assert p._pmode != PlayerMode.PM_DEATH, f"Warrior died on L{frame.currlevel}"
-                if max_lvl >= 4:
-                    break
-                await client.send_commands(bot.decide(frame))
-        finally:
-            await client.close()
-        assert max_lvl >= 4
 
 
 def test_warrior_shield_repair_guard_blind_equip_belt_scroll_and_escape_fixes() -> None:

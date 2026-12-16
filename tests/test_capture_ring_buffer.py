@@ -139,6 +139,7 @@ def test_order_ring_segments_wraparound_and_mtime_fallback(tmp_path: Path) -> No
     assert [p.name for p in ordered_fallback] == ["seg_04.ts", "seg_00.ts", "seg_01.ts", "seg_02.ts", "seg_03.ts"]
 
 
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("Xvfb")), reason="Requires ffmpeg and Xvfb")
 def test_live_xvfb_ring_buffer_wrap_and_export_webm_and_mp4(tmp_path: Path) -> None:
     display = _find_free_x_display(76)
     xvfb = subprocess.Popen(
@@ -228,6 +229,7 @@ def test_live_xvfb_ring_buffer_wrap_and_export_webm_and_mp4(tmp_path: Path) -> N
         assert not (shm_root / run_id).exists()
 
 
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("Xvfb")), reason="Requires ffmpeg and Xvfb")
 @pytest.mark.asyncio
 async def test_proxy_capture_display_death_and_dq_lifecycle(tmp_path: Path) -> None:
     def _mk_frame(currlevel: int, hp: int, pmode: int, *, level: int = 1, xp: int = 0) -> game_pb2.FrameUpdate:
@@ -416,6 +418,7 @@ async def test_proxy_capture_display_death_and_dq_lifecycle(tmp_path: Path) -> N
             xvfb.kill()
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="Requires ffmpeg")
 def test_leaderboard_interactive_official_deaths_modal_and_embed_clips(tmp_path: Path) -> None:
     import json
     from dait.constants import ItemQuality, ItemType

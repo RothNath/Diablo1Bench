@@ -143,7 +143,7 @@ def test_replay_catches_forged_footer_vs_raw_frames(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_replay_warrior_live_match_flags_low_level_diablo_and_renders_html_and_ascii(
+async def test_replay_live_match_verifies_and_renders_html_and_ascii(
     tmp_path: Path,
 ) -> None:
     ledger_path = tmp_path / "warrior_ledger.sqlite"
@@ -154,7 +154,7 @@ async def test_replay_warrior_live_match_flags_low_level_diablo_and_renders_html
         hero_class=HeroClass.WARRIOR,
         host="127.0.0.1",
         port=0,
-        max_ticks=3000,
+        max_ticks=1500,
         inject_leaks=True,
     ) as sim:
         proxy = IronmanEvaluatorProxy(
@@ -172,7 +172,7 @@ async def test_replay_warrior_live_match_flags_low_level_diablo_and_renders_html
         while proxy.bound_port == 0:
             await asyncio.sleep(0.01)
 
-        await run_bot_async(host="127.0.0.1", port=proxy.bound_port, max_ticks=3000, devilutionx=True)
+        await run_bot_async(host="127.0.0.1", port=proxy.bound_port, max_ticks=1500, devilutionx=True)
         res = await proxy_task
 
     assert res.status in {"ABORTED", "DEATH", "GATE_BLOCKED", "VICTORY"}

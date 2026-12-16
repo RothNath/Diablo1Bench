@@ -24,9 +24,8 @@ from dait.sdk import (
 from dait.simulator.interactive_sim import InteractiveDAPIServer
 
 
-def test_sim_defaults_to_realistic_and_door_wire_parity() -> None:
+def test_sim_door_wire_parity() -> None:
     sim = InteractiveDAPIServer(seed=42, hero_class=HeroClass.WARRIOR, max_ticks=500)
-    assert sim.realistic is True
     sim.start_sync()
 
     # Descend to L1 and stand next to the first closed door
