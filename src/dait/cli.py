@@ -29,11 +29,6 @@ from dait.constants import (
 )
 from dait.llm.bridge import DirectPlayHTTPBridge, fetch_bridge_state, send_bridge_action
 from dait.llm.controller import DirectPlayController
-from dait.simulator.dapi_sim import (
-    SCENARIO_NAMES,
-    SyntheticDAPIServer,
-    drive_scenario_client,
-)
 from dait.simulator.interactive_sim import InteractiveDAPIServer
 from dait.telemetry.autopsy import CausalAutopsyEngine
 
@@ -181,79 +176,6 @@ def proxy(
     else:
         click.echo(f"DAIT Ironman Evaluator{track_tag}{sim_tag} listening on {listen_host}:{listen_port} -> engine {engine_host}:{engine_port}")
         asyncio.run(ev_proxy.serve_forever())
-
-
-@main.command()
-@click.option(
-    "--scenario",
-    type=click.Choice([*SCENARIO_NAMES, "all"]),
-    default="all",
-    show_default=True,
-    help="Deterministic wire-level scenario to simulate.",
-)
-@click.option("--out", "out_dir", default="runs/sim", show_default=True, help="Output directory for ledger & reports.")
-@click.option("--agent-prefix", default="sim-agent", show_default=True, help="Agent ID prefix for simulated runs.")
-def simulate(scenario: str, out_dir: str, agent_prefix: str) -> None:
-    """Run deterministic end-to-end wire simulations through the live Ironman Evaluator."""
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    ledger_path = out_path / "ledger.sqlite"
-    scenarios = list(SCENARIO_NAMES) if scenario == "all" else [scenario]
-
-    async def _run_all():
-        results = []
-        for sc in scenarios:
-            agent_id = f"{agent_prefix}-{sc}" if len(scenarios) > 1 else agent_prefix
-            async with SyntheticDAPIServer(sc, host="127.0.0.1", port=0) as sim:
-                ev_proxy = IronmanEvaluatorProxy(
-                    engine_host="127.0.0.1",
-                    engine_port=sim.bound_port,
-                    listen_host="127.0.0.1",
-                    listen_port=0,
-                    ledger_path=ledger_path,
-                    artifacts_root=out_path / "runs",
-                    agent_id=agent_id,
-                    agent_version="sim-0.1",
-                    is_simulator=True,
-                )
-                proxy_task = asyncio.create_task(ev_proxy.serve_one_run(timeout=15.0))
-                while ev_proxy.bound_port == 0:
-                    if proxy_task.done():
-                        await proxy_task
-                    await asyncio.sleep(0.01)
-                await drive_scenario_client("127.0.0.1", ev_proxy.bound_port, sc)
-                res = await proxy_task
-                results.append((sc, res))
-        return results
-
-    results = asyncio.run(_run_all())
-    for sc, res in results:
-        click.echo(
-            f"[{sc}] [SIMULATOR — UNOFFICIAL] run_id={res.run_id} status={res.status} depth={res.max_depth}/48 "
-            f"clvl={res.final_level} xp={res.final_xp:,} clear={res.ironman_clear} "
-            f"CAH={res.autopsy_report.credit_assignment_horizon} "
-            f"cause={res.autopsy_report.proximate_cause} leaks_stripped={res.sanitization_totals['total_leaks_stripped']} "
-            f"blocked_cmds={res.blocked_commands_count} artifacts={res.artifacts_dir}"
-        )
-
-    store = LedgerStore(ledger_path)
-    chain_ok, errs = store.verify_chain()
-    official_lb = store.get_leaderboard(mode="official")
-    sim_lb = store.get_leaderboard(mode="simulator")
-    recent = store.list_runs(mode="simulator")
-    lb_html = render_leaderboard_html(
-        sim_lb,
-        chain_valid=chain_ok,
-        recent_runs=recent,
-        mode_label="Simulator Practice (Unofficial — excluded from Official DevilutionX standings)",
-        output_dir=out_path,
-    )
-    (out_path / "leaderboard.html").write_text(lb_html, encoding="utf-8")
-    click.echo(
-        f"Ledger chain valid: {chain_ok} ({len(errs)} errors) | "
-        f"Official entries={len(official_lb)} (simulator runs excluded) | "
-        f"Simulator Leaderboard -> {out_path / 'leaderboard.html'}"
-    )
 
 
 @main.command()

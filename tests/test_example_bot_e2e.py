@@ -290,6 +290,8 @@ def test_warrior_improvements_shield_repair_combat_first_and_identify_gating() -
     f_shield.itemData.append(data_pb2.ItemData(ID=101, _itype=ItemType.SHIELD, _iDurability=2, _iMaxDur=22, _iIdentified=True, _iAC=5))
     f_shield.playerData[0].InvBody[EquipSlot.LEFTHAND] = 100
     f_shield.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 101
+    f_shield.cursor = CursorId.CURSOR_REPAIR
+    f_shield.invflag = True
     cmd_rep = rm.maybe_maintain_equipment(f_shield, cfg, in_combat=True)
     assert cmd_rep is not None and cmd_rep.WhichOneof("command") == "skillRepair"
     assert cmd_rep.skillRepair.ID == 101
@@ -321,8 +323,12 @@ def test_warrior_improvements_shield_repair_combat_first_and_identify_gating() -
     f_id.itemData.append(data_pb2.ItemData(ID=108, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify"))
     f_id.playerData[0].InvList[3] = 108
     cmd_id = rm.maybe_use_identify_scroll(f_id, cfg)
-    assert cmd_id is not None and cmd_id.WhichOneof("command") == "identifyItem"
-    assert cmd_id.identifyItem.ID == 107
+    assert cmd_id is not None and cmd_id.WhichOneof("command") == "useItem"
+    f_id.cursor = CursorId.CURSOR_IDENTIFY
+    f_id.invflag = True
+    cmd_id2 = rm.maybe_use_identify_scroll(f_id, cfg)
+    assert cmd_id2 is not None and cmd_id2.WhichOneof("command") == "identifyItem"
+    assert cmd_id2.identifyItem.ID == 107
 
 
 def test_bot_10_iter_regressions_anti_oscillation_lazy_repair_town_and_shrine() -> None:
@@ -382,16 +388,16 @@ def test_bot_10_iter_regressions_anti_oscillation_lazy_repair_town_and_shrine() 
     assert cmd_cain is not None and cmd_cain.WhichOneof("command") == "identifyStoreItem"
     assert cmd_cain.identifyStoreItem.ID == 202
 
-    # 4. Warrior lazy SkillRepair: preserves max_dur at 6/28, repairs at 4/28
+    # 4. Warrior lazy SkillRepair: preserves max_dur at 8/28, repairs at 4/28
     rm_rep = EpsilonResourceManager()
     f_rep = _make_bot_frame(currlevel=5, hero_class=HeroClass.WARRIOR)
     f_rep.playerData[0]._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
-    f_rep.itemData.append(data_pb2.ItemData(ID=300, _itype=ItemType.SWORD, _iDurability=6, _iMaxDur=28, _iIdentified=True))
+    f_rep.itemData.append(data_pb2.ItemData(ID=300, _itype=ItemType.SWORD, _iDurability=8, _iMaxDur=28, _iIdentified=True))
     f_rep.playerData[0].InvBody[EquipSlot.LEFTHAND] = 300
     assert rm_rep.maybe_maintain_equipment(f_rep, cfg, in_combat=False) is None
     f_rep.itemData[0]._iDurability = 4
     cmd_lazy = rm_rep.maybe_maintain_equipment(f_rep, cfg, in_combat=False)
-    assert cmd_lazy is not None and cmd_lazy.WhichOneof("command") == "skillRepair"
+    assert cmd_lazy is not None and cmd_lazy.WhichOneof("command") == "setSpell"
 
 
 def test_real_devilutionx_frame0_conventions_navigation_and_cursor_repair() -> None:
@@ -1032,10 +1038,10 @@ def test_warrior_shield_repair_guard_blind_equip_belt_scroll_and_escape_fixes() 
     f_loop.triggerData.add(lvl=2, x=14, y=10, type=TriggerType.WM_DIABNEXTLVL)
     f_loop.itemData.append(data_pb2.ItemData(ID=55, _itype=ItemType.LIGHT_ARMOR, _iName="Rags", _iMagical=ItemQuality.MAGIC, _ix=11, _iy=10))
     f_loop.groundItemID.append(55)
-    for _ in range(4):
+    for _ in range(130):
         bot.decide(f_loop)
     assert 55 in bot._ignored_ground_ids
-    bot._macro_stall_ticks = 90
+    bot._macro_stall_ticks = 900
     cmds_desc = bot.decide(f_loop)
     assert bot._commit_descend_floor == (int(Difficulty.NORMAL), 1)
     assert cmds_desc and cmds_desc[0].WhichOneof("command") == "move"

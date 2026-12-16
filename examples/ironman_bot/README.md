@@ -21,10 +21,12 @@ This directory is **not integrated into `src/dait/`**:
 
 ## Quickstart
 
-### Multi-Class Tournament Demo (No `DIABDAT.MPQ` Needed)
+### Simulator Quickstart (No `DIABDAT.MPQ` Needed)
 
 ```bash
-python3 examples/ironman_bot/benchmark_demo.py --classes warrior,rogue,sorcerer --seeds 101,202,303 --out /tmp/dait_bot_bench
+dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_bot.run_bot:run_bot_async
+# Or run a parallel multi-seed sweep:
+python3 scripts/bench_quiet.py --class rogue --seeds 1-10
 ```
 
 ### Connect to Any Running DAIT Proxy (Including Live DevilutionX + DAPI)

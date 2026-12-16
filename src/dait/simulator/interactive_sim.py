@@ -57,8 +57,6 @@ from dait.simulator.item_drops import (
     generate_equipment_kwargs,
 )
 
-MAP_SIZE = 48
-
 _NORMAL_SCREEN_OFFSETS: tuple[tuple[int, int], ...] = tuple(
     (ox, oy)
     for ox in range(-12, 13)

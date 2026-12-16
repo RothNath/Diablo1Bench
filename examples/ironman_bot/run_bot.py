@@ -46,7 +46,7 @@ async def run_bot_async(
     max_ticks: int = 12000,
     verbose: bool = False,
     connect_retries: int = 40,
-    devilutionx: bool = False,
+    devilutionx: bool = True,
 ) -> dict[str, float | int]:
     """Run `IronmanExampleBot` over TCP until terminal state or `max_ticks`."""
     client = DAPIClient()
@@ -62,8 +62,8 @@ async def run_bot_async(
     if last_exc is not None:
         raise last_exc
 
-    cfg = BotConfig.for_devilutionx() if devilutionx else BotConfig()
-    bot = IronmanExampleBot(cfg)
+    del devilutionx
+    bot = IronmanExampleBot(BotConfig())
     ticks = 0
     max_depth = 0
     prev_depth: int | None = None
@@ -102,8 +102,7 @@ async def run_bot_async(
             t_d1 = time.perf_counter_ns()
             decide_samples_ms.append((t_d1 - t_d0) / 1e6)
 
-            log_stride = 100 if devilutionx else 25
-            if verbose and (ticks % log_stride == 0 or depth != prev_depth):
+            if verbose and (ticks % 100 == 0 or depth != prev_depth):
                 cname = cmds[0].WhichOneof("command") if cmds else "idle"
                 click.echo(
                     f"[tick={ticks} diff={frame.gnDifficulty} lvl={frame.currlevel} depth={depth} "
@@ -148,10 +147,9 @@ async def run_bot_async(
 @click.option("--host", default="127.0.0.1", show_default=True, help="DAIT Evaluator Proxy host.")
 @click.option("--port", default=1026, type=int, show_default=True, help="DAIT Evaluator Proxy TCP port.")
 @click.option("--max-ticks", default=12000, type=int, show_default=True, help="Maximum tick loop iterations.")
-@click.option("--devilutionx", is_flag=True, help="Use real-time DevilutionX timing and cursor-skill presets.")
 @click.option("--verbose", is_flag=True, help="Print periodic tick telemetry.")
 @click.option("--profile", is_flag=True, help="Print per-stage client timing breakdown.")
-def main(host: str, port: int, max_ticks: int, devilutionx: bool, verbose: bool, profile: bool) -> None:
+def main(host: str, port: int, max_ticks: int, verbose: bool, profile: bool) -> None:
     """Connect the standalone Example Ironman Bot to a running DAIT Evaluator Proxy."""
     summary = asyncio.run(
         run_bot_async(
@@ -159,7 +157,6 @@ def main(host: str, port: int, max_ticks: int, devilutionx: bool, verbose: bool,
             port=port,
             max_ticks=max_ticks,
             verbose=verbose,
-            devilutionx=devilutionx,
         )
     )
     click.echo(

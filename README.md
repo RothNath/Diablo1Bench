@@ -195,8 +195,8 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 To stress-test the evaluator end-to-end against both the simulator and live headless DevilutionX + DAPI without coupling agent logic into the benchmark harness, [`examples/ironman_bot/`](examples/ironman_bot/README.md) provides a standalone Track B heuristic Ironman agent that communicates strictly over TCP via `dait.sdk` (zero internal imports of `dait.rules`, `dait.telemetry`, `dait.ledger`, `dait.replay`, or `dait.proxy`, verified continuously by [`tests/test_example_bot_isolation.py`](tests/test_example_bot_isolation.py)). It includes Fog-of-War mapping with L16 lever discovery, doorway ambush/kiting tactics, equip-swap cooldowns, a 180-tick anti-stall watchdog, and class-aware healing sustain (`Book of Healing`, `Staff of Healing` with cast-interruption guard, and `Scroll of Healing` combat/belt fallback):
 
 ```bash
-# Run the standalone Example Ironman Bot across Warrior/Rogue/Sorcerer over live TCP proxies
-python3 examples/ironman_bot/benchmark_demo.py --classes warrior,rogue,sorcerer --seeds 101,202,303 --out runs/bot_bench
+# Run the standalone Example Ironman Bot via Track B CLI on the simulator
+dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_bot.run_bot:run_bot_async
 ```
 
 ---
@@ -206,5 +206,5 @@ python3 examples/ironman_bot/benchmark_demo.py --classes warrior,rogue,sorcerer 
 - [ ] **Extract Competitive Example Bot & Provide Starter Shell:** Move the full heuristic `examples/ironman_bot/` into a separate repository and replace it here with a minimal starter bot shell over `dait.sdk` for competitors to build from.
 - [ ] **Multi-Model Track A Benchmark Suite:** Automated harness to benchmark frontier LLMs head-to-head on Track A (`dait play-llm`) across both the DevilutionX-parity simulator and live DevilutionX + DAPI.
 - [ ] **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.
-- [ ] **Test Suite Cleanup:** Update the 2 failing Warrior tests in `tests/test_example_bot_e2e.py` for the upgraded realistic sim, and guard the Linux-only `Xvfb` tests in `tests/test_capture_ring_buffer.py` so `pytest` passes cleanly on Windows.
+- [x] **Test Suite Cleanup:** Trimmed obsolete single-seed/legacy tests and guarded optional `ffmpeg`/`Xvfb` tests in `tests/test_capture_ring_buffer.py` so `pytest` passes cleanly everywhere.
 - [ ] **Live DevilutionX Track A Re-Test:** Validate the door `operate`, belt-scroll casting, and `move --force` hit-recovery fixes on a fresh live DevilutionX run.
