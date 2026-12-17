@@ -246,6 +246,8 @@ Diablo1Bench stands on the shoulders of decades of open-source engineering and c
 
 - **[NiteKat](https://github.com/NiteKat)** — creator of **DAPI** (the Diablo API Protobuf interface for DevilutionX, [`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX) / [`diasurgical/devilutionX#7983`](https://github.com/diasurgical/devilutionX/pull/7983)). DAIT's wire protocol, proxy architecture, and live-engine evaluation harness are built directly on NiteKat's DAPI server and `.proto` schemas; this benchmark would not exist without that work.
 - **[Diasurgical & the DevilutionX contributors](https://github.com/diasurgical/devilutionX)** — for reverse-engineering, preserving, and maintaining the open-source *Diablo 1* engine.
+- **[rouming / `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** — pioneering Gymnasium-based RL training harness and hybrid Ironman agent on headless DevilutionX.
+- **[sixcy / `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** — DevilutionX Ironman mod formalizing and enforcing *Diablo 1* Ironman rules in-engine.
 - **Pedro Faria ("Jarulf")** — author of *Jarulf's Guide to Diablo and Hellfire*, whose exhaustive documentation of *Diablo 1* combat, drop tables, monster AI, and item mechanics underpins the training simulator.
 - **The *Diablo 1* Ironman community** — for defining and keeping alive the classic Solo Ironman ruleset that motivates this benchmark.
 - **Blizzard North / Blizzard Entertainment** — creators of *Diablo* (1996). Diablo1Bench distributes zero copyrighted game assets; users must supply their own legally obtained `DIABDAT.MPQ`.

@@ -247,7 +247,7 @@ As AI systems outgrow static benchmarks and short-horizon games, evaluation must
 
 ## Acknowledgements
 
-This project builds directly on **NiteKat's** Diablo API (**DAPI**) for DevilutionX ([`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX), `diasurgical/devilutionX` PR `#7983`), which provides the Protobuf TCP interface and schemas that DAIT wraps. We also thank the **Diasurgical / DevilutionX** maintainers for the open-source engine reimplementation, **Pedro Faria ("Jarulf")** for *Jarulf's Guide to Diablo and Hellfire*, the ***Diablo 1* Ironman community** for the ruleset that inspired this benchmark, and **Blizzard North** for creating *Diablo* (1996).
+This project builds directly on **NiteKat's** Diablo API (**DAPI**) for DevilutionX ([`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX), `diasurgical/devilutionX` PR `#7983`), which provides the Protobuf TCP interface and schemas that DAIT wraps. We also acknowledge prior *Diablo 1* Ironman harness and mod work — notably **[rouming's `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** (headless DevilutionX Gymnasium RL harness and hybrid Ironman agent) and **[sixcy's `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** (in-engine Ironman rule enforcement) — along with the **Diasurgical / DevilutionX** maintainers, **Pedro Faria ("Jarulf")** for *Jarulf's Guide to Diablo and Hellfire*, the ***Diablo 1* Ironman community**, and **Blizzard North** for creating *Diablo* (1996).
 
 ---
 
