@@ -18,7 +18,7 @@ class ScoringSpec(BaseModel):
 
 
 class SeedSpec(BaseModel):
-    policy: str = "pending"  # "pending" (not enforceable yet) | "pinned"
+    policy: str = "random"  # "random": engine hardware-random seed, not enforced | "pinned"
     expected_seed_sha256: str | None = None
 
 

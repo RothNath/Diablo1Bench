@@ -12,7 +12,7 @@
   "classes": ["warrior", "rogue", "sorcerer"],
   "tracks": ["llm", "expert"],
   "seed": {
-    "policy": "pending",
+    "policy": "random",
     "expected_seed_sha256": null
   },
   "allowed_harness_releases": {},

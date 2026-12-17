@@ -64,7 +64,7 @@ def test_package_validate_and_board_roundtrip(tmp_path: Path) -> None:
     assert out.parent.name == "2026-12-16" and out.name.startswith("acme__bot__")
     rep = validate_submission(out, spec, layout_root=tmp_path / "submissions")
     assert rep.ok, rep.errors
-    assert rep.trust == "unpinned"  # seed policy is still 'pending'
+    assert rep.trust == "pinned"  # allowlists set; seed policy is random
     assert rep.summary.best_depth == 5 and rep.summary.mean_depth == 4.0
 
     data = write_board(tmp_path / "submissions", spec, tmp_path / "site")

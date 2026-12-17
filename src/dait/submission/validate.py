@@ -236,9 +236,7 @@ def validate_submission(
     if spec.seed.policy == "pinned":
         if m.seed_sha256 != spec.seed.expected_seed_sha256:
             err("seed_sha256 does not match the protocol's pinned seed")
-    else:
-        unpinned = True
-        warn("protocol seed policy is 'pending': seed not verified")
+    # policy "random": every attempt gets a hardware-random dungeon; nothing to verify.
 
     # ---- receipts ----------------------------------------------------------
     sc = spec.scoring

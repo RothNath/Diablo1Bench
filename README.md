@@ -178,10 +178,31 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 
 ## Submitting Results
 
-Only **real DevilutionX** runs are scored; the simulator is for training and is never ranked.
-Package 5 real attempts with `dait submission package` and open a pull request. CI validates
-versions and hashes automatically, auto-merges, and publishes the leaderboard. See
-[`docs/SUBMISSIONS.md`](docs/SUBMISSIONS.md).
+> Only **real DevilutionX** runs are scored. The simulator is a fast training/development
+> environment and is never ranked. Results are self-reported and validated automatically.
+
+**Rules:** retail `DIABDAT.MPQ` only; exactly **5 attempts** per submission (deaths and aborts
+included); each attempt uses a hardware-random dungeon seed. **Score** = best max depth
+(L1–L48), ties broken by total XP across the 5 attempts; mean depth/XP are shown too.
+
+**How to submit**
+
+1. Train and iterate on the simulator (`dait play-llm` / `dait play-expert --backend sim`).
+2. Set up real DevilutionX + DAPI ([`docs/DEVILUTIONX_SETUP.md`](docs/DEVILUTIONX_SETUP.md)) and
+   run through `dait proxy` with `--engine-binary`, `--diabdat-mpq` and
+   `--config-ini docker/official_diablo.ini`, using a **fresh ledger** (one agent + class).
+3. After 5 finished attempts, package them:
+   ```bash
+   dait submission package --ledger dait_ledger.sqlite --class rogue \
+     --agent-id my-agent --model "model-name" [--team "Company or Name"] [--code-url URL]
+   ```
+   `--model` is required for LLM-track agents; `--team` is optional (defaults to `anonymous`).
+4. Open a pull request adding the generated `submissions/v1/<date>/<team>__<agent>__<id>/`
+   folder (add nothing else). CI validates versions, hashes and receipts, comments the result,
+   and auto-merges on success; the leaderboard is then republished.
+5. Check locally first with `dait submission validate <folder> --layout-root submissions`.
+
+Full details: [`docs/SUBMISSIONS.md`](docs/SUBMISSIONS.md).
 
 ## Per-Run Artifacts (`runs/<run_id>/`)
 
@@ -210,6 +231,7 @@ dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_b
 
 ## TODO / Roadmap
 
+- [ ] **Finalize submission protocol v1:** add retail `DIABDAT.MPQ` and DevilutionX binary hashes to `src/dait/submission/protocols/v1.json`, run `dait submission register-release`, set `status` to `final`, and enable GitHub Pages + auto-merge.
 - [ ] **Extract Competitive Example Bot & Provide Starter Shell:** Move the full heuristic `examples/ironman_bot/` into a separate repository and replace it here with a minimal starter bot shell over `dait.sdk` for competitors to build from.
 - [ ] **Multi-Model Track A Benchmark Suite:** Automated harness to benchmark frontier LLMs head-to-head on Track A (`dait play-llm`) across both the DevilutionX-parity simulator and live DevilutionX + DAPI.
 - [ ] **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.

@@ -15,7 +15,7 @@ auto-merged and published to the leaderboard.
    (`--engine-binary`, `--diabdat-mpq`, `--config-ini docker/official_diablo.ini`), using a
    **fresh, dedicated ledger** for the submission (one agent + class per ledger).
 3. Complete exactly **5 attempts** (`required_attempts`). All attempts count, including deaths and
-   aborts; the score is the **best max depth (L1–L48)**, ties broken by **total XP across the 5 attempts**; mean depth/XP are reported alongside. Retail `DIABDAT.MPQ` only (no shareware). The seed is public.
+   aborts; the score is the **best max depth (L1–L48)**, ties broken by **total XP across the 5 attempts**; mean depth/XP are reported alongside. Retail `DIABDAT.MPQ` only (no shareware). Each attempt uses a hardware-random dungeon seed.
 4. `dait submission package --ledger dait_ledger.sqlite --team <team> --agent-id <agent> --class rogue --model <model name> [--team <company or name>] [--code-url ...]`
 5. Open a pull request adding the generated folder. The bot validates it and merges it (or
    comments with what to fix).
@@ -41,7 +41,7 @@ A PR may only **add** files inside one new submission folder; anything else is r
 | --- | --- |
 | Scope | Real runs only (`mode == official`); sim runs are rejected. Folder path/date matches manifest. |
 | Versions | `protocol_version`; harness release + **harness source hash** vs. the protocol's registered releases; `DIABDAT.MPQ`, DevilutionX binary and `diablo.ini` hashes vs. protocol allowlists. |
-| Seed | Compared to the protocol's pinned seed hash once the protocol sets one (see below). |
+| Seed | Not enforced: attempts use hardware-random seeds (a pinned-seed policy exists for a future protocol). |
 | Integrity | Each receipt's SHA-256 recomputed; attempts are contiguous in the hash chain (no dropped failures); sequential, non-overlapping timestamps; wall-time cap. |
 | Consistency | Receipt fields match manifest; telemetry hash matches receipt; telemetry has `RUN_TERMINATED`, floor depth matches `max_depth`, rule violations imply `DISQUALIFIED`. |
 | Score | `result.json` must equal the summary recomputed from receipts. |
@@ -67,9 +67,9 @@ set `status` to `final` to make them hard errors.
 
 ## Open items before v1 is `final`
 
-- **Fixed seed.** Unmodified DevilutionX seeds its RNG from hardware entropy and DAPI has no seed
-  field, so a pinned seed needs either a patched/attested engine or a pinned game state. Until
-  decided, `seed.policy` is `pending` and the manifest's `seed_sha256` is optional.
+- **Seeds are random.** Unmodified DevilutionX seeds from hardware entropy, so each of the 5
+  attempts gets a different dungeon (`seed.policy = "random"`). This is by design for v1; the
+  natural variety across attempts replaces a fixed seed.
 - Fill `allowed_diabdat_mpq_sha256`, `allowed_engine_binary_sha256` and register the first
   harness release.
 - Enable GitHub Pages (source: GitHub Actions) and, if desired, embed the page in Google Sites.
