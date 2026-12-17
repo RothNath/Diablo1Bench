@@ -237,3 +237,16 @@ dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_b
 - [ ] **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.
 - [x] **Test Suite Cleanup:** Trimmed obsolete single-seed/legacy tests and guarded optional `ffmpeg`/`Xvfb` tests in `tests/test_capture_ring_buffer.py` so `pytest` passes cleanly everywhere.
 - [ ] **Live DevilutionX Track A Re-Test:** Validate the door `operate`, belt-scroll casting, and `move --force` hit-recovery fixes on a fresh live DevilutionX run.
+
+---
+
+## Acknowledgements
+
+Diablo1Bench stands on the shoulders of decades of open-source engineering and community reverse-engineering. In particular, we gratefully acknowledge:
+
+- **[NiteKat](https://github.com/NiteKat)** — creator of **DAPI** (the Diablo API Protobuf interface for DevilutionX, [`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX) / [`diasurgical/devilutionX#7983`](https://github.com/diasurgical/devilutionX/pull/7983)). DAIT's wire protocol, proxy architecture, and live-engine evaluation harness are built directly on NiteKat's DAPI server and `.proto` schemas; this benchmark would not exist without that work.
+- **[Diasurgical & the DevilutionX contributors](https://github.com/diasurgical/devilutionX)** — for reverse-engineering, preserving, and maintaining the open-source *Diablo 1* engine.
+- **Pedro Faria ("Jarulf")** — author of *Jarulf's Guide to Diablo and Hellfire*, whose exhaustive documentation of *Diablo 1* combat, drop tables, monster AI, and item mechanics underpins the training simulator.
+- **The *Diablo 1* Ironman community** — for defining and keeping alive the classic Solo Ironman ruleset that motivates this benchmark.
+- **Blizzard North / Blizzard Entertainment** — creators of *Diablo* (1996). Diablo1Bench distributes zero copyrighted game assets; users must supply their own legally obtained `DIABDAT.MPQ`.
+
