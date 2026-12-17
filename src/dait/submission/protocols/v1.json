@@ -1,0 +1,29 @@
+{
+  "protocol_version": "v1",
+  "status": "draft",
+  "description": "DAIT v1: self-reported real-DevilutionX runs on one fixed dungeon seed. The simulator is a training tool and is never scored.",
+  "scoring": {
+    "mode": "official",
+    "required_attempts": 5,
+    "rank_by": ["best_depth", "total_xp"],
+    "also_report": ["mean_depth", "mean_xp", "best_xp", "best_crowns"],
+    "allowed_statuses": ["DEATH", "VICTORY", "STALLED", "TIMEOUT", "ABORTED", "GATE_BLOCKED", "DISQUALIFIED"]
+  },
+  "classes": ["warrior", "rogue", "sorcerer"],
+  "tracks": ["llm", "expert"],
+  "seed": {
+    "policy": "pending",
+    "expected_seed_sha256": null
+  },
+  "allowed_harness_releases": {},
+  "allowed_diabdat_mpq_sha256": [],
+  "allowed_engine_binary_sha256": [],
+  "allowed_config_ini_sha256": [
+    "da7e1ccac2b85597085bc033e77b60c39712c29f28400a30d3c2c19f7795033b"
+  ],
+  "limits": {
+    "max_submission_bytes": 52428800,
+    "max_run_wall_seconds": 14400,
+    "require_telemetry": true
+  }
+}

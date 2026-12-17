@@ -1,0 +1,79 @@
+name: Validate submission
+
+# pull_request_target so fork PRs can be auto-merged. SAFE because we only ever run
+# trusted code from the base branch and treat the PR purely as data (JSON/gzip files
+# under submissions/). Any PR touching anything else is rejected.
+on:
+  pull_request_target:
+    paths: ["submissions/**"]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+
+      - name: Check the PR only adds new files under submissions/<protocol>/<date>/<folder>/
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" \
+            --jq '.[] | [.status, .filename] | @tsv' > changed.tsv
+          python - <<'PY'
+          import re, sys
+          pat = re.compile(r"^submissions/v\d+/\d{4}-\d{2}-\d{2}/[a-z0-9._-]+__[a-z0-9._-]+__[0-9a-f]{8}/"
+                           r"(manifest\.json|receipts\.json|result\.json|telemetry/[A-Za-z0-9_.-]+\.jsonl\.gz)$")
+          bad = []
+          dirs = set()
+          for line in open("changed.tsv"):
+              status, name = line.rstrip("\n").split("\t", 1)
+              if status != "added" or not pat.match(name):
+                  bad.append(f"{status} {name}")
+              else:
+                  dirs.add(name.rsplit("/", 1)[0] if "/telemetry/" not in name else name.split("/telemetry/")[0])
+          if bad:
+              print("Rejected: PR may only ADD files inside a new submission folder:\n  " + "\n  ".join(bad))
+              sys.exit(1)
+          open("dirs.txt", "w").write("\n".join(sorted(dirs)))
+          PY
+
+      - name: Fetch submission files as data
+        run: |
+          git fetch origin "pull/${{ github.event.pull_request.number }}/head:pr"
+          git checkout pr -- submissions/
+
+      - name: Validate
+        run: |
+          set -o pipefail
+          status=0
+          : > report.txt
+          while read -r d; do
+            dait submission validate "$d" --layout-root submissions | tee -a report.txt || status=1
+          done < dirs.txt
+          exit $status
+
+      - name: Comment result
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -s report.txt ]; then body="$(cat report.txt)"; else body="Rejected before validation (see workflow log)."; fi
+          gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} \
+            --body "$(printf '### DAIT submission check\n```\n%s\n```' "$body")"
+
+      - name: Auto-merge
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr merge ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --squash

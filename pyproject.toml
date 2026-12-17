@@ -39,6 +39,9 @@ dev = [
 [project.scripts]
 dait = "dait.cli:main"
 
+[tool.setuptools.package-data]
+"dait.submission" = ["protocols/*.json"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

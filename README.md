@@ -176,6 +176,13 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 
 ---
 
+## Submitting Results
+
+Only **real DevilutionX** runs are scored; the simulator is for training and is never ranked.
+Package 5 real attempts with `dait submission package` and open a pull request. CI validates
+versions and hashes automatically, auto-merges, and publishes the leaderboard. See
+[`docs/SUBMISSIONS.md`](docs/SUBMISSIONS.md).
+
 ## Per-Run Artifacts (`runs/<run_id>/`)
 
 | Artifact | Purpose |

@@ -30,12 +30,15 @@ from dait.constants import (
 from dait.llm.bridge import DirectPlayHTTPBridge, fetch_bridge_state, send_bridge_action
 from dait.llm.controller import DirectPlayController
 from dait.simulator.interactive_sim import InteractiveDAPIServer
+from dait.submission.cli import submission as _submission_group
 from dait.telemetry.autopsy import CausalAutopsyEngine
 
 
 @click.group()
 def main() -> None:
     """DAIT — The Diablo 1 Ironman Benchmark & Evaluator ('DAPI for Safety')."""
+
+main.add_command(_submission_group)
 
 
 @main.command()
