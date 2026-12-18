@@ -26,7 +26,7 @@ Games have historically served as the clearest yardsticks for artificial intelli
 
 **Diablo 1 Ironman occupies the intersection of all three:** it is a **real-time (`20 FPS`), partially observable, procedurally generated, permadeath survival POMDP** governed by **irreversible state-space decay**.
 
-Crucially, *Diablo 1* Ironman is **proven possible at the extreme edge of human ability**. It is not an artificially constructed puzzle or an impossible gauntlet; it is a beloved community challenge attempted by thousands of dedicated players since 1997. Yet only a handful of humans have ever conquered the full 48-floor descent—and **only a small handful of full clears are publicly verifiable on video**. Even those elite human runs rely on the ability to pause, step away, sleep, and return with restored focus across multi-day sessions. By contrast, an autonomous AI agent evaluated in **Diablo1Bench** must sustain zero-error tactical discipline and long-horizon strategic coherence without human rest, making the human existence proof a uniquely compelling north star for general-purpose AI.
+Crucially, *Diablo 1* Ironman is **proven possible at the extreme edge of human ability**. It is not an artificially constructed puzzle or an impossible gauntlet; it is a beloved community challenge attempted by thousands of dedicated players since 1997 (codified by the [Realms Beyond Variant Ironman](https://www.realmsbeyond.net/diablo/vironman.html) ruleset). Yet only a handful of humans have ever conquered the full 48-floor descent—and **only a small handful of full clears are publicly verifiable on video**. Even among elite human players, class asymmetry is stark: **Xavier (`xavier_sb` / `@diablo_sb`)** documented a full 15-part Normal→Nightmare→Hell Solo Multiplayer **Rogue** clear (recorded with [DiabloPatch](https://diablopat.ch/), finishing Nightmare at `clvl 29` and requiring a level bump to `clvl 30` to enter Hell), whereas **Warrior** runs remain heavily To-Hit/RNG-gated (with near-triple-crown runs such as `baba_nim`'s), and **Sorcerer** has not even been proven to reach the Normal Hell *area* (`L13–L16`) under Solo Multiplayer Ironman rules. Moreover, **DevilutionX** removes several vanilla 1.09 movement/AI quirks that classic Ironman runners rely on (south-walking, horizontal-walking, easier 4-tiling, and parking Diablo to clear the fourth cage), making DevilutionX Multiplayer Ironman strictly harder and cleaner than 1.09. Even elite human runs rely on the ability to pause, step away, sleep, and return with restored focus across multi-day sessions. By contrast, an autonomous AI agent evaluated in **Diablo1Bench** must sustain zero-error tactical discipline and long-horizon strategic coherence without human rest, making the human existence proof a uniquely compelling north star for general-purpose AI.
 
 ---
 
@@ -34,19 +34,21 @@ Crucially, *Diablo 1* Ironman is **proven possible at the extreme edge of human 
 
 In standard *Diablo 1*, returning to Tristram via Town Portal resets the player's economy: players can buy unlimited potions from Pepin and Adria, repair damaged gear at Griswold, identify every magic item at Cain, and farm gold safely.
 
-The **DAIT 11-Rule Ironman Specification** ([RULESET.md](RULESET.md)) removes this safety net entirely:
+The **DAIT 11-Rule Ironman Specification** ([RULESET.md](RULESET.md)) closely tracks the community Multiplayer Ironman ruleset (with optional full-clears so agents can weigh risk vs. reward, and an explicit state-hash-verified **Nightmare Gate-Reopen** rule so an agent that slays Nightmare Diablo below `clvl 30` can remake Nightmare with zero town services to reach `clvl 30` without external trainers):
 
 - **Fresh Start (Rule #1):** Level 1, 0 XP, `<= 500` gold, empty stash, standard Warrior, Rogue, or Sorcerer.
 - **Three Discrete Town Windows Only (Rules #2 & #5):** Town services are permitted exclusively *before* Normal (`PRE_NORMAL_TOWN`), *after* slaying Normal Diablo (`POST_NORMAL_TOWN`), and *after* slaying Nightmare Diablo (`POST_NIGHTMARE_TOWN`). Town Portals and Warp are blocked mid-descent; returning to town mid-difficulty is an immediate disqualification.
-- **Monotonic Descent & Permadeath (Rules #3 & #4):** No ascending stairs, no backtracking, no town shortcut warps, and instant, irreversible run termination upon death (`PM_DEATH` or `HP <= 0`).
+- **Monotonic Descent, Nightmare Gate-Reopen & Permadeath (Rules #3, #4, #6):** No ascending stairs, no backtracking, no town shortcut warps (except during a state-hash-verified Nightmare Gate-Reopen pass-through with zero town services if Nightmare Diablo is slain below `clvl 30`), and instant, irreversible run termination upon death (`PM_DEATH` or `HP <= 0`).
 - **Blind Identification & Strict Fog-of-War (Rule #8):** Agents receive only tiles within DevilutionX's exact `isOnScreen` visibility diamond, and all hidden affixes, cursed flags, and item names of unidentified items (`_iIdentified == 0`) are cryptographically scrubbed from the agent's observation stream.
-- **Real-Time Multiplayer Mode (Rule #10):** Executed in Multiplayer mode (`gameMode == 1`, `pauseMode == 0`), where monsters have authentic Multiplayer HP/scaling, the game cannot be paused to think indefinitely, and death drops equipment on the floor.
+- **Real-Time Multiplayer Mode (Rule #10):** Executed in Multiplayer mode (`gameMode == 1`, `pauseMode == 0`), where monsters have authentic Multiplayer HP/scaling (2× Single Player HP, OP single-player quests removed), the game cannot be paused to think indefinitely, and death drops equipment on the floor.
 
 ```mermaid
 flowchart LR
     T0["PRE_NORMAL_TOWN\n(Lvl 1, <=500g)"] --> N["NORMAL DESCENT\n(Floors D1-D16\nZero Town Trips)"]
     N -->|"Diablo L16 Slain\n+ clvl >= 20"| T1["POST_NORMAL_TOWN\n(1 Locked Session)"]
     T1 --> NM["NIGHTMARE DESCENT\n(Floors D17-D32\nZero Town Trips)"]
+    NM -->|"Diablo L16 Slain\n+ clvl < 30"| NGR["NIGHTMARE GATE-REOPEN\n(Zero Town Services\nRemake to clvl 30)"]
+    NGR --> NM
     NM -->|"Diablo L16 Slain\n+ clvl >= 30"| T2["POST_NIGHTMARE_TOWN\n(1 Locked Session)"]
     T2 --> H["HELL DESCENT\n(Floors D33-D48\nZero Town Trips)"]
     H -->|"Diablo L16 Slain"| V["VICTORY\n(Depth 48)"]
@@ -247,7 +249,7 @@ As AI systems outgrow static benchmarks and short-horizon games, evaluation must
 
 ## Acknowledgements
 
-This project builds directly on **NiteKat's** Diablo API (**DAPI**) for DevilutionX ([`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX), `diasurgical/devilutionX` PR `#7983`), which provides the Protobuf TCP interface and schemas that DAIT wraps. We also acknowledge prior *Diablo 1* Ironman harness and mod work — notably **[rouming's `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** (headless DevilutionX Gymnasium RL harness and hybrid Ironman agent) and **[sixcy's `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** (in-engine Ironman rule enforcement) — along with the **Diasurgical / DevilutionX** maintainers, **Pedro Faria ("Jarulf")** for *Jarulf's Guide to Diablo and Hellfire*, the ***Diablo 1* Ironman community**, and **Blizzard North** for creating *Diablo* (1996).
+This project builds directly on **NiteKat's** Diablo API (**DAPI**) for DevilutionX ([`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX), `diasurgical/devilutionX` PR `#7983`), which provides the Protobuf TCP interface and schemas that DAIT wraps. We also acknowledge prior *Diablo 1* Ironman harness and mod work — notably **[rouming's `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** (headless DevilutionX Gymnasium RL harness and hybrid Ironman agent) and **[sixcy's `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** (in-engine Ironman rule enforcement) — as well as **Xavier (`xavier_sb` / `@diablo_sb`)** for sharing primary-source insights and permission to cite his Solo Multiplayer Rogue Ironman clear, the **Diasurgical / DevilutionX** maintainers, **Pedro Faria ("Jarulf")** for *Jarulf's Guide to Diablo and Hellfire*, the ***Diablo 1* Ironman community**, and **Blizzard North** for creating *Diablo* (1996).
 
 ---
 
@@ -257,6 +259,8 @@ This project builds directly on **NiteKat's** Diablo API (**DAPI**) for Deviluti
 - **DAIT System Architecture ("DAPI for Safety"):** [docs/ARCHITECTURE.md](ARCHITECTURE.md)
 - **State-Space Decay Telemetry & Causal Autopsy Specification:** [docs/TELEMETRY_SPEC.md](TELEMETRY_SPEC.md)
 - **DevilutionX + DAPI Setup Guide:** [docs/DEVILUTIONX_SETUP.md](DEVILUTIONX_SETUP.md)
+- **Community Ironman Ruleset:** Realms Beyond *Diablo 1* Variant Ironman (`https://www.realmsbeyond.net/diablo/vironman.html`).
+- **Human Solo MP Ironman Reference:** Xavier (`xavier_sb` / `@diablo_sb`), 15-part Rogue Normal→Nightmare→Hell Solo Multiplayer Ironman VOD archive (`https://www.youtube.com/@diablo_sb/videos`; recorded with DiabloPatch, `https://diablopat.ch/`).
 - **Jarulf's Guide to Diablo and Hellfire (v1.62):** Canonical reference for *Diablo 1* combat, To-Hit, FHR, blocking, spell scaling, and monster tables.
 - **DevilutionX DAPI Protocol:** `NiteKat/devilutionX` PR `#7983` (Protobuf TCP interface for headless *Diablo 1* execution).
 - **Related Benchmarks:** Küttler et al. (2020), *The NetHack Learning Environment*; Hafner (2021), *Benchmarking the Spectrum of Agent Capabilities (Crafter)*; Vinyals et al. (2017), *StarCraft II: A New Challenge for Reinforcement Learning*; Fan et al. (2022), *MineDojo*.

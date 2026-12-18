@@ -223,6 +223,7 @@ class IronmanEnforcer:
         self.violations: list[RuleViolation] = []
         self.difficulty_gate_flags: list[str] = []
         self._flagged_gate_kills: set[int] = set()
+        self.nightmare_gate_reopens: int = 0
         self._last_repair_allowed: bool = resume_phase.is_town_window
         self._prev_durability_by_item_id: dict[int, int] = {}
 
@@ -1017,9 +1018,95 @@ class IronmanEnforcer:
             )
             return False
 
+        # Nightmare Gate-Reopen town pass-through (no town services allowed; enter L1/L5/L9/L13 to reach clvl 30)
+        if self.phase == IronmanPhase.NIGHTMARE_GATE_REOPEN_TOWN:
+            if diff == Difficulty.NIGHTMARE and lvl == 0:
+                ticks_in_win = self.town_window_ticks.get(self.phase, 0) + 1
+                self.town_window_ticks[self.phase] = ticks_in_win
+                if self.max_town_window_ticks is not None and ticks_in_win > self.max_town_window_ticks:
+                    out_violations.append(
+                        self._dq(
+                            2,
+                            "Restricted Town Services",
+                            frame_index,
+                            depth,
+                            (
+                                f"Town window '{self.phase.value}' exceeded tick cap "
+                                f"({ticks_in_win} > {self.max_town_window_ticks})"
+                            ),
+                        )
+                    )
+                return False
+            if diff == Difficulty.NIGHTMARE and lvl in {1, 5, 9, 13}:
+                self.phase = IronmanPhase.NIGHTMARE_DESCENT
+                self.max_level_in_difficulty = lvl
+                self.max_depth_overall = max(self.max_depth_overall, canonical_depth(diff, lvl))
+                return False
+            out_violations.append(
+                self._dq(
+                    4,
+                    "No Backtracking",
+                    frame_index,
+                    depth,
+                    (
+                        f"Illegal Nightmare Gate-Reopen dungeon entry: diff={diff}, currlevel={lvl} "
+                        "(must enter Nightmare L1, L5, L9, or L13)"
+                    ),
+                )
+            )
+            return False
+
         # Currently in a *_DESCENT phase
         if diff == self.current_difficulty:
             if lvl == 0:
+                # 3-Difficulty Ironman Nightmare Gate-Reopen exception:
+                # If Nightmare Diablo has been slain below clvl 30 (Hell Multiplayer entry gate),
+                # allow reopening Nightmare in a state-hash-verified session (no town services)
+                # to finish reaching clvl 30 without external trainers.
+                if (
+                    diff == Difficulty.NIGHTMARE
+                    and Difficulty.NIGHTMARE in self.diablo_killed_difficulties
+                    and (
+                        int(player._pLevel) < DIFFICULTY_MIN_LEVEL[Difficulty.HELL]
+                        or int(player._pExperience) < DIFFICULTY_MIN_XP[Difficulty.HELL]
+                    )
+                ):
+                    entry_hash = compute_character_state_hash(frame)
+                    expected_hash = self._expected_transition_state_hash or self._last_descent_state_hash
+                    if expected_hash is not None and entry_hash != expected_hash:
+                        out_violations.append(
+                            self._dq(
+                                5,
+                                "No Mid-Difficulty Town Visits",
+                                frame_index,
+                                depth,
+                                (
+                                    "CHARACTER_STATE_HASH_MISMATCH across Nightmare Gate-Reopen "
+                                    f"(expected {expected_hash[:12]}, got {entry_hash[:12]}); "
+                                    "off-ledger grinding or trainer editing detected"
+                                ),
+                            )
+                        )
+                        return False
+                    self.nightmare_gate_reopens += 1
+                    self.transition_hashes.append(
+                        {
+                            "from_difficulty": self.current_difficulty,
+                            "to_difficulty": diff,
+                            "town_window": IronmanPhase.NIGHTMARE_GATE_REOPEN_TOWN.value,
+                            "frame_index": frame_index,
+                            "state_hash": entry_hash,
+                            "nightmare_gate_reopen": self.nightmare_gate_reopens,
+                        }
+                    )
+                    self._expected_transition_state_hash = None
+                    self.last_character_state_hash = entry_hash
+                    self.max_level_in_difficulty = 0
+                    self.phase = IronmanPhase.NIGHTMARE_GATE_REOPEN_TOWN
+                    self.town_window_ticks[IronmanPhase.NIGHTMARE_GATE_REOPEN_TOWN] = 1
+                    self._recent_store_items.clear()
+                    return True
+
                 out_violations.append(
                     self._dq(
                         5,

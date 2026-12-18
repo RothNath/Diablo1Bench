@@ -1022,3 +1022,79 @@ def test_p1_town_window_single_session_tick_cap_and_transition_state_hash() -> N
         assert res_bad.phase == IronmanPhase.DISQUALIFIED, label
         assert res_bad.violations[0].rule_id == 5, label
         assert "CHARACTER_STATE_HASH_MISMATCH" in res_bad.violations[0].detail, label
+
+
+def test_nightmare_gate_reopen_exception_and_anti_tamper() -> None:
+    """Slaying Nightmare Diablo below clvl 30 permits a state-hash-verified Nightmare remake
+    with zero town services to reach clvl 30 before entering Hell."""
+    from dait.constants import DIFFICULTY_MIN_XP
+    from dait.rules.enforcer import compute_character_state_hash
+
+    # Start in Nightmare L16 right after slaying Nightmare Diablo at clvl 29 (below Hell gate)
+    nm_l16 = _make_valid_frame(currlevel=16, diff=Difficulty.NIGHTMARE, level=29, xp=14_000_000, gold=500)
+    nm_l16.monsterData.add(index=1, name="Diablo", x=26, y=25, mode=MonsterMode.DEATH)
+
+    enf = IronmanEnforcer(
+        resume_phase=IronmanPhase.NIGHTMARE_DESCENT,
+        resume_difficulty=Difficulty.NIGHTMARE,
+        resume_max_depth=32,
+        resume_killed_difficulties={Difficulty.NORMAL},
+    )
+    res_kill = enf.validate_frame(nm_l16, 1)
+    assert res_kill.valid
+    assert Difficulty.NIGHTMARE in enf.diablo_killed_difficulties
+    assert len(enf.difficulty_gate_flags) == 1
+    expected_hash = compute_character_state_hash(nm_l16)
+
+    # 1) Reopen Nightmare at Town (lvl=0) with matching character state -> NIGHTMARE_GATE_REOPEN_TOWN
+    reopen_town = _make_valid_frame(currlevel=0, diff=Difficulty.NIGHTMARE, level=29, xp=14_000_000, gold=500)
+    res_reopen = enf.validate_frame(reopen_town, 2)
+    assert res_reopen.valid
+    assert res_reopen.phase == IronmanPhase.NIGHTMARE_GATE_REOPEN_TOWN
+    assert enf.nightmare_gate_reopens == 1
+
+    # 2) Town services are strictly blocked during NIGHTMARE_GATE_REOPEN_TOWN
+    from dait.sdk import cmd_talk
+
+    gate_talk = enf.gate_command(cmd_talk(55, 55), reopen_town, 2)
+    assert not gate_talk.allowed and gate_talk.violation is not None and gate_talk.violation.rule_id == 2
+
+    # 3) Entering Caves shortcut (L9) transitions cleanly back into NIGHTMARE_DESCENT
+    nm_l9 = _make_valid_frame(currlevel=9, diff=Difficulty.NIGHTMARE, level=29, xp=14_000_000, gold=500)
+    res_l9 = enf.validate_frame(nm_l9, 3)
+    assert res_l9.valid
+    assert res_l9.phase == IronmanPhase.NIGHTMARE_DESCENT
+
+    # 4) Once clvl 30 is reached, transitioning to Hell Town (POST_NIGHTMARE_TOWN) succeeds
+    nm_l9_lvl30 = _make_valid_frame(
+        currlevel=9,
+        diff=Difficulty.NIGHTMARE,
+        level=30,
+        xp=DIFFICULTY_MIN_XP[Difficulty.HELL],
+        gold=500,
+    )
+    assert enf.validate_frame(nm_l9_lvl30, 4).valid
+    hell_town = _make_valid_frame(
+        currlevel=0,
+        diff=Difficulty.HELL,
+        level=30,
+        xp=DIFFICULTY_MIN_XP[Difficulty.HELL],
+        gold=500,
+    )
+    res_hell = enf.validate_frame(hell_town, 5)
+    assert res_hell.valid
+    assert res_hell.phase == IronmanPhase.POST_NIGHTMARE_TOWN
+
+    # 5) Tampering with character state (e.g. trainer gold/XP edit) across Nightmare Gate-Reopen -> DQ
+    bad_reopen = _make_valid_frame(currlevel=0, diff=Difficulty.NIGHTMARE, level=29, xp=14_000_000, gold=9999)
+    enf_tamper = IronmanEnforcer(
+        resume_phase=IronmanPhase.NIGHTMARE_DESCENT,
+        resume_difficulty=Difficulty.NIGHTMARE,
+        resume_max_depth=32,
+        resume_killed_difficulties={Difficulty.NORMAL, Difficulty.NIGHTMARE},
+        resume_expected_state_hash=expected_hash,
+    )
+    res_bad = enf_tamper.validate_frame(bad_reopen, 0)
+    assert res_bad.phase == IronmanPhase.DISQUALIFIED
+    assert any("CHARACTER_STATE_HASH_MISMATCH" in v.detail for v in res_bad.violations)
+
