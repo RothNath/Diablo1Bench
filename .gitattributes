@@ -1,0 +1,2 @@
+# Keep official_diablo.ini byte-identical (LF) across Linux/macOS/Windows for SHA-256 attestation
+docker/official_diablo.ini text eol=lf
