@@ -232,11 +232,15 @@ dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_b
 
 ## TODO / Roadmap
 
-- [x] **Finalize submission protocol v1:** pinned retail `DIABDAT.MPQ`, `official_diablo.ini`, and official prebuilt Linux/Windows `engine-v1-dapi` hashes in `src/dait/submission/protocols/v1.json`, registered harness `0.1.0`, set `status` to `final`, enabled GitHub Pages + PR auto-merge, and published the first baseline entry.
-- [ ] **Multi-Model Track A Benchmark Suite:** Automated harness to benchmark frontier LLMs head-to-head on Track A (`dait play-llm`) across both the DevilutionX-parity simulator and live DevilutionX + DAPI.
+- [x] **Protocol v1 Launch & Automated Leaderboard:** Pinned retail `DIABDAT.MPQ`, `official_diablo.ini`, and prebuilt Linux/Windows `engine-v1-dapi` hashes in `src/dait/submission/protocols/v1.json`, set `status` to `final`, enabled GitHub Actions PR auto-validation/auto-merge + dual-track GitHub Pages leaderboard, and published the first verified Track B Warrior baseline.
+- [x] **Simulator Realism & Speed Upgrade + Test Cleanup:** Single-mode realistic simulator (~35–70× real-time/worker) with 16-room procedural floors, Jarulf Ch. 3/5 loot & monster AI, ray-blocked projectiles, traps/barrels/shrines, and a clean 93-test `pytest` suite.
+- [x] **Track A Ergonomics & Chess-Clock Enforcement (`v0.2.0`–`v0.3.0`):** Per-track attempt counts (`3` LLM / `5` Expert), interruptible primitive `batch` action queuing (aborts on damage/new monster/floor change), and a Track A chess-clock think bank (`20 min` base + `10 min/new floor`, `5 min` stall watchdog).
+- [x] **Official Enforcer Nightmare Gate-Reopen (`v0.4.0`):** Added state-hash-verified Nightmare remake pass-through (`NIGHTMARE_GATE_REOPEN_TOWN`, zero town services) when Nightmare Diablo is slain below `clvl 30`, matching the simulator and documented in `docs/WHITEPAPER.md`.
+- [ ] **First Verified Track A (Direct LLM) Baseline:** Publish a 3-attempt live DevilutionX + DAPI Track A baseline submission using `batch` actions and the `v0.4.0` chess clock.
+- [ ] **Reference Track A Direct API Runner & Multi-Model Suite:** Lightweight zero-heuristic API runner (sliding window + LLM scratchpad + `batch`) to benchmark frontier LLMs head-to-head on Track A.
+- [ ] **DAPI Audio Feedback Support (future protocol):** Adopt per-frame `(sfx_id, volume, pan)` cues once available in upstream DevilutionX + DAPI.
 - [ ] **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.
-- [x] **Test Suite Cleanup:** Trimmed obsolete single-seed/legacy tests and guarded optional `ffmpeg`/`Xvfb` tests in `tests/test_capture_ring_buffer.py` so `pytest` passes cleanly everywhere.
-- [ ] **Live DevilutionX Track A Re-Test:** Validate the door `operate`, belt-scroll casting, and `move --force` hit-recovery fixes on a fresh live DevilutionX run.
+- [ ] **Protocol v2 (Maintainer-Run Evaluation):** Automated server-side evaluation on submitted agents if the benchmark gains traction.
 
 ---
 
