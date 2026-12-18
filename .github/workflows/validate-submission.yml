@@ -45,7 +45,10 @@ jobs:
           if bad:
               print("Rejected: PR may only ADD files inside a new submission folder:\n  " + "\n  ".join(bad))
               sys.exit(1)
-          open("dirs.txt", "w").write("\n".join(sorted(dirs)))
+          if not dirs:
+              print("Rejected: no submission files found.")
+              sys.exit(1)
+          open("dirs.txt", "w").write("\n".join(sorted(dirs)) + "\n")
           PY
 
       - name: Fetch submission files as data
@@ -58,7 +61,8 @@ jobs:
           set -o pipefail
           status=0
           : > report.txt
-          while read -r d; do
+          while IFS= read -r d || [ -n "$d" ]; do
+            [ -n "$d" ] || continue
             dait submission validate "$d" --layout-root submissions | tee -a report.txt || status=1
           done < dirs.txt
           exit $status
