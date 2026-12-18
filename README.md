@@ -1,6 +1,6 @@
 # Diablo1Bench (DAIT) — The Diablo 1 Ironman Evaluator
 
-> **"DAPI for Safety"**: An authoritative, closed-loop AI Evaluation Harness for **Long-Horizon Credit Assignment**, **Irreversible State-Space Decay**, and **Stochastic Planning Under Extreme Scarcity**, built over the **DevilutionX + DAPI** protocol.
+> **An AI benchmark built on real *Diablo 1* Solo Ironman** — 48 procedural dungeon floors across Normal, Nightmare, and Hell with permadeath, no backtracking, and no mid-difficulty town trips, evaluated through a rule-enforcing proxy over **DevilutionX + DAPI**.
 >
 > **[Live Leaderboard (Protocol v1)](https://rothnath.github.io/Diablo1Bench/)** · **[Prebuilt DevilutionX + DAPI Binaries (`engine-v1-dapi`)](https://github.com/RothNath/Diablo1Bench/releases/tag/engine-v1-dapi)** · **[Submission Guide](docs/SUBMISSIONS.md)**
 
@@ -12,7 +12,7 @@ Diablo 1 Ironman is a beloved, long-running community challenge and a popular wa
 
 - **Epsilon-Budgeting & State-Space Decay:** With Town repairs and vendors restricted to three discrete checkpoints (`Pre-Normal`, `Post-Normal`, `Post-Nightmare`), weapon durability, Healing Potions, and Scrolls of Identify behave like a finite **differential privacy epsilon budget** across each 16-floor descent.
 - **Long-Horizon Credit Assignment ("The 15-Hour Echo"):** Tanking skeletons in an open room on Level 3 to burn 4 Healing Potions or trading hits with *Black Death* zombies on Level 4 (`-1` permanent MaxHP per hit) causes terminal failure on Level 14 against Blood Knights.
-- **The Evaluator Wrapper ("DAPI for Safety"):** Instead of building another game-playing bot, **DAIT** wraps DevilutionX's Protobuf DAPI server in a strict, process-isolated evaluator proxy that enforces all 11 Ironman rules, seals real Fog-of-War information leaks in upstream DAPI, records irreversible state-space decay telemetry, computes counterfactual Credit Assignment autopsies, and commits every run to a tamper-evident SHA-256 ledger.
+- **Authoritative Rule-Enforcing Proxy:** Instead of trusting the agent or modifying game rules client-side, **DAIT** sits between the AI agent and DevilutionX's Protobuf DAPI server — enforcing all 11 Ironman rules, stripping Fog-of-War and unidentified-item leaks, recording resource-decay telemetry and post-mortem autopsies, and sealing every run in a tamper-evident SHA-256 ledger.
 
 ---
 
