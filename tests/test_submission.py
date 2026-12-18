@@ -149,3 +149,43 @@ def test_score_is_depth_then_total_xp_and_llm_needs_model(tmp_path: Path) -> Non
     m["track"], m["model"] = "llm", ""
     (out / "manifest.json").write_text(json.dumps(m))
     assert any("name the model" in e for e in validate_submission(out, spec).errors)
+
+
+def test_board_splits_llm_and_expert_tracks(tmp_path: Path) -> None:
+    spec = _spec()
+    sub_root = tmp_path / "submissions"
+
+    # Expert submission (depths 3, 5, 4 -> best L5)
+    _package(tmp_path, spec)
+
+    # LLM submission in its own ledger (depths 2, 3, 2 -> best L3)
+    llm_db = tmp_path / "llm.sqlite"
+    store = LedgerStore(llm_db)
+    for i, depth in enumerate((2, 3, 2)):
+        rec = store.commit_run_start(
+            agent_id="llm-agent", agent_version="1.0", hero_class="Warrior", mode="official",
+            track="llm", engine_binary_sha256=ENG, diabdat_mpq_sha256=MPQ, config_ini_sha256=INI,
+        )
+        tel = tmp_path / f"llm_t{i}.jsonl"
+        tel.write_text(
+            json.dumps({"tick": 1, "depth": depth, "event_type": "FLOOR_ENTERED"}) + "\n"
+            + json.dumps({"tick": 9, "depth": depth, "event_type": "RUN_TERMINATED"}) + "\n"
+        )
+        store.finalize_run(
+            run_id=rec.run_id, status="DEATH", max_depth=depth, final_xp=100 * depth,
+            ironman_clear=False, telemetry_path=tel,
+        )
+    package_submission(
+        ledger_path=llm_db, out_root=sub_root, spec=spec,
+        team="lab", agent_id="llm-agent", hero_class="warrior",
+        track="llm", model="frontier-llm-1", today="2026-12-16",
+    )
+
+    data = write_board(sub_root, spec, tmp_path / "site")
+    assert len(data["tracks"]["llm"]) == 1 and data["tracks"]["llm"][0]["rank"] == 1
+    assert len(data["tracks"]["expert"]) == 1 and data["tracks"]["expert"][0]["rank"] == 1
+    page = (tmp_path / "site" / "index.html").read_text()
+    assert "Track A — AI Agents (Direct LLM)" in page
+    assert "Track B — Expert Systems" in page
+    assert "frontier-llm-1" in page
+
