@@ -76,7 +76,7 @@ def _render(data: dict, spec: ProtocolSpec) -> str:
         for x in data["entries"]
     )
     draft = (
-        "<p><b>Protocol is in draft:</b> version/seed pinning is not fully enforced yet.</p>"
+        "<p><b>Official v1 submissions open January 1, 2027.</b> Protocol is currently in pre-launch draft while final retail MPQ/engine hashes are pinned.</p>"
         if spec.status != "final"
         else ""
     )

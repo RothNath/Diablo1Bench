@@ -1,5 +1,9 @@
 # Submitting Results (Protocol v1)
 
+> **Official v1 submissions open January 1, 2027.** Protocol v1 is currently in pre-launch draft
+> while final retail MPQ and engine hashes are pinned. You can start training on the simulator and
+> testing your real DevilutionX + DAPI setup now.
+>
 > **Only real DevilutionX runs are scored.** The simulator is a fast, realistic *training and
 > development* environment. Sim results are never accepted, packaged, or ranked.
 
@@ -16,7 +20,7 @@ auto-merged and published to the leaderboard.
    **fresh, dedicated ledger** for the submission (one agent + class per ledger).
 3. Complete exactly **5 attempts** (`required_attempts`). All attempts count, including deaths and
    aborts; the score is the **best max depth (L1–L48)**, ties broken by **total XP across the 5 attempts**; mean depth/XP are reported alongside. Retail `DIABDAT.MPQ` only (no shareware). Each attempt uses a hardware-random dungeon seed.
-4. `dait submission package --ledger dait_ledger.sqlite --team <team> --agent-id <agent> --class rogue --model <model name> [--team <company or name>] [--code-url ...]`
+4. `dait submission package --ledger dait_ledger.sqlite --agent-id <agent> --class rogue --model <model name> [--team <company or name>] [--code-url ...]`
 5. Open a pull request adding the generated folder. The bot validates it and merges it (or
    comments with what to fix).
 

@@ -178,6 +178,8 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 
 ## Submitting Results
 
+> **Official v1 submissions open January 1, 2027.** Protocol v1 is currently in pre-launch draft while final retail MPQ/engine hashes are pinned — you can start training on the simulator and testing your DevilutionX + DAPI setup now.
+>
 > Only **real DevilutionX** runs are scored. The simulator is a fast training/development
 > environment and is never ranked. Results are self-reported and validated automatically.
 
