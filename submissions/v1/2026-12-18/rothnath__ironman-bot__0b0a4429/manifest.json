@@ -1,0 +1,27 @@
+{
+  "agent_id": "ironman-bot",
+  "agent_version": "0.2.0",
+  "code_url": "",
+  "config_ini_sha256": "ff8f52f8ff399f4c8b273c7fd2742fe53dca1294ef8a1d5aee6b94cf37e0e406",
+  "contact": "",
+  "diabdat_mpq_sha256": "63fb47d9c76484024c7640d90ab6b7ec5e13f567a7e1a917b6c03a6631d3f2b0",
+  "engine_binary_sha256": "db1ee1cbf89be451fa9b538c00dbfa189b263ee20d760c2e495c2ea46122998c",
+  "engine_version": "DevilutionX",
+  "harness_sha256": "7ae268bd4fe94cbf871711f53a5fe13e170545cc9b2cc370b418671137e9be40",
+  "harness_version": "0.1.0",
+  "hero_class": "warrior",
+  "model": "",
+  "protocol_version": "v1",
+  "run_ids": [
+    "run-6b10e88ba1fc",
+    "run-b1c2cd0d0b94",
+    "run-20a2ef4f2786",
+    "run-30502bfdde9f",
+    "run-f7e27ed2b724"
+  ],
+  "schema_version": 1,
+  "seed_sha256": null,
+  "submitted_on": "2026-12-18",
+  "team": "rothnath",
+  "track": "expert"
+}
