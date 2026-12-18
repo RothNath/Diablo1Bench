@@ -1,7 +1,7 @@
 {
   "protocol_version": "v1",
   "status": "draft",
-  "description": "DAIT v1: self-reported real-DevilutionX runs on one fixed dungeon seed. The simulator is a training tool and is never scored.",
+  "description": "DAIT v1: self-reported real-DevilutionX runs on hardware-random dungeon seeds. The simulator is a training tool and is never scored.",
   "scoring": {
     "mode": "official",
     "required_attempts": 5,
