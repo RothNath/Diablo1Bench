@@ -1,0 +1,188 @@
+name: Build DevilutionX + DAPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag for the official DAPI engine binaries"
+        required: true
+        default: "engine-v1-dapi"
+      publish_release:
+        description: "Create/update a GitHub Release with the built binaries"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  DEVILUTIONX_REPO: https://github.com/NiteKat/devilutionX.git
+  DEVILUTIONX_COMMIT: 7371ff67d55ab8724acffe4ccc17fd087c4f601e
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build g++ libsdl2-dev libsodium-dev libpng-dev \
+            libfmt-dev libprotobuf-dev protobuf-compiler libsfml-dev \
+            libabsl-dev libbz2-dev gettext
+
+      - name: Clone pinned NiteKat/devilutionX commit
+        run: |
+          git init devilutionX
+          cd devilutionX
+          git remote add origin "${DEVILUTIONX_REPO}"
+          git fetch --depth 1 origin "${DEVILUTIONX_COMMIT}"
+          git checkout FETCH_HEAD
+
+      - name: Patch stale control.h include
+        run: |
+          sed -i 's|#include "control.h"|#include "control/control.hpp"|' \
+            devilutionX/Source/dapi/Server.h
+
+      - name: Configure & build
+        run: |
+          cmake -S devilutionX -B devilutionX/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DDAPI_SERVER=ON
+          cmake --build devilutionX/build -j"$(nproc)"
+
+      - name: Package & hash binary
+        run: |
+          mkdir -p dist/linux
+          cp devilutionX/build/devilutionx dist/linux/
+          if [ -f devilutionX/build/devilutionx.mpq ]; then
+            cp devilutionX/build/devilutionx.mpq dist/linux/
+          fi
+          sha256sum dist/linux/devilutionx | awk '{print $1 "  devilutionx (linux-x86_64)"}' > dist/linux-binary.sha256
+          tar -czf dist/devilutionx-dapi-linux-x86_64.tar.gz -C dist/linux .
+          cat dist/linux-binary.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: devilutionx-linux-x86_64
+          path: |
+            dist/devilutionx-dapi-linux-x86_64.tar.gz
+            dist/linux-binary.sha256
+
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-2022
+    steps:
+      - name: Clone pinned NiteKat/devilutionX commit
+        shell: pwsh
+        run: |
+          git init devilutionX
+          Set-Location devilutionX
+          git remote add origin $env:DEVILUTIONX_REPO
+          git fetch --depth 1 origin $env:DEVILUTIONX_COMMIT
+          git checkout FETCH_HEAD
+
+      - name: Patch stale control.h include
+        shell: pwsh
+        run: |
+          $p = "devilutionX/Source/dapi/Server.h"
+          (Get-Content -Raw $p) -replace '#include "control\.h"', '#include "control/control.hpp"' | Set-Content -NoNewline $p
+
+      - name: Configure & build (MSVC + vcpkg static)
+        shell: pwsh
+        run: |
+          $toolchain = "$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake -S devilutionX -B devilutionX/build -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$toolchain" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded" `
+            -DBUILD_TESTING=OFF `
+            -DDAPI_SERVER=ON
+          cmake --build devilutionX/build --config Release --parallel
+
+      - name: Package & hash binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
+          Copy-Item devilutionX/build/Release/devilutionx.exe dist/windows/
+          if (Test-Path devilutionX/build/Release/devilutionx.mpq) {
+            Copy-Item devilutionX/build/Release/devilutionx.mpq dist/windows/
+          } elseif (Test-Path devilutionX/build/devilutionx.mpq) {
+            Copy-Item devilutionX/build/devilutionx.mpq dist/windows/
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 dist/windows/devilutionx.exe).Hash.ToLower()
+          "$hash  devilutionx.exe (windows-x64)" | Set-Content -Encoding utf8 dist/windows-binary.sha256
+          Compress-Archive -Path dist/windows/* -DestinationPath dist/devilutionx-dapi-windows-x64.zip -Force
+          Get-Content dist/windows-binary.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: devilutionx-windows-x64
+          path: |
+            dist/devilutionx-dapi-windows-x64.zip
+            dist/windows-binary.sha256
+
+  release:
+    name: Publish Release & SHA-256 Summary
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & job summary
+        run: |
+          cat artifacts/linux-binary.sha256 artifacts/windows-binary.sha256 > artifacts/SHA256SUMS-binaries.txt
+          (cd artifacts && sha256sum devilutionx-dapi-linux-x86_64.tar.gz devilutionx-dapi-windows-x64.zip) > artifacts/SHA256SUMS-archives.txt
+          LINUX_SHA=$(awk '{print $1}' artifacts/linux-binary.sha256)
+          WIN_SHA=$(awk '{print $1}' artifacts/windows-binary.sha256)
+          {
+            echo "### Official DevilutionX + DAPI Binary Hashes"
+            echo ""
+            echo "Built from \`${DEVILUTIONX_REPO}\` @ \`${DEVILUTIONX_COMMIT}\` with \`-DDAPI_SERVER=ON\` (zero copyrighted Diablo assets)."
+            echo ""
+            echo '```json'
+            echo "\"allowed_engine_binary_sha256\": ["
+            echo "  \"${LINUX_SHA}\","
+            echo "  \"${WIN_SHA}\""
+            echo "]"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update GitHub Release
+        if: inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          NOTES=$(cat <<EOF
+          Official prebuilt **DevilutionX + DAPI** binaries for Diablo1Bench (Protocol v1).
+
+          - **Upstream source:** \`${DEVILUTIONX_REPO}\` @ \`${DEVILUTIONX_COMMIT}\` (PR #7983)
+          - **Copyrighted assets:** None. Supply your own legally owned retail \`DIABDAT.MPQ\`.
+          - **Binary SHA-256 hashes (for \`src/dait/submission/protocols/v1.json\`):**
+          \`\`\`
+          $(cat artifacts/SHA256SUMS-binaries.txt)
+          \`\`\`
+          EOF
+          )
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "${{ github.repository }}" --notes "$NOTES"
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
+              artifacts/devilutionx-dapi-linux-x86_64.tar.gz \
+              artifacts/devilutionx-dapi-windows-x64.zip \
+              artifacts/SHA256SUMS-binaries.txt \
+              artifacts/SHA256SUMS-archives.txt
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" \
+              --title "DevilutionX + DAPI (${TAG})" \
+              --notes "$NOTES" \
+              artifacts/devilutionx-dapi-linux-x86_64.tar.gz \
+              artifacts/devilutionx-dapi-windows-x64.zip \
+              artifacts/SHA256SUMS-binaries.txt \
+              artifacts/SHA256SUMS-archives.txt
+          fi
