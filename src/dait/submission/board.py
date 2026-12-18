@@ -208,8 +208,8 @@ def _render(data: dict, spec: ProtocolSpec) -> str:
 
   <div class="rules">
     <span class="pill">Score: Best Max Depth (L1–L48)</span>
-    <span class="pill">Tie-breaker: Total XP (5 attempts)</span>
-    <span class="pill">5 consecutive attempts</span>
+    <span class="pill">Tie-breaker: Total XP</span>
+    <span class="pill">Attempts: 3 (LLM) / 5 (Expert)</span>
     <span class="pill">Hardware-random seeds</span>
     <span class="pill">Retail DIABDAT.MPQ only</span>
   </div>

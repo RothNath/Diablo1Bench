@@ -22,6 +22,7 @@ MPQ, ENG, INI = "b" * 64, "c" * 64, "d" * 64
 def _spec(**over):
     spec = load_protocol("v1")
     spec.scoring.required_attempts = 3
+    spec.scoring.required_attempts_by_track = {}
     spec.allowed_harness_releases = {dait.__version__: HarnessRelease(harness_sha256=compute_harness_sha256())}
     spec.allowed_diabdat_mpq_sha256 = [MPQ]
     spec.allowed_engine_binary_sha256 = [ENG]
@@ -188,4 +189,15 @@ def test_board_splits_llm_and_expert_tracks(tmp_path: Path) -> None:
     assert "Track A — AI Agents (Direct LLM)" in page
     assert "Track B — Expert Systems" in page
     assert "frontier-llm-1" in page
+
+
+def test_per_track_attempts_and_wall_time_limits() -> None:
+    spec = load_protocol("v1")
+    assert spec.required_attempts_for("llm") == 3
+    assert spec.required_attempts_for("expert") == 5
+    assert spec.max_run_wall_seconds_for("llm") == 43200.0
+    assert spec.max_run_wall_seconds_for("expert") == 14400.0
+    assert "0.1.0" in spec.allowed_harness_releases
+    assert dait.__version__ in spec.allowed_harness_releases
+
 

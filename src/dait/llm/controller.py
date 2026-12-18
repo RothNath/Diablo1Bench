@@ -203,7 +203,7 @@ class DirectPlayController:
         return self._format_response(events)
 
     async def execute_action(self, action: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Execute a single primitive action and return the updated observation."""
+        """Execute a single primitive action (or interruptible `batch`) and return the updated observation."""
         async with self._lock:
             p_dict = dict(params or {})
             act = str(action).strip().lower().replace("_", "-")
@@ -213,91 +213,149 @@ class DirectPlayController:
                 return self._format_response(["Session already ended"])
 
             self.turn += 1
-            events: list[str] = []
-
-            if act == "move":
-                events = await self._act_move(
-                    int(p_dict["x"]),
-                    int(p_dict["y"]),
-                    ticks=int(p_dict.get("ticks", 120)),
-                    force=bool(p_dict.get("force", False)),
-                )
-            elif act == "attack":
-                events = await self._act_attack(
-                    int(p_dict["idx"]),
-                    ticks=int(p_dict.get("ticks", 100)),
-                    stop_hp_pct=float(p_dict.get("stop_hp_pct", 0.35)),
-                )
-            elif act == "attack-xy":
-                await self._step([cmd_attack_xy(int(p_dict["x"]), int(p_dict["y"]))])
-                events.append(f"Attacked tile ({int(p_dict['x'])},{int(p_dict['y'])})")
-            elif act == "cast-monster":
-                spell_id = _resolve_spell_id(p_dict["spell"])
-                stype = int(p_dict.get("spell_type", SpellType.SPELL))
-                await self._step([cmd_set_spell(spell_id, stype)])
-                await self._step([cmd_cast_monster(int(p_dict["idx"]))])
-                events.append(f"Cast spell={spell_id} on monster idx={int(p_dict['idx'])}")
-            elif act == "cast-xy":
-                spell_id = _resolve_spell_id(p_dict["spell"])
-                stype = int(p_dict.get("spell_type", SpellType.SPELL))
-                await self._step([cmd_set_spell(spell_id, stype)])
-                await self._step([cmd_cast_xy(int(p_dict["x"]), int(p_dict["y"]))])
-                events.append(f"Cast spell={spell_id} at ({int(p_dict['x'])},{int(p_dict['y'])})")
-            elif act == "operate":
-                events = await self._act_operate(int(p_dict["obj_idx"]), ticks=int(p_dict.get("ticks", 45)))
-            elif act == "get":
-                events = await self._act_get(int(p_dict["item_id"]), ticks=int(p_dict.get("ticks", 45)))
-            elif act == "use-belt":
-                events = await self._act_use_belt(int(p_dict["slot"]))
-            elif act == "use-item":
-                events = await self._act_use_item(int(p_dict["item_id"]))
-            elif act == "equip":
-                events = await self._act_equip(int(p_dict["item_id"]), str(p_dict["slot"]))
-            elif act == "drop":
-                events = await self._act_drop(int(p_dict["item_id"]))
-            elif act == "identify":
-                events = await self._act_identify(int(p_dict["item_id"]))
-            elif act == "repair":
-                events = await self._act_repair(int(p_dict["item_id"]))
-            elif act == "recharge":
-                events = await self._act_recharge(int(p_dict["item_id"]))
-            elif act == "stat":
-                which = str(p_dict["which"]).strip().lower()
-                count = max(1, int(p_dict.get("count", 1)))
-                if which not in STAT_MAP:
-                    raise ValueError(f"Unknown stat {which!r}; expected str|mag|dex|vit")
-                for _ in range(count):
-                    await self._step([cmd_increase_stat(STAT_MAP[which])])
-                events.append(f"Allocated +{count} {which.upper()}")
-            elif act == "talk":
-                await self._step([cmd_talk(int(p_dict["x"]), int(p_dict["y"]))])
-                events.append(f"Talked to NPC at ({int(p_dict['x'])},{int(p_dict['y'])})")
-            elif act == "store-option":
-                opt = int(p_dict["option"])
-                await self._step([cmd_select_store_option(opt)])
-                events.append(f"Selected store option {opt}")
-            elif act == "buy":
-                iid = int(p_dict["item_id"])
-                await self._step([cmd_buy_item(iid)])
-                events.append(f"Bought item {iid}")
-            elif act == "sell":
-                iid = int(p_dict["item_id"])
-                await self._step([cmd_sell_item(iid)])
-                events.append(f"Sold item {iid}")
-            elif act == "town-repair":
-                iid = int(p_dict["item_id"])
-                await self._step([cmd_repair_item(iid)])
-                events.append(f"Town-repaired item {iid}")
-            elif act == "wait":
-                events = await self._act_wait(ticks=int(p_dict.get("ticks", 10)))
-            elif act == "quit":
-                await self._step([cmd_quit()])
-                self.done = True
-                events.append("Sent quit command")
+            if act == "batch":
+                events = await self._act_batch(p_dict)
             else:
-                raise ValueError(f"Unknown action {action!r}")
+                events = await self._dispatch_single(act, p_dict)
 
             return self._format_response(events)
+
+    async def _act_batch(self, p_dict: dict[str, Any]) -> list[str]:
+        """Execute a short queue of primitive actions, aborting immediately on danger or floor change."""
+        actions = p_dict.get("actions")
+        if not isinstance(actions, list) or not actions:
+            raise ValueError("batch requires a non-empty 'actions' list")
+        if len(actions) > 10:
+            raise ValueError(f"batch allows at most 10 primitive actions per turn, got {len(actions)}")
+        ignore_new_monsters = bool(p_dict.get("ignore_new_monsters", False))
+        events: list[str] = []
+
+        for idx, item in enumerate(actions, 1):
+            if self.done or self.frame is None:
+                break
+            if not isinstance(item, dict) or not str(item.get("action", "")).strip():
+                raise ValueError(f"batch step {idx}: each entry must be a dict with an 'action' key")
+            sub_act = str(item["action"]).strip().lower().replace("_", "-")
+            if sub_act in {"batch", "status"}:
+                raise ValueError(f"batch step {idx}: {sub_act!r} is not allowed inside a batch")
+            sub_params = (
+                dict(item["params"])
+                if isinstance(item.get("params"), dict)
+                else {k: v for k, v in item.items() if k != "action"}
+            )
+
+            p0 = get_local_player(self.frame)
+            lvl0 = int(self.frame.currlevel)
+            hp0 = raw_to_display_hp(p0._pHitPoints) if p0 is not None else 0
+            seen0 = {int(m.index) for m in self.frame.monsterData if m.mode != MonsterMode.DEATH}
+
+            step_events = await self._dispatch_single(sub_act, sub_params)
+            events.extend(step_events)
+
+            if self.done or self.frame is None:
+                break
+            if idx < len(actions):
+                p1 = get_local_player(self.frame)
+                lvl1 = int(self.frame.currlevel)
+                hp1 = raw_to_display_hp(p1._pHitPoints) if p1 is not None else 0
+                seen1 = {int(m.index) for m in self.frame.monsterData if m.mode != MonsterMode.DEATH}
+                if lvl1 != lvl0:
+                    events.append(f"Batch interrupted after step {idx}/{len(actions)}: floor changed ({lvl0}->{lvl1})")
+                    break
+                if hp1 < hp0:
+                    events.append(f"Batch interrupted after step {idx}/{len(actions)}: took damage ({hp0}->{hp1})")
+                    break
+                new_monsters = sorted(seen1 - seen0)
+                if new_monsters and not ignore_new_monsters:
+                    events.append(f"Batch interrupted after step {idx}/{len(actions)}: new monster(s) spotted {new_monsters}")
+                    break
+
+        return events
+
+    async def _dispatch_single(self, act: str, p_dict: dict[str, Any]) -> list[str]:
+        events: list[str] = []
+        if act == "move":
+            events = await self._act_move(
+                int(p_dict["x"]),
+                int(p_dict["y"]),
+                ticks=int(p_dict.get("ticks", 120)),
+                force=bool(p_dict.get("force", False)),
+            )
+        elif act == "attack":
+            events = await self._act_attack(
+                int(p_dict["idx"]),
+                ticks=int(p_dict.get("ticks", 100)),
+                stop_hp_pct=float(p_dict.get("stop_hp_pct", 0.35)),
+            )
+        elif act == "attack-xy":
+            await self._step([cmd_attack_xy(int(p_dict["x"]), int(p_dict["y"]))])
+            events.append(f"Attacked tile ({int(p_dict['x'])},{int(p_dict['y'])})")
+        elif act == "cast-monster":
+            spell_id = _resolve_spell_id(p_dict["spell"])
+            stype = int(p_dict.get("spell_type", SpellType.SPELL))
+            await self._step([cmd_set_spell(spell_id, stype)])
+            await self._step([cmd_cast_monster(int(p_dict["idx"]))])
+            events.append(f"Cast spell={spell_id} on monster idx={int(p_dict['idx'])}")
+        elif act == "cast-xy":
+            spell_id = _resolve_spell_id(p_dict["spell"])
+            stype = int(p_dict.get("spell_type", SpellType.SPELL))
+            await self._step([cmd_set_spell(spell_id, stype)])
+            await self._step([cmd_cast_xy(int(p_dict["x"]), int(p_dict["y"]))])
+            events.append(f"Cast spell={spell_id} at ({int(p_dict['x'])},{int(p_dict['y'])})")
+        elif act == "operate":
+            events = await self._act_operate(int(p_dict["obj_idx"]), ticks=int(p_dict.get("ticks", 45)))
+        elif act == "get":
+            events = await self._act_get(int(p_dict["item_id"]), ticks=int(p_dict.get("ticks", 45)))
+        elif act == "use-belt":
+            events = await self._act_use_belt(int(p_dict["slot"]))
+        elif act == "use-item":
+            events = await self._act_use_item(int(p_dict["item_id"]))
+        elif act == "equip":
+            events = await self._act_equip(int(p_dict["item_id"]), str(p_dict["slot"]))
+        elif act == "drop":
+            events = await self._act_drop(int(p_dict["item_id"]))
+        elif act == "identify":
+            events = await self._act_identify(int(p_dict["item_id"]))
+        elif act == "repair":
+            events = await self._act_repair(int(p_dict["item_id"]))
+        elif act == "recharge":
+            events = await self._act_recharge(int(p_dict["item_id"]))
+        elif act == "stat":
+            which = str(p_dict["which"]).strip().lower()
+            count = max(1, int(p_dict.get("count", 1)))
+            if which not in STAT_MAP:
+                raise ValueError(f"Unknown stat {which!r}; expected str|mag|dex|vit")
+            for _ in range(count):
+                await self._step([cmd_increase_stat(STAT_MAP[which])])
+            events.append(f"Allocated +{count} {which.upper()}")
+        elif act == "talk":
+            await self._step([cmd_talk(int(p_dict["x"]), int(p_dict["y"]))])
+            events.append(f"Talked to NPC at ({int(p_dict['x'])},{int(p_dict['y'])})")
+        elif act == "store-option":
+            opt = int(p_dict["option"])
+            await self._step([cmd_select_store_option(opt)])
+            events.append(f"Selected store option {opt}")
+        elif act == "buy":
+            iid = int(p_dict["item_id"])
+            await self._step([cmd_buy_item(iid)])
+            events.append(f"Bought item {iid}")
+        elif act == "sell":
+            iid = int(p_dict["item_id"])
+            await self._step([cmd_sell_item(iid)])
+            events.append(f"Sold item {iid}")
+        elif act == "town-repair":
+            iid = int(p_dict["item_id"])
+            await self._step([cmd_repair_item(iid)])
+            events.append(f"Town-repaired item {iid}")
+        elif act == "wait":
+            events = await self._act_wait(ticks=int(p_dict.get("ticks", 10)))
+        elif act == "quit":
+            await self._step([cmd_quit()])
+            self.done = True
+            events.append("Sent quit command")
+        else:
+            raise ValueError(f"Unknown action {act!r}")
+        return events
 
     async def _act_move(self, tx: int, ty: int, *, ticks: int = 35, force: bool = False) -> list[str]:
         assert self.frame is not None

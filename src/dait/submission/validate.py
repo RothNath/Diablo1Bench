@@ -240,8 +240,10 @@ def validate_submission(
 
     # ---- receipts ----------------------------------------------------------
     sc = spec.scoring
-    if len(receipts) != sc.required_attempts:
-        err(f"need exactly {sc.required_attempts} attempts (no cherry-picking), got {len(receipts)}")
+    need_attempts = spec.required_attempts_for(track) if track else sc.required_attempts
+    max_wall_s = spec.max_run_wall_seconds_for(track) if track else spec.limits.max_run_wall_seconds
+    if len(receipts) != need_attempts:
+        err(f"need exactly {need_attempts} attempts (no cherry-picking), got {len(receipts)}")
     if [r.get("run_id") for r in receipts] != m.run_ids:
         err("manifest.run_ids must equal receipts order")
     prev_hash: str | None = None
@@ -296,8 +298,8 @@ def validate_submission(
             wall = (t1 - t0).total_seconds()
             if wall < 0:
                 err(f"{tag}: finalized before started")
-            elif wall > spec.limits.max_run_wall_seconds:
-                err(f"{tag}: wall time {wall:.0f}s exceeds {spec.limits.max_run_wall_seconds:.0f}s")
+            elif wall > max_wall_s:
+                err(f"{tag}: wall time {wall:.0f}s exceeds {max_wall_s:.0f}s")
             if prev_final is not None and t0 < prev_final:
                 err(f"{tag}: overlaps the previous attempt (runs must be sequential)")
             prev_final = t1

@@ -12,7 +12,8 @@ from pydantic import BaseModel, Field
 class ScoringSpec(BaseModel):
     mode: str = "official"
     required_attempts: int = 5
-    rank_by: list[str] = Field(default_factory=lambda: ["best_depth", "best_crowns", "best_xp"])
+    required_attempts_by_track: dict[str, int] = Field(default_factory=dict)
+    rank_by: list[str] = Field(default_factory=lambda: ["best_depth", "total_xp"])
     also_report: list[str] = Field(default_factory=lambda: ["mean_depth", "mean_xp"])
     allowed_statuses: list[str] = Field(default_factory=list)
 
@@ -29,6 +30,7 @@ class HarnessRelease(BaseModel):
 class LimitsSpec(BaseModel):
     max_submission_bytes: int = 50 * 1024 * 1024
     max_run_wall_seconds: float = 14400.0
+    max_run_wall_seconds_by_track: dict[str, float] = Field(default_factory=dict)
     require_telemetry: bool = True
 
 
@@ -45,6 +47,12 @@ class ProtocolSpec(BaseModel):
     allowed_engine_binary_sha256: list[str] = Field(default_factory=list)
     allowed_config_ini_sha256: list[str] = Field(default_factory=list)
     limits: LimitsSpec = Field(default_factory=LimitsSpec)
+
+    def required_attempts_for(self, track: str) -> int:
+        return int(self.scoring.required_attempts_by_track.get(track, self.scoring.required_attempts))
+
+    def max_run_wall_seconds_for(self, track: str) -> float:
+        return float(self.limits.max_run_wall_seconds_by_track.get(track, self.limits.max_run_wall_seconds))
 
 
 def protocol_path(version: str) -> Path:

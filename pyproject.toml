@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dait"
-version = "0.1.0"
+version = "0.2.0"
 description = "DAIT — The Diablo 1 Ironman Benchmark & Evaluator ('DAPI for Safety') for long-horizon credit assignment, state-space decay, and stochastic planning under extreme scarcity."
 readme = "README.md"
 license = "MIT"

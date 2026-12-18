@@ -185,9 +185,7 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 > Only **real DevilutionX** runs are scored. The simulator is a fast training/development
 > environment and is never ranked. Results are self-reported and validated automatically by CI.
 
-**Rules:** retail `DIABDAT.MPQ` only; exactly **5 consecutive attempts** per submission (deaths and stalls/aborts
-included); each attempt uses a hardware-random dungeon seed. **Score** = best max depth
-(L1–L48), ties broken by total XP across the 5 attempts; mean depth/XP are shown too.
+**Rules:** retail `DIABDAT.MPQ` only; **3 consecutive attempts** for Track A (Direct LLM, up to 12 hr wall/run) or **5 consecutive attempts** for Track B (Expert Systems, up to 4 hr wall/run), with deaths and stalls/aborts included; each attempt uses a hardware-random dungeon seed. **Score** = best max depth (L1–L48), ties broken by total XP across the attempts; mean depth/XP are shown too.
 
 **How to submit**
 
@@ -197,7 +195,7 @@ included); each attempt uses a hardware-random dungeon seed. **Score** = best ma
    (see [`docs/DEVILUTIONX_SETUP.md`](docs/DEVILUTIONX_SETUP.md)) and run through `dait proxy` /
    `dait play-llm` / `dait play-expert` with `--engine-binary`, `--diabdat-mpq`, and
    `--config-ini docker/official_diablo.ini`, using a **fresh ledger** (one agent + class).
-3. After 5 finished attempts, package them:
+3. After finishing the required attempts (3 for Track A LLM, 5 for Track B Expert), package them:
    ```bash
    dait submission package --ledger dait_ledger.sqlite --class rogue \
      --agent-id my-agent --model "model-name" [--team my-team] [--code-url URL]

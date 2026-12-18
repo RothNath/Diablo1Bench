@@ -46,7 +46,6 @@ def package_submission(
     All attempts must be consecutive ledger receipts, so failed runs cannot be dropped.
     """
     store = LedgerStore(ledger_path)
-    need = spec.scoring.required_attempts
     runs = [
         r
         for r in store.list_runs(mode=spec.scoring.mode)
@@ -55,8 +54,10 @@ def package_submission(
     ]
     receipts = [r for r in runs if hasattr(r, "receipt_seq")]
     receipts.sort(key=lambda r: r.receipt_seq)
+    effective_track = track if track is not None else (receipts[-1].track if receipts else "expert")
+    need = spec.required_attempts_for(effective_track)
     if len(receipts) < need:
-        raise PackageError(f"need {need} finalized official runs, ledger has {len(receipts)}")
+        raise PackageError(f"need {need} finalized official runs for track={effective_track!r}, ledger has {len(receipts)}")
     chosen = receipts[-need:]
     if [r.receipt_seq for r in chosen] != list(range(chosen[0].receipt_seq, chosen[0].receipt_seq + need)):
         raise PackageError(

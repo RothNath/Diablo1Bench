@@ -5,6 +5,10 @@
   "scoring": {
     "mode": "official",
     "required_attempts": 5,
+    "required_attempts_by_track": {
+      "llm": 3,
+      "expert": 5
+    },
     "rank_by": [
       "best_depth",
       "total_xp"
@@ -41,6 +45,9 @@
   "allowed_harness_releases": {
     "0.1.0": {
       "harness_sha256": "7ae268bd4fe94cbf871711f53a5fe13e170545cc9b2cc370b418671137e9be40"
+    },
+    "0.2.0": {
+      "harness_sha256": "88ab2b794d95d4af5ad66b8e88fda7ec1110a0b527aba938886c6e8ce167062f"
     }
   },
   "allowed_diabdat_mpq_sha256": [
@@ -58,6 +65,10 @@
   "limits": {
     "max_submission_bytes": 52428800,
     "max_run_wall_seconds": 14400.0,
+    "max_run_wall_seconds_by_track": {
+      "llm": 43200.0,
+      "expert": 14400.0
+    },
     "require_telemetry": true
   }
 }

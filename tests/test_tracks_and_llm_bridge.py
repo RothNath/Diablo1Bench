@@ -416,3 +416,39 @@ async def test_controller_get_detects_gold_stack_merge() -> None:
     assert res["ok"] is True
     assert ctrl.ticks == 2
     assert any("Picked up item 99 in 2t" in e for e in res["events"])
+
+
+@pytest.mark.asyncio
+async def test_controller_batch_executes_and_interrupts_on_damage() -> None:
+    ctrl = DirectPlayController()
+    ctrl.frame = _make_frame(px=50, py=50)
+
+    steps_run = 0
+
+    async def fake_step(cmds):
+        nonlocal steps_run
+        steps_run += 1
+        ctrl.ticks += 1
+        # Simulate taking damage on the 2nd step
+        if steps_run == 2:
+            ctrl.frame.playerData[0]._pHitPoints -= 64 * 5
+        return ctrl.frame
+
+    ctrl._step = fake_step  # type: ignore[method-assign]
+    res = await ctrl.execute_action(
+        "batch",
+        {
+            "actions": [
+                {"action": "wait", "ticks": 1},
+                {"action": "wait", "ticks": 1},
+                {"action": "wait", "ticks": 1},
+            ]
+        },
+    )
+    assert res["ok"] is True
+    assert steps_run == 2
+    assert any("Batch interrupted after step 2/3: took damage" in e for e in res["events"])
+
+    with pytest.raises(ValueError, match="not allowed inside a batch"):
+        await ctrl.execute_action("batch", {"actions": [{"action": "batch", "actions": []}]})
+

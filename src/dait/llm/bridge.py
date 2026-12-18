@@ -128,6 +128,8 @@ class DirectPlayHTTPBridge:
                     await self._send_json(writer, 400, {"ok": False, "error": f"Invalid JSON: {exc}"})
                     return
                 action = str(data.get("action", "")).strip()
+                if not action and isinstance(data.get("actions"), list):
+                    action = "batch"
                 if not action:
                     await self._send_json(writer, 400, {"ok": False, "error": "Missing 'action' field"})
                     return
