@@ -28,12 +28,14 @@ DEFAULT_STALL_MAX_SECONDS = 300.0        # 5 minutes without XP, new tiles, or f
 DEFAULT_STALL_MAX_TICKS = 6000           # 6,000 game ticks without XP, new tiles, or floor change
 DEFAULT_MAX_RUN_WALL_SECONDS = 10800.0   # 3-hour total wall-clock cap (configurable 2-4 hours)
 DEFAULT_MAX_THINK_TIME_SECONDS = 1200.0  # 20-minute cumulative socket wait think-time bank
+DEFAULT_THINK_TIME_PER_FLOOR_SECONDS = 0.0  # Flat think-time bank for Track B Expert
 DEFAULT_MAX_TOWN_WINDOW_TICKS = 6000     # Town window tick cap (Rules #2 / #5)
 
-# Track A (Direct LLM Play) generous wall/think-time defaults (still enforces all 11 Ironman rules)
-LLM_DEFAULT_STALL_MAX_SECONDS = 1800.0        # 30 minutes wall stall grace for slow LLM turns
-LLM_DEFAULT_MAX_RUN_WALL_SECONDS = 43200.0    # 12-hour wall-clock cap (humans may pause/sleep too)
-LLM_DEFAULT_MAX_THINK_TIME_SECONDS = 28800.0  # 8-hour cumulative LLM think-time bank
+# Track A (Direct LLM Play) chess-clock think-time & stall defaults (still enforces all 11 Ironman rules)
+LLM_DEFAULT_STALL_MAX_SECONDS = 300.0              # 5 minutes without XP, new tiles, or floor change
+LLM_DEFAULT_MAX_RUN_WALL_SECONDS = 43200.0         # 12-hour outer wall-clock safety cap
+LLM_DEFAULT_MAX_THINK_TIME_SECONDS = 1200.0        # 20-minute starting think-time bank (L1)
+LLM_DEFAULT_THINK_TIME_PER_FLOOR_SECONDS = 600.0   # +10 minutes earned per new floor descended (L2..L48)
 
 
 class CompetitionTrack(str, Enum):

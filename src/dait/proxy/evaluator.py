@@ -23,12 +23,14 @@ from dait.constants import (
     DEFAULT_SHM_RING_ROOT,
     DEFAULT_STALL_MAX_SECONDS,
     DEFAULT_STALL_MAX_TICKS,
+    DEFAULT_THINK_TIME_PER_FLOOR_SECONDS,
     DEFAULT_VIDEO_FPS,
     EXPECTED_ENGINE_NAME,
     HERO_CLASS_NAMES,
     LLM_DEFAULT_MAX_RUN_WALL_SECONDS,
     LLM_DEFAULT_MAX_THINK_TIME_SECONDS,
     LLM_DEFAULT_STALL_MAX_SECONDS,
+    LLM_DEFAULT_THINK_TIME_PER_FLOOR_SECONDS,
     SIMULATOR_ENGINE_NAME,
     CompetitionTrack,
     MonsterMode,
@@ -216,6 +218,7 @@ class IronmanEvaluatorProxy:
         stall_max_ticks: int | None = DEFAULT_STALL_MAX_TICKS,
         max_run_wall_seconds: float | None = None,
         max_think_time_seconds: float | None = None,
+        think_time_per_floor_seconds: float | None = None,
         max_town_window_ticks: int | None = DEFAULT_MAX_TOWN_WINDOW_TICKS,
         capture_display: str | None = None,
         capture_shm_root: str | Path = DEFAULT_SHM_RING_ROOT,
@@ -258,6 +261,12 @@ class IronmanEvaluatorProxy:
                 if self.track == CompetitionTrack.LLM.value
                 else DEFAULT_MAX_THINK_TIME_SECONDS
             )
+        if think_time_per_floor_seconds is None:
+            think_time_per_floor_seconds = (
+                LLM_DEFAULT_THINK_TIME_PER_FLOOR_SECONDS
+                if self.track == CompetitionTrack.LLM.value
+                else DEFAULT_THINK_TIME_PER_FLOOR_SECONDS
+            )
 
         self.stall_max_seconds: float | None = (
             float(stall_max_seconds)
@@ -279,6 +288,7 @@ class IronmanEvaluatorProxy:
             if (max_think_time_seconds is not None and float(max_think_time_seconds) > 0)
             else None
         )
+        self.think_time_per_floor_seconds: float = max(0.0, float(think_time_per_floor_seconds))
         self.max_town_window_ticks: int | None = (
             int(max_town_window_ticks)
             if (max_town_window_ticks is not None and int(max_town_window_ticks) > 0)
@@ -333,6 +343,13 @@ class IronmanEvaluatorProxy:
         self._udp_transport: asyncio.DatagramTransport | None = None
         self.bound_port: int = listen_port
         self.last_result: ProxyRunResult | None = None
+
+    def effective_think_time_budget(self, max_depth: int) -> float | None:
+        """Chess-clock think-time bank: starting budget + per-new-floor increment beyond L1."""
+        if self.max_think_time_seconds is None:
+            return None
+        floors_beyond_l1 = max(0, int(max_depth) - 1)
+        return self.max_think_time_seconds + (floors_beyond_l1 * self.think_time_per_floor_seconds)
 
     @staticmethod
     def _frame_signature(raw_frame: game_pb2.FrameUpdate) -> dict[str, Any]:
@@ -608,7 +625,8 @@ class IronmanEvaluatorProxy:
         ring_recorder: LiveRingBufferRecorder | None = None
 
         def _check_watchdog_and_caps(now_ns: int, current_tick: int) -> tuple[str, str] | None:
-            if self.max_think_time_seconds is not None and (cumulative_think_time_ns / 1e9) >= self.max_think_time_seconds:
+            think_budget_s = self.effective_think_time_budget(enforcer.max_depth_overall)
+            if think_budget_s is not None and (cumulative_think_time_ns / 1e9) >= think_budget_s:
                 return ("TIMEOUT", "THINK_TIME_EXHAUSTED")
             if self.max_run_wall_seconds is not None and ((now_ns - run_start_ns) / 1e9) >= self.max_run_wall_seconds:
                 return ("TIMEOUT", "RUN_WALL_TIME_EXCEEDED")
@@ -937,10 +955,11 @@ class IronmanEvaluatorProxy:
                 # 4. Read agent commands under remaining think-time, wall-clock, & anti-stall budgets
                 now_before_read_ns = time.perf_counter_ns()
                 budget_candidates: list[tuple[float, str, str]] = []
-                if self.max_think_time_seconds is not None:
+                think_budget_s = self.effective_think_time_budget(enforcer.max_depth_overall)
+                if think_budget_s is not None:
                     budget_candidates.append(
                         (
-                            self.max_think_time_seconds - (cumulative_think_time_ns / 1e9),
+                            think_budget_s - (cumulative_think_time_ns / 1e9),
                             "TIMEOUT",
                             "THINK_TIME_EXHAUSTED",
                         )
@@ -1139,6 +1158,8 @@ class IronmanEvaluatorProxy:
                         "stall_max_ticks": self.stall_max_ticks,
                         "max_run_wall_seconds": self.max_run_wall_seconds,
                         "max_think_time_seconds": self.max_think_time_seconds,
+                        "think_time_per_floor_seconds": self.think_time_per_floor_seconds,
+                        "effective_think_time_budget_s": self.effective_think_time_budget(enforcer.max_depth_overall),
                         "max_town_window_ticks": self.max_town_window_ticks,
                     },
                     "effective_tps": round(frame_index / total_wall_s, 2) if frame_index > 0 else 0.0,

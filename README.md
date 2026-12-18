@@ -185,7 +185,7 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 > Only **real DevilutionX** runs are scored. The simulator is a fast training/development
 > environment and is never ranked. Results are self-reported and validated automatically by CI.
 
-**Rules:** retail `DIABDAT.MPQ` only; **3 consecutive attempts** for Track A (Direct LLM, up to 12 hr wall/run) or **5 consecutive attempts** for Track B (Expert Systems, up to 4 hr wall/run), with deaths and stalls/aborts included; each attempt uses a hardware-random dungeon seed. **Score** = best max depth (L1–L48), ties broken by total XP across the attempts; mean depth/XP are shown too.
+**Rules:** retail `DIABDAT.MPQ` only; **3 consecutive attempts** for Track A (Direct LLM: **20 min** starting think bank + **10 min per new floor** descended, **5 min** stall watchdog, 12 hr outer wall cap) or **5 consecutive attempts** for Track B (Expert Systems, up to 4 hr wall/run), with deaths and stalls/aborts included; each attempt uses a hardware-random dungeon seed. **Score** = best max depth (L1–L48), ties broken by total XP across the attempts; mean depth/XP are shown too.
 
 **How to submit**
 

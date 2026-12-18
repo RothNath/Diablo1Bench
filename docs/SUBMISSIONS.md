@@ -18,7 +18,7 @@ auto-merged and published to the leaderboard.
 2. Run on real DevilutionX through `dait proxy` with attestation flags
    (`--engine-binary`, `--diabdat-mpq`, `--config-ini docker/official_diablo.ini`), using a
    **fresh, dedicated ledger** for the submission (one agent + class per ledger).
-3. Complete **3 consecutive attempts** for Track A (`llm`, up to 12 hr wall time per run) or **5 consecutive attempts** for Track B (`expert`, up to 4 hr wall time per run). All attempts count, including deaths and aborts; the score is the **best max depth (L1–L48)**, ties broken by **total XP across the attempts**; mean depth/XP are reported alongside. Retail `DIABDAT.MPQ` only (no shareware). Each attempt uses a hardware-random dungeon seed.
+3. Complete **3 consecutive attempts** for Track A (`llm`: **20 min** starting think bank + **10 min per new floor** descended, **5 min** stall watchdog, 12 hr outer wall cap) or **5 consecutive attempts** for Track B (`expert`, up to 4 hr wall time per run). All attempts count, including deaths and aborts; the score is the **best max depth (L1–L48)**, ties broken by **total XP across the attempts**; mean depth/XP are reported alongside. Retail `DIABDAT.MPQ` only (no shareware). Each attempt uses a hardware-random dungeon seed.
 4. `dait submission package --ledger dait_ledger.sqlite --agent-id <agent> --class rogue --model <model name> [--team <company or name>] [--code-url ...]`
 5. Open a pull request adding the generated folder. The bot validates it and merges it (or
    comments with what to fix).

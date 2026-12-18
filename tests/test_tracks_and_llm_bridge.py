@@ -104,6 +104,10 @@ def test_proxy_track_defaults(tmp_path: Path) -> None:
     assert p_llm.track == "llm"
     assert p_llm.max_think_time_seconds == LLM_DEFAULT_MAX_THINK_TIME_SECONDS
     assert p_llm.stall_max_seconds == LLM_DEFAULT_STALL_MAX_SECONDS
+    assert p_llm.effective_think_time_budget(0) == 1200.0
+    assert p_llm.effective_think_time_budget(1) == 1200.0
+    assert p_llm.effective_think_time_budget(2) == 1800.0
+    assert p_llm.effective_think_time_budget(16) == 1200.0 + 15 * 600.0
 
     p_exp = IronmanEvaluatorProxy(
         ledger_path=tmp_path / "l2.sqlite",
@@ -114,6 +118,7 @@ def test_proxy_track_defaults(tmp_path: Path) -> None:
     assert p_exp.track == "expert"
     assert p_exp.max_think_time_seconds == DEFAULT_MAX_THINK_TIME_SECONDS
     assert p_exp.stall_max_seconds == DEFAULT_STALL_MAX_SECONDS
+    assert p_exp.effective_think_time_budget(16) == p_exp.max_think_time_seconds
 
 
 @pytest.mark.asyncio
