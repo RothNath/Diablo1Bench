@@ -238,7 +238,6 @@ dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_b
 ## TODO / Roadmap
 
 - [x] **Finalize submission protocol v1:** pinned retail `DIABDAT.MPQ`, `official_diablo.ini`, and official prebuilt Linux/Windows `engine-v1-dapi` hashes in `src/dait/submission/protocols/v1.json`, registered harness `0.1.0`, set `status` to `final`, enabled GitHub Pages + PR auto-merge, and published the first baseline entry.
-- [ ] **Extract Competitive Example Bot & Provide Starter Shell:** Move the full heuristic `examples/ironman_bot/` into a separate repository and replace it here with a minimal starter bot shell over `dait.sdk` for competitors to build from.
 - [ ] **Multi-Model Track A Benchmark Suite:** Automated harness to benchmark frontier LLMs head-to-head on Track A (`dait play-llm`) across both the DevilutionX-parity simulator and live DevilutionX + DAPI.
 - [ ] **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.
 - [x] **Test Suite Cleanup:** Trimmed obsolete single-seed/legacy tests and guarded optional `ffmpeg`/`Xvfb` tests in `tests/test_capture_ring_buffer.py` so `pytest` passes cleanly everywhere.
