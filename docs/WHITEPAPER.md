@@ -124,7 +124,7 @@ To turn *Diablo 1* Ironman into a rigorous scientific benchmark rather than an a
 flowchart LR
     subgraph Engine["Dual-Backend Engine (engine_net)"]
         E1["Official: Headless DevilutionX + DAPI\n(SHA-256 Attested Binary/MPQ/INI)"]
-        E2["Fast Dev: Calibrated InteractiveSim\n(~2,000 TPS/worker, realistic=True)"]
+        E2["Fast Dev: Calibrated InteractiveSim\n(~2,000 TPS/worker)"]
     end
 
     subgraph Proxy["DAIT Ironman Evaluator Proxy"]
@@ -152,7 +152,7 @@ flowchart LR
 ### Key Architectural Properties
 
 1. **Dual-Backend Design (Speed + Ground Truth):**
-   - **Calibrated Realistic Simulator (`src/dait/simulator/interactive_sim.py`, `realistic=True`):** Models authentic *Jarulf's Guide* combat/spell/FHR/block/bow-range math, 2D `10 × 4` inventory footprints, Bookshelves, all 7 Shrine effects, travelling enemy projectiles, act-distinct map topologies, and authentic Boss/Unique packs. It runs at **~2,000 TPS per worker** (`60` full multi-floor runs in **`79.5s`** in parallel), enabling rapid RL training, hyperparameter sweeps, and ablation studies.
+   - **Calibrated Realistic Simulator (`src/dait/simulator/interactive_sim.py`):** Models authentic *Jarulf's Guide* combat/spell/FHR/block/bow-range math, 2D `10 × 4` inventory footprints, Bookshelves, all 7 Shrine effects, travelling enemy projectiles, act-distinct map topologies, and authentic Boss/Unique packs. It runs at **~2,000 TPS per worker** (`60` full multi-floor runs in **`79.5s`** in parallel), enabling rapid RL training, hyperparameter sweeps, and ablation studies.
    - **Official Ground Truth (`DevilutionX + DAPI`):** Evaluates agents against the unmodified, real *Diablo 1* engine with Rule #11 SHA-256 attestation of the binary, `DIABDAT.MPQ`, and `official_diablo.ini`. Official and Simulator leaderboards are strictly segregated in the ledger.
 2. **Leak-Free Sanitization & Anti-Cheat:**
    - Enforces exact `isOnScreen` diamond visibility, strips upstream DAPI information leaks, scrubs unidentified item affixes, tracks item provenance to block duping, and verifies cryptographic cross-difficulty character-state hashes (`CHARACTER_STATE_HASH_MISMATCH`) across Normal $\to$ Nightmare $\to$ Hell.
@@ -192,7 +192,7 @@ To establish a transparent floor—and verify that *Diablo 1* Ironman is not tri
 - Butcher readiness gating (weapon DPS, AC, character level, and potion reserve checks),
 - 2D `10 × 4` grid-aware loot pickup, broken-gear replacement, and Identify scroll prioritization.
 
-We ran **60 full episodes** (`20` runs per class, seeds `100..119`) on the calibrated realistic simulator (`realistic=True`, `79.5s` total wall time across parallel workers, **`0/60` stalls**):
+We ran **60 full episodes** (`20` runs per class, seeds `100..119`) on the calibrated realistic simulator (`79.5s` total wall time across parallel workers, **`0/60` stalls**):
 
 | Class | Runs | Median Depth | Mean Depth | Max Depth (clvl) | Reached L2+ | Reached Catacombs (D5+) | Reached Caves (D9+) | Reached Hell (D13+) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -237,7 +237,7 @@ We ran **60 full episodes** (`20` runs per class, seeds `100..119`) on the calib
 4. **Long-Horizon World Models & Counterfactual Credit Assignment:**  
    DAIT's `CAH` (Credit Assignment Horizon) and `DecayEvent` stream provide structured supervision for studying how agents can learn to attribute an L14 stunlock death back to an L3 potion overspend or L4 *Black Death* hit.
 5. **Zero-Shot Sim-to-Real Transfer:**  
-   Training policies at ~2,000 TPS in `InteractiveSim` (`realistic=True`) and evaluating them without fine-tuning on live **DevilutionX + DAPI** tests whether learned representations transfer across subtle physics, pathfinding, and timing discrepancies.
+   Training policies at ~2,000 TPS in `InteractiveSim` and evaluating them without fine-tuning on live **DevilutionX + DAPI** tests whether learned representations transfer across subtle physics, pathfinding, and timing discrepancies.
 
 ---
 

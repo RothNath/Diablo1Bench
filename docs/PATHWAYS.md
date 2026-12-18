@@ -29,14 +29,14 @@ DAIT enforces the exact same **11-Rule Ironman Evaluator Proxy** (`IronmanEvalua
 ```
 
 - **Separate Leaderboards:** `track` (`llm` vs. `expert`) is recorded in the SQLite ledger and sealed inside each run's SHA-256 receipt hash (reclassifying a run breaks `verify_chain()`).
-- **Track-Appropriate Timeouts:** Track A (`--track llm`) automatically uses generous wall/think-time defaults (`12h` wall cap, `8h` think-time bank, `30m` wall stall grace) while still enforcing all 11 Ironman rules identically.
+- **Track-Appropriate Timeouts:** Track A (`--track llm`) uses a **chess-clock think bank** (`20 min` starting bank on L1 + `10 min` earned per new floor descended, `5 min` wall stall watchdog, `12h` outer wall cap) while enforcing all 11 Ironman rules identically.
 
 ---
 
 ## Track A: Direct LLM Play (`track="llm"`)
 
 ### 1. Against the Simulator (`--backend sim`)
-Start a live session (spawns `InteractiveDAPIServer(realistic=True)` + `IronmanEvaluatorProxy(track="llm")` + `DirectPlayHTTPBridge`):
+Start a live session (spawns `InteractiveDAPIServer()` + `IronmanEvaluatorProxy(track="llm")` + `DirectPlayHTTPBridge`):
 
 ```bash
 dait play-llm --backend sim --agent-id gemini-direct --hero-class warrior --seed 101 --bridge-port 8765
@@ -48,7 +48,7 @@ Start DevilutionX with DAPI enabled, then launch the exact same Track A bridge p
 ```bash
 dait play-llm --backend devilutionx \
   --agent-id gemini-direct \
-  --engine-host 127.0.0.1 --engine-port 1025 \
+  --engine-host 127.0.0.1 --engine-port 0 \
   --engine-binary /path/to/devilutionx \
   --diabdat-mpq /path/to/DIABDAT.MPQ \
   --config-ini docker/official_diablo.ini \
@@ -79,6 +79,13 @@ Or via HTTP+JSON (`GET /health`, `GET /state`, `POST /action`, `POST /quit`):
 ```json
 POST http://127.0.0.1:8765/action
 {"action": "attack", "params": {"idx": 6, "ticks": 35, "stop_hp_pct": 0.35}}
+```
+
+To minimize LLM round-trips during quiet exploration or looting without adding heuristics, `POST /action` also supports **interruptible primitive batching** (`"action": "batch"` or shorthand `{"actions": [...]}` — up to 10 primitives per turn; aborts immediately on HP drop, new monster spotted, or floor change):
+
+```json
+POST http://127.0.0.1:8765/action
+{"actions": [{"action": "operate", "obj_idx": 2}, {"action": "move", "x": 38, "y": 13}, {"action": "get", "item_id": 110}]}
 ```
 
 Or directly in Python via `dait.llm.DirectPlayController` (connects over TCP to `dait proxy --track llm`).

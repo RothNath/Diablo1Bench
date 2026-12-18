@@ -47,7 +47,7 @@ DAIT cleanly separates **Direct LLM Play** from **Expert System / RL / Hybrid Bo
 
 | Track | CLI Entrypoint | Architecture | Leaderboard Filter |
 | --- | --- | --- | --- |
-| **Track A: Direct LLM Play** | `dait play-llm` + `dait llm-cmd` | Zero-heuristic primitive controller (`src/dait/llm/`) over HTTP+JSON + sanitized ASCII map/HUD observer. Every tactical decision is made directly by the LLM; supports relaxed think-time/stall budgets (`1800s`). | `dait leaderboard --track llm` |
+| **Track A: Direct LLM Play** | `dait play-llm` + `dait llm-cmd` | Zero-heuristic primitive controller (`src/dait/llm/`) over HTTP+JSON + sanitized ASCII map/HUD observer. Supports interruptible `batch` primitive queuing (up to 10 actions, aborts on damage/new monster/floor change) under a chess-clock think bank (`20 min` base + `10 min/new floor`, `5 min` stall watchdog). | `dait leaderboard --track llm` |
 | **Track B: Expert Systems** | `dait play-expert` | High-frequency TCP Protobuf agents (`dait.sdk.DAPIClient`), such as heuristic bots, RL policies, or hybrid planners (`examples/ironman_bot/`). | `dait leaderboard --track expert` |
 
 Both tracks connect through the exact same `IronmanEvaluatorProxy` over authentic SFML-framed TCP Protobuf and are subject to the same 11-Rule Ironman FSM and Fog-of-War sanitization. See [docs/PATHWAYS.md](docs/PATHWAYS.md) for the full Track A / Track B reference.
@@ -63,10 +63,10 @@ Both tracks connect through the exact same `IronmanEvaluatorProxy` over authenti
 | 3 | **Permadeath** | Immediately terminates run upon `_pmode == PM_DEATH (8)` or `raw_to_display_hp(_pHitPoints) <= 0` (handles signed 32-bit overkill wrap); captures a pre-sanitized rolling `last_alive_frame` into a `<15 KB` `death_snapshot.json` ("Morgue Snapshot") before Multiplayer death drops gear & halves gold, optionally exports the final `30s + 3s` `death_clip.{webm,mp4}` from `/dev/shm`, seals both SHA-256 hashes in the ledger, and opens them on click in the HTML leaderboard & autopsy views. |
 | 4 | **No Backtracking** | Enforces monotonic floor progression; blocks town shortcut warps (`WM_DIABTOWNWARP`) and ascending triggers (`WM_DIABPREVLVL`, `WM_DIABTWARPUP`, `WM_DIABWARPLVL`, `WM_DIABRETOWN`). |
 | 5 | **No Mid-Difficulty Town Visits** | Disqualifies on mid-descent `currlevel == 0`; blocks `TownPortal (7)` & `Warp (42)` spell/scroll/portal usage until Diablo on L16 is slain; verifies a cryptographic character-state SHA-256 hash (`CHARACTER_STATE_HASH_MISMATCH`) across Normal -> Nightmare -> Hell transitions to block vendor rerolling and off-ledger town sessions. |
-| 6 | **Depth & XP Scoring** | Tracks canonical depth `1..48` (`Normal 1..16`, `Nightmare 17..32`, `Hell 33..48`) with `_pExperience` tiebreaker, Difficulty Crowns, Nightmare (`clvl >= 20`, `1,025,154 XP`) / Hell (`clvl >= 30`, `15,571,031 XP`) progression gates, and the **Nightmare Remake Exception** (slaying Nightmare Diablo below `clvl 30` remakes Nightmare at `D25` Caves until hitting `clvl 30`). |
+| 6 | **Depth & XP Scoring** | Tracks canonical depth `1..48` (`Normal 1..16`, `Nightmare 17..32`, `Hell 33..48`) with total XP tiebreaker, Nightmare (`clvl >= 20`, `1,025,154 XP`) / Hell (`clvl >= 30`, `15,571,031 XP`) progression gates, and the **Nightmare Gate-Reopen Exception** (if Nightmare Diablo is slain below `clvl 30`, allows a state-hash-verified Nightmare remake with zero town services via `L1/L5/L9/L13` to reach `clvl 30` without external trainers). |
 | 7 | **Zero Exploit / No Duping Policy** | Blocks `SaveGame` & stash slots (`55..154`, `ACCESSSTORAGE=12`); replaces blanket duplicate-unique blocking with **item provenance tracking** (validating ground-to-inventory and paid vendor-to-inventory transitions so legal repeat drops in Nightmare/Hell pass while floor/inventory/unpaid-vendor dupes DQ); enforces level/XP/stat caps and `DUR_INDESTRUCTIBLE (255)` handling. |
 | 8 | **No Maphacks & Blind Identification** | `sanitize_frame()` enforces exact `Server::isOnScreen` diamond visibility, strips upstream DAPI leaks (`WM_DIABSETLVL=1029`, offscreen `emptyFillItemInfo`, stash state), and zeros hidden prefix/suffix IDs, `_iIName`, cursed flags, and unrevealed stat modifiers whenever `_iIdentified == 0` (while retaining raw truth for telemetry and Morgue Snapshots). |
-| 9 | **Cumulative Tournament Scoring & Watchdog** | Commits runs in SQLite **before** Frame 0 (`IN_PROGRESS`) and separates `Official (Real DevilutionX Only)` vs. `DAIT-Simulator` standings; Anti-Stall Watchdog (`300s` / `6000` ticks without XP gain, new Fog-of-War tile reveal, or floor change) and hard wall/think-time caps (`--max-run-wall-seconds` `10800s`, `--max-think-time-seconds` `1200s`) cleanly finalize & score runs as `STALLED` / `TIMEOUT`. |
+| 9 | **Cumulative Tournament Scoring & Watchdog** | Commits runs in SQLite **before** Frame 0 (`IN_PROGRESS`) and separates `Official (Real DevilutionX Only)` vs. `DAIT-Simulator` standings; Anti-Stall Watchdog (`300s` / `6000` ticks without XP gain, new Fog-of-War tile reveal, or floor change) and track-specific think-time/wall caps (Track A chess clock: `20 min` base + `10 min/new floor`, `12h` outer wall; Track B: `20 min` flat think bank, `3h` wall) cleanly finalize & score runs as `STALLED` / `TIMEOUT`. |
 | 10 | **Multiplayer Mode Execution** | Enforces `gameMode == 1`, `pauseMode == 0`, and blocks client `SetFPS` / `ToggleMenu` in Official mode while allowing server-controlled `--server-tps` (`1..255`) and `--tick-stride` with early interrupts on HP loss, newly visible monsters, or floor changes. |
 | 11 | **Standardized Engine Foundation** | Enforces canonical read-only [`docker/official_diablo.ini`](docker/official_diablo.ini) (`--diablo`, QoL toggles forced off) and SHA-256 attests the DevilutionX executable, `DIABDAT.MPQ`, and `official_diablo.ini` into the SQLite ledger chain alongside upstream DAPI schemas (`NiteKat/devilutionX` PR `#7983`). |
 
@@ -86,26 +86,21 @@ python3 scripts/compile_protos.py
 ### 2. Run the Full Verification Suite (No `DIABDAT.MPQ` Needed)
 
 ```bash
-pytest -v
+pytest -q
 ```
 
-### 3. Run End-to-End Simulations & Generate Dashboards
+### 3. Train & Iterate on the Fast Simulator (No `DIABDAT.MPQ` Needed)
 
 ```bash
-dait simulate --scenario all --out runs/demo
-dait leaderboard --db runs/demo/ledger.sqlite --mode all --verify --html runs/demo/leaderboard.html
+# Run the built-in Track B example bot on the simulator and inspect standings
+dait play-expert --backend sim --bot examples.ironman_bot.run_bot:run_bot_async \
+  --hero-class rogue --seed 101 --ledger sim_ledger.sqlite --out runs/sim
+dait leaderboard --db sim_ledger.sqlite --mode simulator --verify --html runs/sim/leaderboard.html
 ```
 
-This runs 5 deterministic scenarios over live SFML-framed TCP sockets through `IronmanEvaluatorProxy`:
-- `echo_15h`: L3 avoidable potion burn + L4 *Black Death* permanent MaxHP drain -> L14 stun-lock death (`CAH >= 10` floors).
-- `durability_trap`: L2-L6 heavy weapon durability burn without backup -> L11 shatter -> L12 death.
-- `state_poisoning`: L2 wasteful Identify scroll -> L6 blind *Goat Shrine* `-MaxMana` -> L12 Identify poisoning & cursed equip -> L13 death.
-- `rule_violations`: Fog-of-War & unidentified item leak sanitization + command blocking + L3 mid-descent town DQ.
-- `ironman_clear`: Full 3-difficulty 48-level Normal -> Nightmare -> Hell clear (`VICTORY`).
-
-The interactive simulator (`dait sim-server` / `InteractiveDAPIServer`) runs **realistic DevilutionX multi-tick physics by default** (~25–35× real-time) so agents can iterate rapidly while catching real wire and combat edge cases before touching live DevilutionX:
+The interactive simulator (`dait sim-server` / `InteractiveDAPIServer`) runs **single-mode realistic DevilutionX physics** (~35–70× real-time per worker) so agents can train and iterate rapidly before touching live DevilutionX:
 - **DevilutionX Wire & Timing Parity:** 2-tick world-action dispatch latency (`move`, `operateObject`, `getItem`) with overwrite semantics and `PM_GOTHIT`/`PM_BLOCK` interruption; authentic door wire format (`ObjectData.solid=False`, `doorState=0|1`, `dPiece.solid` blocking); belt/pack scroll casting via `setSpell(..., SCROLL)` + `castXY` + 12-tick `PM_SPELL` resolution; and gold stack merging on pickup.
-- **Combat, AI & Dungeon Fidelity:** Room-linked monster pack chain-aggro, O(8) melee flanking around allies/pillars, Fallen scatter, spaced 2×2 Cathedral/Catacombs pillar clusters, class-agnostic mob/boss drop tables, randomized Butcher Cleaver drops, the L15 `Archbishop Lazarus` + `Blackjade` + `Red Vex` boss pack, L16 Unholy Altar levers unlocking Diablo's chamber, Nightmare/Hell XP scaling, and the Nightmare Remake Exception.
+- **Combat, AI & Dungeon Fidelity:** 16-room (~68×68) procedural floors with randomized outer-wing downstairs (L1–L15), Cathedral jail walls, Caves lava rivers, Hell chasms, Jarulf's Guide Ch. 3 loot/affixes and Ch. 5 monster archetypes (Gargoyle stone form, Scavenger flee-and-heal, Horned Demon charge, Mage blink, Fallen scatter, Black Death `-1` MaxHP drain), ray-blocked projectiles, typed chest traps, explosive barrels, expanded shrines, L16 Unholy Altar levers, and the Nightmare Gate-Reopen exception.
 
 ### 4. Play Directly with an LLM (Track A) or Run an Expert Bot (Track B)
 
@@ -113,9 +108,11 @@ The interactive simulator (`dait sim-server` / `InteractiveDAPIServer`) runs **r
 # Track A: Direct LLM Play (simulator or live DevilutionX + DAPI)
 dait play-llm --backend sim --hero-class warrior --agent-id my-llm
 # Or against live DevilutionX:
-dait play-llm --backend devilutionx --engine-port 1025 --agent-id my-llm
+dait play-llm --backend devilutionx --engine-port 0 --agent-id my-llm \
+  --engine-binary /path/to/devilutionx --diabdat-mpq /path/to/DIABDAT.MPQ \
+  --config-ini docker/official_diablo.ini
 
-# In another terminal (or via LLM tool calls), drive the session with zero-heuristic primitives:
+# In another terminal (or via HTTP+JSON POST /action, including interruptible `batch` queues):
 dait llm-cmd status
 dait llm-cmd move 49 21
 dait llm-cmd operate 108

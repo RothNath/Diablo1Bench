@@ -7,7 +7,7 @@
 ## Benchmark Submission Checklist (Protocol v1)
 
 - [ ] Runs were executed on **real DevilutionX + DAPI** (simulator runs are never scored) with retail `DIABDAT.MPQ` and `docker/official_diablo.ini`
-- [ ] Packaged with `dait submission package` from a fresh ledger (5 consecutive attempts)
+- [ ] Packaged with `dait submission package` from a fresh ledger (3 consecutive attempts for Track A LLM, 5 for Track B Expert)
 - [ ] Verified locally with `dait submission validate <folder> --layout-root submissions`
 - [ ] This PR **only adds** files inside a single new `submissions/v1/<YYYY-MM-DD>/<team>__<agent>__<id>/` folder
 
