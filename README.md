@@ -177,7 +177,7 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 
 ## Submitting Results
 
-> **Protocol v1 is live!** View the **[Live Leaderboard](https://rothnath.github.io/Diablo1Bench/)** (split into **Track A: AI Agents / Direct LLM** and **Track B: Expert Systems**, with class filters).
+> **Protocol v1 submissions are open for testing!** View the **[Live Leaderboard](https://rothnath.github.io/Diablo1Bench/)** (split into **Track A: AI Agents / Direct LLM** and **Track B: Expert Systems**, with class filters).
 >
 > Only **real DevilutionX** runs are scored. The simulator is a fast training/development
 > environment and is never ranked. Results are self-reported and validated automatically by CI.
