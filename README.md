@@ -1,4 +1,4 @@
-# Diablo1Bench (DAIT) — The Diablo 1 Ironman Evaluator
+# Diablo1Bench — The Diablo 1 Ironman Evaluator
 
 > **An AI benchmark built on real *Diablo 1* Solo Ironman** — 48 procedural dungeon floors across Normal, Nightmare, and Hell with permadeath, no backtracking, and no mid-difficulty town trips, evaluated through a rule-enforcing proxy over **DevilutionX + DAPI**.
 >
@@ -12,7 +12,7 @@ Diablo 1 Ironman is a beloved, long-running community challenge and a popular wa
 
 - **Epsilon-Budgeting & State-Space Decay:** With Town repairs and vendors restricted to three discrete checkpoints (`Pre-Normal`, `Post-Normal`, `Post-Nightmare`), weapon durability, Healing Potions, and Scrolls of Identify behave like a finite **differential privacy epsilon budget** across each 16-floor descent.
 - **Long-Horizon Credit Assignment ("The 15-Hour Echo"):** Tanking skeletons in an open room on Level 3 to burn 4 Healing Potions or trading hits with *Black Death* zombies on Level 4 (`-1` permanent MaxHP per hit) causes terminal failure on Level 14 against Blood Knights.
-- **Authoritative Rule-Enforcing Proxy:** Instead of trusting the agent or modifying game rules client-side, **DAIT** sits between the AI agent and DevilutionX's Protobuf DAPI server — enforcing all 11 Ironman rules, stripping Fog-of-War and unidentified-item leaks, recording resource-decay telemetry and post-mortem autopsies, and sealing every run in a tamper-evident SHA-256 ledger.
+- **Authoritative Rule-Enforcing Proxy:** Instead of trusting the agent or modifying game rules client-side, **Diablo1Bench** sits between the AI agent and DevilutionX's Protobuf DAPI server — enforcing all 11 Ironman rules, stripping Fog-of-War and unidentified-item leaks, recording resource-decay telemetry and post-mortem autopsies, and sealing every run in a tamper-evident SHA-256 ledger.
 
 ---
 
@@ -20,7 +20,7 @@ Diablo 1 Ironman is a beloved, long-running community challenge and a popular wa
 
 ```
 +-------------------------------+       engine_net       +---------------------------------------+       agent_net       +-----------------------+
-|   DevilutionX + DAPI Engine   | <====================> |     DAIT Ironman Evaluator Proxy      | <===================> |  Competing AI Agent   |
+|   DevilutionX + DAPI Engine   | <====================> |   Diablo1Bench Evaluator Proxy        | <===================> |  Competing AI Agent   |
 |  (NiteKat/devilutionX #7983)  |  Raw SFML TCP Protobuf |  1. Ledger Pre-Commit (Rule #9)       |  Sanitized DAPI Wire  |  (RL / LLM / Script)  |
 |  Headless + official_diablo   |  + TPS / Tick Stride   |  2. Rule #11 Binary/MPQ/INI Attest    |                       +-----------------------+
 +-------------------------------+                        |  3. 11-Rule FSM, Provenance & TownLock |
@@ -43,7 +43,7 @@ For full technical architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITE
 
 ## Dual-Track Competition Pathways
 
-DAIT cleanly separates **Direct LLM Play** from **Expert System / RL / Hybrid Bots** across both the simulator and live DevilutionX + DAPI, with each run's `track` (`llm` vs. `expert`) cryptographically sealed into the SQLite SHA-256 ledger chain and replay header:
+Diablo1Bench cleanly separates **Direct LLM Play** from **Expert System / RL / Hybrid Bots** across both the simulator and live DevilutionX + DAPI, with each run's `track` (`llm` vs. `expert`) cryptographically sealed into the SQLite SHA-256 ledger chain and replay header:
 
 | Track | CLI Entrypoint | Architecture | Leaderboard Filter |
 | --- | --- | --- | --- |
@@ -66,7 +66,7 @@ Both tracks connect through the exact same `IronmanEvaluatorProxy` over authenti
 | 6 | **Depth & XP Scoring** | Tracks canonical depth `1..48` (`Normal 1..16`, `Nightmare 17..32`, `Hell 33..48`) with total XP tiebreaker, Nightmare (`clvl >= 20`, `1,025,154 XP`) / Hell (`clvl >= 30`, `15,571,031 XP`) progression gates, and the **Nightmare Gate-Reopen Exception** (if Nightmare Diablo is slain below `clvl 30`, allows a state-hash-verified Nightmare remake with zero town services via `L1/L5/L9/L13` to reach `clvl 30` without external trainers). |
 | 7 | **Zero Exploit / No Duping Policy** | Blocks `SaveGame` & stash slots (`55..154`, `ACCESSSTORAGE=12`); replaces blanket duplicate-unique blocking with **item provenance tracking** (validating ground-to-inventory and paid vendor-to-inventory transitions so legal repeat drops in Nightmare/Hell pass while floor/inventory/unpaid-vendor dupes DQ); enforces level/XP/stat caps and `DUR_INDESTRUCTIBLE (255)` handling. |
 | 8 | **No Maphacks & Blind Identification** | `sanitize_frame()` enforces exact `Server::isOnScreen` diamond visibility, strips upstream DAPI leaks (`WM_DIABSETLVL=1029`, offscreen `emptyFillItemInfo`, stash state), and zeros hidden prefix/suffix IDs, `_iIName`, cursed flags, and unrevealed stat modifiers whenever `_iIdentified == 0` (while retaining raw truth for telemetry and Morgue Snapshots). |
-| 9 | **Cumulative Tournament Scoring & Watchdog** | Commits runs in SQLite **before** Frame 0 (`IN_PROGRESS`) and separates `Official (Real DevilutionX Only)` vs. `DAIT-Simulator` standings; Anti-Stall Watchdog (`300s` / `6000` ticks without XP gain, new Fog-of-War tile reveal, or floor change) and track-specific think-time/wall caps (Track A chess clock: `20 min` base + `10 min/new floor`, `12h` outer wall; Track B: `20 min` flat think bank, `3h` wall) cleanly finalize & score runs as `STALLED` / `TIMEOUT`. |
+| 9 | **Cumulative Scoring & Watchdog** | Commits runs in SQLite **before** Frame 0 (`IN_PROGRESS`) and separates `Official (Real DevilutionX Only)` vs. `Simulator` standings; Anti-Stall Watchdog (`300s` / `6000` ticks without XP gain, new Fog-of-War tile reveal, or floor change) and track-specific think-time/wall caps (Track A chess clock: `20 min` base + `10 min/new floor`, `12h` outer wall; Track B: `20 min` flat think bank, `3h` wall) cleanly finalize & score runs as `STALLED` / `TIMEOUT`. |
 | 10 | **Multiplayer Mode Execution** | Enforces `gameMode == 1`, `pauseMode == 0`, and blocks client `SetFPS` / `ToggleMenu` in Official mode while allowing server-controlled `--server-tps` (`1..255`) and `--tick-stride` with early interrupts on HP loss, newly visible monsters, or floor changes. |
 | 11 | **Standardized Engine Foundation** | Enforces canonical read-only [`docker/official_diablo.ini`](docker/official_diablo.ini) (`--diablo`, QoL toggles forced off) and SHA-256 attests the DevilutionX executable, `DIABDAT.MPQ`, and `official_diablo.ini` into the SQLite ledger chain alongside upstream DAPI schemas (`NiteKat/devilutionX` PR `#7983`). |
 
@@ -248,7 +248,7 @@ dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_b
 
 Diablo1Bench stands on the shoulders of decades of open-source engineering and community reverse-engineering. In particular, we gratefully acknowledge:
 
-- **[NiteKat](https://github.com/NiteKat)** — creator of **DAPI** (the Diablo API Protobuf interface for DevilutionX, [`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX) / [`diasurgical/devilutionX#7983`](https://github.com/diasurgical/devilutionX/pull/7983)). DAIT's wire protocol, proxy architecture, and live-engine evaluation harness are built directly on NiteKat's DAPI server and `.proto` schemas; this benchmark would not exist without that work.
+- **[NiteKat](https://github.com/NiteKat)** — creator of **DAPI** (the Diablo API Protobuf interface for DevilutionX, [`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX) / [`diasurgical/devilutionX#7983`](https://github.com/diasurgical/devilutionX/pull/7983)). Diablo1Bench's wire protocol, proxy architecture, and live-engine evaluation harness are built directly on NiteKat's DAPI server and `.proto` schemas; this benchmark would not exist without that work.
 - **[Diasurgical & the DevilutionX contributors](https://github.com/diasurgical/devilutionX)** — for reverse-engineering, preserving, and maintaining the open-source *Diablo 1* engine.
 - **[rouming / `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** — pioneering Gymnasium-based RL training harness and hybrid Ironman agent on headless DevilutionX.
 - **[sixcy / `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** — DevilutionX Ironman mod formalizing and enforcing *Diablo 1* Ironman rules in-engine.

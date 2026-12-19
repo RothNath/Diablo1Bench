@@ -1,6 +1,6 @@
-# DAIT Dual-Track Pathways: Direct LLM Play vs. Expert Systems
+# Diablo1Bench Dual-Track Pathways: Direct LLM Play vs. Expert Systems
 
-DAIT enforces the exact same **11-Rule Ironman Evaluator Proxy** (`IronmanEvaluatorProxy`, Rule #8 Fog-of-War sanitization, cryptographic SHA-256 SQLite ledger, and `.dait.gz` verifiable replays) across **two distinct competition tracks** and **two backends**:
+Diablo1Bench enforces the exact same **11-Rule Ironman Evaluator Proxy** (`IronmanEvaluatorProxy`, Rule #8 Fog-of-War sanitization, cryptographic SHA-256 SQLite ledger, and `.dait.gz` verifiable replays) across **two distinct competition tracks** and **two backends**:
 
 | | **Simulator (`--backend sim`)** *(Practice / Unofficial)* | **DevilutionX (`--backend devilutionx`)** *(Official Leaderboard)* |
 |---|---|---|

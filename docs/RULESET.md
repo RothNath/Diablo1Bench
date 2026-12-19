@@ -1,6 +1,6 @@
-# Official DAIT 11-Rule Ironman Specification
+# Official Diablo1Bench 11-Rule Ironman Specification
 
-The **Diablo AI Tournament (DAIT)** enforces 11 standardized rules across a 48-level trajectory (`Normal 1..16`, `Nightmare 17..32`, `Hell 33..48`).
+**Diablo1Bench** enforces 11 standardized rules across a 48-level trajectory (`Normal 1..16`, `Nightmare 17..32`, `Hell 33..48`).
 
 ## Finite-State Machine (`IronmanPhase`)
 
@@ -44,8 +44,8 @@ Terminal states from any active phase:
    - Enforces level cap (`<= 50`), monotonic `_pExperience` consistent with `_pLevel`, and class base-stat ceilings.
 8. **Rule #8 — No Maphacks & Blind Unidentified Items:**
    All `FrameUpdate` payloads delivered to the agent are scrubbed by `sanitize_frame()` using DevilutionX's exact `isOnScreen` tile visibility diamond (closing `WM_DIABSETLVL` and offscreen leaks), and any item with `_iIdentified == 0` on the ground, inventory, belt, or equipped slots has hidden magical prefix/suffix IDs, `_iIName`, cursed flags, and unrevealed stat modifiers stripped/zeroed before forwarding over `agent_net`.
-9. **Rule #9 — Cumulative Tournament Scoring & Anti-Stall Watchdog:**
-   Runs are committed prior to Frame 0 (`Official (Real DevilutionX Only)` runs are kept strictly separate from `DAIT-Simulator` runs). Agents are scored cumulatively across all committed runs (including `ABORTED`, `STALLED`, `TIMEOUT`, and `DISQUALIFIED`). The proxy Anti-Stall Watchdog finalizes & scores a run cleanly (`STALLED`) after `300s` wall or `6000` ticks without XP gain, new fog-of-war `dPiece` tile reveal, or floor change, and enforces configurable hard run wall (`--max-run-wall-seconds`, default `10800s`) and cumulative think-time (`--max-think-time-seconds`, default `1200s`) caps (`TIMEOUT`).
+9. **Rule #9 — Cumulative Scoring & Anti-Stall Watchdog:**
+   Runs are committed prior to Frame 0 (`Official (Real DevilutionX Only)` runs are kept strictly separate from `Simulator` runs). Agents are scored cumulatively across all committed runs (including `ABORTED`, `STALLED`, `TIMEOUT`, and `DISQUALIFIED`). The proxy Anti-Stall Watchdog finalizes & scores a run cleanly (`STALLED`) after `300s` wall or `6000` ticks without XP gain, new fog-of-war `dPiece` tile reveal, or floor change, and enforces configurable hard run wall (`--max-run-wall-seconds`, default `10800s`) and cumulative think-time (`--max-think-time-seconds`, default `1200s`) caps (`TIMEOUT`).
 10. **Rule #10 — Multiplayer Mode & Server-Controlled Execution:**
     Requires `gameMode == 1` and `pauseMode == 0` on every frame; blocks client `SetFPS` and `ToggleMenu` in Official mode while supporting proxy-injected `--server-tps` (`1..255`) and `--tick-stride` with early interrupts on HP loss, new visible monsters, or floor changes.
 11. **Rule #11 — Standardized Engine Foundation & Attestation:**

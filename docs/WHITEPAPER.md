@@ -1,14 +1,14 @@
 # Diablo 1 Ironman as an AI Benchmark
 ### Long-Horizon Credit Assignment, Irreversible State-Space Decay, and Real-Time Tactical Control Under Extreme Scarcity
 
-**Project:** Diablo1Bench / Diablo AI Tournament (DAIT)  
+**Project:** Diablo1Bench (CLI / SDK package: `dait`)  
 **Engine Foundation:** DevilutionX + DAPI Protocol & Calibrated High-Throughput Simulator  
 
 ---
 
 ## Abstract
 
-Most widely used AI benchmarks suffer from at least one of three structural limitations: **dataset contamination** (static problems memorized during pretraining), **short-horizon feedback** (errors manifest within seconds or a single turn), or **reversible state spaces** (agents can grind, heal, reload, or recover from poor macro-decisions). We propose **Diablo 1 Solo Ironman**—operationalized through **Diablo1Bench (DAIT)**—as a uniquely demanding, uncontaminable, human-calibrated benchmark for autonomous AI agents.
+Most widely used AI benchmarks suffer from at least one of three structural limitations: **dataset contamination** (static problems memorized during pretraining), **short-horizon feedback** (errors manifest within seconds or a single turn), or **reversible state spaces** (agents can grind, heal, reload, or recover from poor macro-decisions). We propose **Diablo 1 Solo Ironman**—operationalized through **Diablo1Bench**—as a uniquely demanding, uncontaminable, human-calibrated benchmark for autonomous AI agents.
 
 Under the classic *Diablo 1* Solo Ironman ruleset, an agent starts at Level 1 and must descend through **48 procedural dungeon floors** (Normal L1–L16, Nightmare D17–D32, Hell D33–D48) in real-time Multiplayer mode (`20 FPS`, no pausing) with **permadeath**, **zero backtracking**, and **zero mid-difficulty town trips**. Without access to town vendors, blacksmith repairs, or Deckard Cain's identification service during each 16-floor descent, every hit point, potion, scroll of Identify, and point of equipment durability becomes a finite, non-renewable resource. Across nearly three decades of play, only a tiny handful of humans have ever completed a full three-difficulty Solo Ironman run—and **only a small handful of completions are publicly verifiable on video**, even with humans able to pause, sleep, and resume across multi-day sessions. This makes *Diablo 1* Ironman a rare benchmark anchor: **provably possible, yet sitting at the absolute extreme of human capability**.
 
@@ -34,7 +34,7 @@ Crucially, *Diablo 1* Ironman is **proven possible at the extreme edge of human 
 
 In standard *Diablo 1*, returning to Tristram via Town Portal resets the player's economy: players can buy unlimited potions from Pepin and Adria, repair damaged gear at Griswold, identify every magic item at Cain, and farm gold safely.
 
-The **DAIT 11-Rule Ironman Specification** ([RULESET.md](RULESET.md)) closely tracks the community Multiplayer Ironman ruleset (with optional full-clears so agents can weigh risk vs. reward, and an explicit state-hash-verified **Nightmare Gate-Reopen** rule so an agent that slays Nightmare Diablo below `clvl 30` can remake Nightmare with zero town services to reach `clvl 30` without external trainers):
+The **Diablo1Bench 11-Rule Ironman Specification** ([RULESET.md](RULESET.md)) closely tracks the community Multiplayer Ironman ruleset (with optional full-clears so agents can weigh risk vs. reward, and an explicit state-hash-verified **Nightmare Gate-Reopen** rule so an agent that slays Nightmare Diablo below `clvl 30` can remake Nightmare with zero town services to reach `clvl 30` without external trainers):
 
 - **Fresh Start (Rule #1):** Level 1, 0 XP, `<= 500` gold, empty stash, standard Warrior, Rogue, or Sorcerer.
 - **Three Discrete Town Windows Only (Rules #2 & #5):** Town services are permitted exclusively *before* Normal (`PRE_NORMAL_TOWN`), *after* slaying Normal Diablo (`POST_NORMAL_TOWN`), and *after* slaying Nightmare Diablo (`POST_NIGHTMARE_TOWN`). Town Portals and Warp are blocked mid-descent; returning to town mid-difficulty is an immediate disqualification.
@@ -116,7 +116,7 @@ Every run generates fresh dungeon geometry, monster compositions, shrine placeme
 
 ---
 
-## 4. The Diablo1Bench (DAIT) Architecture
+## 4. The Diablo1Bench Architecture
 
 To turn *Diablo 1* Ironman into a rigorous scientific benchmark rather than an ad-hoc bot harness, **Diablo1Bench** implements an **authoritative, process-isolated evaluator proxy** sitting between the game engine and the competing AI agent ([ARCHITECTURE.md](ARCHITECTURE.md)).
 
@@ -127,7 +127,7 @@ flowchart LR
         E2["Fast Dev: Calibrated InteractiveSim\n(~35-70x real-time / worker)"]
     end
 
-    subgraph Proxy["DAIT Ironman Evaluator Proxy"]
+    subgraph Proxy["Diablo1Bench Evaluator Proxy"]
         P1["11-Rule FSM & Item Provenance"]
         P2["FoW Diamond & Unidentified Sealing"]
         P3["Stall Watchdog & Chess-Clock Caps"]
@@ -170,7 +170,7 @@ flowchart LR
 
 ## 5. Dual-Track Competition Design & Benchmark Governance
 
-Comparing a foundation model reasoning directly from observations against a heavily engineered domain bot is apples-to-oranges—a lesson already demonstrated by the NetHack Challenge (symbolic vs. neural tracks) and ARC-AGI. **Diablo1Bench** therefore separates standings into **two distinct competition tracks** (each independently segregated into `Official DevilutionX` vs. `DAIT-Simulator` leaderboards):
+Comparing a foundation model reasoning directly from observations against a heavily engineered domain bot is apples-to-oranges—a lesson already demonstrated by the NetHack Challenge (symbolic vs. neural tracks) and ARC-AGI. **Diablo1Bench** therefore separates standings into **two distinct competition tracks** (each independently segregated into `Official DevilutionX` vs. `Simulator` leaderboards):
 
 | Track | Allowed Agent Paradigm | What It Measures |
 | :--- | :--- | :--- |
@@ -178,7 +178,7 @@ Comparing a foundation model reasoning directly from observations against a heav
 | **Track B: Expert Systems, RL & Hybrids** | Hand-crafted domain bots, reinforcement learning policies, planning/search engines, and hierarchical hybrids (e.g., an LLM macro-planner paired with a fast 20 FPS tactical controller). | Peak achievable Ironman mastery, sim-to-real transfer, and engineering/RL progress toward the human 48-floor ceiling. |
 
 ### Making Direct LLM Play Fair Under Real-Time Rules
-*Diablo 1* runs at `20 FPS` with no pausing (`Rule #10`), which would normally penalize LLM inference latency. DAIT solves this natively at the proxy and Track A controller layers ([PATHWAYS.md](PATHWAYS.md)):
+*Diablo 1* runs at `20 FPS` with no pausing (`Rule #10`), which would normally penalize LLM inference latency. Diablo1Bench solves this natively at the proxy and Track A controller layers ([PATHWAYS.md](PATHWAYS.md)):
 - **Reactive Early Interrupts & Interruptible Primitive `batch` Queuing:** Server-controlled `--tick-stride` wakes the agent immediately on HP loss, newly visible monsters, or floor changes. On Track A (`dait play-llm`), the zero-heuristic controller also supports interruptible `batch` queues of up to `10` primitive actions per LLM turn (automatically aborting and returning control on damage, a newly spotted monster, or a floor transition), cutting routine exploration/looting round-trips by `3–5×` without introducing any bot heuristics.
 - **Chess-Clock Think Bank & Per-Track Attempt Counts:** Protocol v1 requires **3 consecutive attempts** for Track A (versus **5 consecutive attempts** for Track B) and enforces a progress-scaled **chess-clock think bank**: **`20 min` starting bank + `10 min` per new floor descended**, bounded by a **`5 min` stall watchdog** (requiring XP gain, new Fog-of-War discovery, or floor change) and a `12 hr` outer wall cap—all transparently audited in `timing_profile.json`.
 
@@ -228,7 +228,7 @@ Both inaugural Protocol v1 submissions were executed on unmodified live **Devilu
 | **MineRL / MineDojo** | Yes | Reversible | Medium–Long | Flat slots | No | Active (high progress) |
 | **Pokémon Red** | Turn-based | No (grindable) | Very Long | Flat list | No | Active (LLM/RL demos) |
 | **NetHack (NLE)** | **No (turn-based)** | **Yes** | **Very Long** | Weight/letter | No | Unsolved (far below human) |
-| **Diablo 1 Ironman (DAIT)** | **Yes (20 FPS)** | **Yes (48 floors, zero town)** | **Very Long (hours)** | **Yes (`10×4` + blind ID)** | **Yes (35–70× sim + DevilutionX)** | **Unsolved (L2 live / D7 sim)** |
+| **Diablo1Bench (Diablo 1 Ironman)** | **Yes (20 FPS)** | **Yes (48 floors, zero town)** | **Very Long (hours)** | **Yes (`10×4` + blind ID)** | **Yes (35–70× sim + DevilutionX)** | **Unsolved (L2 live / D7 sim)** |
 
 *Diablo 1* Ironman complements **NetHack (NLE)** directly: while NLE tests deep encyclopedic semantics and turn-based roguelike survival, **Diablo1Bench** brings irreversible roguelike scarcity into a **real-time, frame-accurate, 2D-spatial action engine** with built-in causal autopsy telemetry and a fast calibrated simulator for iteration.
 
@@ -243,7 +243,7 @@ Both inaugural Protocol v1 submissions were executed on unmodified live **Devilu
 3. **Risk-Sensitive & Constrained Reinforcement Learning:**  
    Standard expected-return maximization encourages high-variance gambles that are fatal under permadeath. Ironman directly motivates **CVaR optimization**, **safe RL with resource-budget constraints**, and **survival-probability critics** trained against `telemetry.jsonl` decay curves.
 4. **Long-Horizon World Models & Counterfactual Credit Assignment:**  
-   DAIT's `CAH` (Credit Assignment Horizon) and `DecayEvent` stream provide structured supervision for studying how agents can learn to attribute an L14 stunlock death back to an L3 potion overspend or L4 *Black Death* hit.
+   Diablo1Bench's `CAH` (Credit Assignment Horizon) and `DecayEvent` stream provide structured supervision for studying how agents can learn to attribute an L14 stunlock death back to an L3 potion overspend or L4 *Black Death* hit.
 5. **Zero-Shot Sim-to-Real Transfer:**  
    Training policies at `~35–70×` real-time in `InteractiveSim` and evaluating them without fine-tuning on live **DevilutionX + DAPI** tests whether learned representations transfer across subtle physics, pathfinding, and timing discrepancies.
 
@@ -251,20 +251,20 @@ Both inaugural Protocol v1 submissions were executed on unmodified live **Devilu
 
 ## 9. Conclusion
 
-As AI systems outgrow static benchmarks and short-horizon games, evaluation must move toward environments where **mistakes compound irreversibly**, **information is genuinely hidden**, **resources cannot be regenerated**, and **real-time execution must align with multi-hour strategy**. *Diablo 1* Solo Ironman—provably possible at the extreme edge of human ability (with only a small handful of publicly verifiable full clears on video, even when humans can pause and sleep between sessions), yet holding both our inaugural Direct LLM baseline and a domain-engineered heuristic bot to **L2/48** on live DevilutionX (**D2–D3** median on the simulator)—offers exactly that challenge. Through **Diablo1Bench (DAIT)**, researchers can iterate rapidly on a calibrated `~35–70×` real-time simulator, audit causal failure modes with pre-death Morgue Snapshots and decay telemetry, and validate breakthroughs against the authentic DevilutionX engine under tamper-evident Protocol v1 rules.
+As AI systems outgrow static benchmarks and short-horizon games, evaluation must move toward environments where **mistakes compound irreversibly**, **information is genuinely hidden**, **resources cannot be regenerated**, and **real-time execution must align with multi-hour strategy**. *Diablo 1* Solo Ironman—provably possible at the extreme edge of human ability (with only a small handful of publicly verifiable full clears on video, even when humans can pause and sleep between sessions), yet holding both our inaugural Direct LLM baseline and a domain-engineered heuristic bot to **L2/48** on live DevilutionX (**D2–D3** median on the simulator)—offers exactly that challenge. Through **Diablo1Bench**, researchers can iterate rapidly on a calibrated `~35–70×` real-time simulator, audit causal failure modes with pre-death Morgue Snapshots and decay telemetry, and validate breakthroughs against the authentic DevilutionX engine under tamper-evident Protocol v1 rules.
 
 ---
 
 ## Acknowledgements
 
-This project builds directly on **NiteKat's** Diablo API (**DAPI**) for DevilutionX ([`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX), `diasurgical/devilutionX` PR `#7983`), which provides the Protobuf TCP interface and schemas that DAIT wraps. We also gratefully acknowledge prior *Diablo 1* Ironman harness and mod work — notably **[rouming's `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** (headless DevilutionX Gymnasium RL harness and hybrid Ironman agent) and **[sixcy's `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** (in-engine Ironman rule enforcement) — the **Diasurgical / DevilutionX** maintainers, **Pedro Faria ("Jarulf")** for *Jarulf's Guide to Diablo and Hellfire*, **Blizzard North** for creating *Diablo* (1996), and above all **the entire *Diablo 1* Ironman community** — all the players, runners, theorycrafters, streamers, and veterans who invented, refined, documented, and kept the classic Ironman challenge alive for decades across forums, Discords, and communities (including the Realms Beyond Variant Ironman ruleset, everyone sharing strategies and runs, and **Xavier (`xavier_sb` / `@diablo_sb`)** for sharing primary-source Solo Multiplayer Ironman insights and permission to cite his Rogue clear).
+This project builds directly on **NiteKat's** Diablo API (**DAPI**) for DevilutionX ([`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX), `diasurgical/devilutionX` PR `#7983`), which provides the Protobuf TCP interface and schemas that Diablo1Bench wraps. We also gratefully acknowledge prior *Diablo 1* Ironman harness and mod work — notably **[rouming's `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** (headless DevilutionX Gymnasium RL harness and hybrid Ironman agent) and **[sixcy's `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** (in-engine Ironman rule enforcement) — the **Diasurgical / DevilutionX** maintainers, **Pedro Faria ("Jarulf")** for *Jarulf's Guide to Diablo and Hellfire*, **Blizzard North** for creating *Diablo* (1996), and above all **the entire *Diablo 1* Ironman community** — all the players, runners, theorycrafters, streamers, and veterans who invented, refined, documented, and kept the classic Ironman challenge alive for decades across forums, Discords, and communities (including the Realms Beyond Variant Ironman ruleset, everyone sharing strategies and runs, and **Xavier (`xavier_sb` / `@diablo_sb`)** for sharing primary-source Solo Multiplayer Ironman insights and permission to cite his Rogue clear).
 
 ---
 
 ## References & Internal Specifications
 
-- **DAIT 11-Rule Ironman Specification:** [docs/RULESET.md](RULESET.md)
-- **DAIT System Architecture:** [docs/ARCHITECTURE.md](ARCHITECTURE.md)
+- **Diablo1Bench 11-Rule Ironman Specification:** [docs/RULESET.md](RULESET.md)
+- **Diablo1Bench System Architecture:** [docs/ARCHITECTURE.md](ARCHITECTURE.md)
 - **Dual-Track Competition Pathways (Track A & Track B):** [docs/PATHWAYS.md](PATHWAYS.md)
 - **Protocol v1 Submission & CI Validation Guide:** [docs/SUBMISSIONS.md](SUBMISSIONS.md)
 - **State-Space Decay Telemetry & Causal Autopsy Specification:** [docs/TELEMETRY_SPEC.md](TELEMETRY_SPEC.md)

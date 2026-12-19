@@ -1,8 +1,8 @@
-# DAIT Architecture Specification
+# Diablo1Bench Architecture Specification
 
-## 1. Design Philosophy: Interface Over Agent ("DAPI for Safety")
+## 1. Design Philosophy: Interface Over Agent
 
-DAIT intentionally separates **agent intelligence** from **benchmark integrity**. Instead of embedding evaluation rules inside a bot or modifying game rules in DevilutionX, DAIT operates as a transparent, bump-in-the-wire **Evaluator Proxy** speaking the exact upstream **DevilutionX + DAPI** wire protocol (`NiteKat/devilutionX` PR `#7983`).
+Diablo1Bench intentionally separates **agent intelligence** from **benchmark integrity**. Instead of embedding evaluation rules inside a bot or modifying game rules in DevilutionX, Diablo1Bench operates as a transparent, bump-in-the-wire **Evaluator Proxy** speaking the exact upstream **DevilutionX + DAPI** wire protocol (`NiteKat/devilutionX` PR `#7983`).
 
 Because the proxy owns the trust boundary between the isolated game engine container (`engine_net`) and the untrusted competing agent container (`agent_net`), any agent—C++ native bots, Python Gymnasium RL policies, or LLM planners using the `dait.sdk` client—can be evaluated identically with zero instrumentation changes inside the agent.
 

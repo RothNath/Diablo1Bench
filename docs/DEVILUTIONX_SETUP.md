@@ -62,7 +62,7 @@ Start a **Multiplayer** game with a brand-new Level 1 Warrior, Rogue, or Sorcere
 
 ---
 
-## 3. Attach the DAIT Ironman Evaluator Proxy (with Attestation, Accelerated Execution & Watchdogs)
+## 3. Attach the Diablo1Bench Ironman Evaluator Proxy (with Attestation, Accelerated Execution & Watchdogs)
 
 Start `dait proxy` with `--engine-port 0` to auto-discover DevilutionX's DAPI port via UDP port `1024`, attach Rule #11 SHA-256 attestation hashes to the SQLite ledger, configure server-controlled speed (`--server-tps`) or tick striding (`--tick-stride`), and enforce official anti-stall/time/town caps:
 

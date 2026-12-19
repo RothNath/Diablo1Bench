@@ -1,4 +1,4 @@
-# DAIT State-Space Decay Telemetry & Causal Autopsy Specification
+# Diablo1Bench State-Space Decay Telemetry & Causal Autopsy Specification
 
 ## 1. JSONL Event Stream (`telemetry.jsonl`)
 
