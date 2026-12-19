@@ -1,0 +1,25 @@
+{
+  "agent_id": "gemini-4-hydrogen",
+  "agent_version": "medium",
+  "code_url": "",
+  "config_ini_sha256": "ff8f52f8ff399f4c8b273c7fd2742fe53dca1294ef8a1d5aee6b94cf37e0e406",
+  "contact": "",
+  "diabdat_mpq_sha256": "63fb47d9c76484024c7640d90ab6b7ec5e13f567a7e1a917b6c03a6631d3f2b0",
+  "engine_binary_sha256": "db1ee1cbf89be451fa9b538c00dbfa189b263ee20d760c2e495c2ea46122998c",
+  "engine_version": "DevilutionX",
+  "harness_sha256": "a3318ed44836499fe14541133be9beaecf643fc31387cf2f749a194e39b67ad6",
+  "harness_version": "0.4.0",
+  "hero_class": "warrior",
+  "model": "gemini-4-hydrogen (medium)",
+  "protocol_version": "v1",
+  "run_ids": [
+    "run-a3c303385004",
+    "run-6d4b6cc819b1",
+    "run-4b9c47c29b6c"
+  ],
+  "schema_version": 1,
+  "seed_sha256": null,
+  "submitted_on": "2026-12-19",
+  "team": "rothnath",
+  "track": "llm"
+}
