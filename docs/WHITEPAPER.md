@@ -12,7 +12,7 @@ Most widely used AI benchmarks suffer from at least one of three structural limi
 
 Under the classic *Diablo 1* Solo Ironman ruleset, an agent starts at Level 1 and must descend through **48 procedural dungeon floors** (Normal L1–L16, Nightmare D17–D32, Hell D33–D48) in real-time Multiplayer mode (`20 FPS`, no pausing) with **permadeath**, **zero backtracking**, and **zero mid-difficulty town trips**. Without access to town vendors, blacksmith repairs, or Deckard Cain's identification service during each 16-floor descent, every hit point, potion, scroll of Identify, and point of equipment durability becomes a finite, non-renewable resource. Across nearly three decades of play, only a tiny handful of humans have ever completed a full three-difficulty Solo Ironman run—and **only a small handful of completions are publicly verifiable on video**, even with humans able to pause, sleep, and resume across multi-day sessions. This makes *Diablo 1* Ironman a rare benchmark anchor: **provably possible, yet sitting at the absolute extreme of human capability**.
 
-We detail the seven core AI capabilities stress-tested by this domain, describe the **Diablo1Bench** dual-backend architecture (pairing a ~2,000 TPS calibrated simulator with tamper-evident live DevilutionX ground truth), and report baseline results from a strictly isolated, domain-engineered heuristic agent (`examples/ironman_bot/`) across 60 realistic runs (`20` per class). Even with explicit doorway-choking, kiting, class-aware healing, and 2D inventory packing logic, the baseline achieves a median depth of only **D2.0–D3.0** and a maximum depth of **D5–D7** out of **D48**, leaving over 40 floors of unsolved headroom for LLM agents, hierarchical reinforcement learning, and world-model planners.
+We detail the seven core AI capabilities stress-tested by this domain, describe the **Diablo1Bench** dual-backend architecture (pairing a `~35–70×` real-time calibrated simulator with tamper-evident live DevilutionX ground truth and automated Protocol v1 CI validation), and report empirical baselines across both tracks. On the realistic simulator (`60` runs, `20` per class), a strictly isolated, domain-engineered Track B heuristic agent (`examples/ironman_bot/`) achieves a median depth of only **D2.0–D3.0** and a maximum depth of **D5–D7** out of **D48**. On live **DevilutionX + DAPI** under Protocol v1, both the Track B Warrior baseline (`5` runs: **Best L2**, mean **1.80**, `34,266` total XP) and the first Track A Direct LLM Warrior baseline (`gemini-4-hydrogen` medium, `3` runs: **Best L2**, mean **1.33**, `4,627` total XP) stall or perish by **Cathedral Level 2**, leaving over 40 floors of unsolved headroom for LLM agents, hierarchical reinforcement learning, and world-model planners.
 
 ---
 
@@ -118,30 +118,30 @@ Every run generates fresh dungeon geometry, monster compositions, shrine placeme
 
 ## 4. The Diablo1Bench (DAIT) Architecture
 
-To turn *Diablo 1* Ironman into a rigorous scientific benchmark rather than an ad-hoc bot harness, **Diablo1Bench** implements **"DAPI for Safety"**—a process-isolated evaluator proxy sitting between the game engine and the competing AI agent ([ARCHITECTURE.md](ARCHITECTURE.md)).
+To turn *Diablo 1* Ironman into a rigorous scientific benchmark rather than an ad-hoc bot harness, **Diablo1Bench** implements an **authoritative, process-isolated evaluator proxy** sitting between the game engine and the competing AI agent ([ARCHITECTURE.md](ARCHITECTURE.md)).
 
 ```mermaid
 flowchart LR
     subgraph Engine["Dual-Backend Engine (engine_net)"]
         E1["Official: Headless DevilutionX + DAPI\n(SHA-256 Attested Binary/MPQ/INI)"]
-        E2["Fast Dev: Calibrated InteractiveSim\n(~2,000 TPS/worker)"]
+        E2["Fast Dev: Calibrated InteractiveSim\n(~35-70x real-time / worker)"]
     end
 
     subgraph Proxy["DAIT Ironman Evaluator Proxy"]
         P1["11-Rule FSM & Item Provenance"]
         P2["FoW Diamond & Unidentified Sealing"]
-        P3["Stall Watchdog & Think-Time Caps"]
+        P3["Stall Watchdog & Chess-Clock Caps"]
         P4["Decay Telemetry & <15KB Morgue Snapshot"]
     end
 
     subgraph Agent["Competing AI Agent (agent_net)"]
-        A1["LLM / RL / Hybrid / Heuristic\n(Strict TCP SDK Isolation)"]
+        A1["Track A (Direct LLM) / Track B (RL/Bot)\n(Strict TCP / HTTP Isolation)"]
     end
 
-    subgraph Audit["Tamper-Evident Audit & Analysis"]
+    subgraph Audit["Tamper-Evident Audit & Protocol v1 CI"]
         L1["Hash-Chained SQLite Ledger"]
         L2["Causal Autopsy (CAH, Drift, Epsilon)"]
-        L3["Replays (.dait.gz) & Death Clips"]
+        L3["Replays (.dait.gz), Clips & Live Board"]
     end
 
     Engine <-->|"Raw SFML TCP Protobuf"| Proxy
@@ -152,11 +152,13 @@ flowchart LR
 ### Key Architectural Properties
 
 1. **Dual-Backend Design (Speed + Ground Truth):**
-   - **Calibrated Realistic Simulator (`src/dait/simulator/interactive_sim.py`):** Models authentic *Jarulf's Guide* combat/spell/FHR/block/bow-range math, 2D `10 × 4` inventory footprints, Bookshelves, all 7 Shrine effects, travelling enemy projectiles, act-distinct map topologies, and authentic Boss/Unique packs. It runs at **~2,000 TPS per worker** (`60` full multi-floor runs in **`79.5s`** in parallel), enabling rapid RL training, hyperparameter sweeps, and ablation studies.
-   - **Official Ground Truth (`DevilutionX + DAPI`):** Evaluates agents against the unmodified, real *Diablo 1* engine with Rule #11 SHA-256 attestation of the binary, `DIABDAT.MPQ`, and `official_diablo.ini`. Official and Simulator leaderboards are strictly segregated in the ledger.
+   - **Calibrated Realistic Simulator (`src/dait/simulator/interactive_sim.py`):** Models authentic *Jarulf's Guide* combat/spell/FHR/block/bow-range math, 2D `10 × 4` inventory footprints, Bookshelves, all 7 Shrine effects, travelling enemy projectiles, act-distinct map topologies, and authentic Boss/Unique packs. It runs at **`~35–70×` real-time (`~700–1,400 TPS`) per worker**, enabling rapid RL training, hyperparameter sweeps, and ablation studies without requiring `DIABDAT.MPQ`.
+   - **Official Ground Truth (`DevilutionX + DAPI`):** Evaluates agents against the unmodified, real *Diablo 1* engine using official prebuilt Linux/Windows binaries (`engine-v1-dapi`) with Rule #11 SHA-256 attestation of the binary, retail `DIABDAT.MPQ`, and `official_diablo.ini`. Official and Simulator leaderboards are strictly segregated in the ledger.
 2. **Leak-Free Sanitization & Anti-Cheat:**
    - Enforces exact `isOnScreen` diamond visibility, strips upstream DAPI information leaks, scrubs unidentified item affixes, tracks item provenance to block duping, and verifies cryptographic cross-difficulty character-state hashes (`CHARACTER_STATE_HASH_MISMATCH`) across Normal $\to$ Nightmare $\to$ Hell.
-3. **Quantitative Process Metrics Beyond Depth ([TELEMETRY_SPEC.md](TELEMETRY_SPEC.md)):**
+3. **Automated Protocol v1 Submission & Reproducibility Pipeline ([SUBMISSIONS.md](SUBMISSIONS.md)):**
+   - Competitors package consecutive runs from a fresh official ledger (`dait submission package`), verify hashes, receipts, and telemetry locally (`dait submission validate`), and open a pull request. GitHub Actions automatically validates pinned engine/MPQ/INI hashes and ledger chain integrity, auto-merges verified submissions, and republishes the dual-track live leaderboard.
+4. **Quantitative Process Metrics Beyond Depth ([TELEMETRY_SPEC.md](TELEMETRY_SPEC.md)):**
    - **Canonical Depth (`1..48`) & XP Tiebreaker:** Primary progression metric.
    - **Credit Assignment Horizon (`CAH`):** Floors elapsed between the primary early structural mistake and eventual terminal death.
    - **Strategic Drift Score:** RMS divergence of the agent's observed resource epsilon from a sustainable 16-floor decay curve.
@@ -176,23 +178,21 @@ Comparing a foundation model reasoning directly from observations against a heav
 | **Track B: Expert Systems, RL & Hybrids** | Hand-crafted domain bots, reinforcement learning policies, planning/search engines, and hierarchical hybrids (e.g., an LLM macro-planner paired with a fast 20 FPS tactical controller). | Peak achievable Ironman mastery, sim-to-real transfer, and engineering/RL progress toward the human 48-floor ceiling. |
 
 ### Making Direct LLM Play Fair Under Real-Time Rules
-*Diablo 1* runs at `20 FPS` with no pausing (`Rule #10`), which would normally penalize LLM inference latency. DAIT solves this natively at the proxy layer via **server-controlled `--tick-stride` with reactive early interrupts** (immediately waking the agent on HP loss, newly visible monsters, or floor changes) combined with a transparent, auditable cumulative think-time budget (`--max-think-time-seconds`) recorded in `timing_profile.json`. This preserves real-time tactical integrity while allowing direct LLM agents to reason cleanly without dying to network or token latency.
+*Diablo 1* runs at `20 FPS` with no pausing (`Rule #10`), which would normally penalize LLM inference latency. DAIT solves this natively at the proxy and Track A controller layers ([PATHWAYS.md](PATHWAYS.md)):
+- **Reactive Early Interrupts & Interruptible Primitive `batch` Queuing:** Server-controlled `--tick-stride` wakes the agent immediately on HP loss, newly visible monsters, or floor changes. On Track A (`dait play-llm`), the zero-heuristic controller also supports interruptible `batch` queues of up to `10` primitive actions per LLM turn (automatically aborting and returning control on damage, a newly spotted monster, or a floor transition), cutting routine exploration/looting round-trips by `3–5×` without introducing any bot heuristics.
+- **Chess-Clock Think Bank & Per-Track Attempt Counts:** Protocol v1 requires **3 consecutive attempts** for Track A (versus **5 consecutive attempts** for Track B) and enforces a progress-scaled **chess-clock think bank**: **`20 min` starting bank + `10 min` per new floor descended**, bounded by a **`5 min` stall watchdog** (requiring XP gain, new Fog-of-War discovery, or floor change) and a `12 hr` outer wall cap—all transparently audited in `timing_profile.json`.
 
-### Benchmark Neutrality: Minimal Starter Shell vs. External Competitors
-To keep `Diablo1Bench` neutral and prevent overfitting to bundled heuristics, the benchmark repository is designed to host only the evaluator proxy, calibrated simulator, telemetry/autopsy pipeline, and a **minimal operational starter shell** (connecting over `dait.sdk`, reading sanitized `FrameUpdate`s, and issuing `Command`s). Competitive agents—including the evolving heuristic Ironman bot originally prototyped in `examples/ironman_bot/`—are intended to live in **separate external repositories** as first-party or third-party competitors, ensuring every entrant builds against the exact same public TCP contract.
+### Benchmark Neutrality & Strict Isolation
+To keep `Diablo1Bench` neutral and prevent overfitting to bundled heuristics, the standalone Track B reference baseline in `examples/ironman_bot/` communicates strictly over TCP via the public `dait.sdk` contract—with zero imports of `dait.rules`, `dait.telemetry`, `dait.ledger`, `dait.replay`, or `dait.proxy` (verified continuously by `tests/test_example_bot_isolation.py`). Every external competitor—Track A or Track B—builds against the exact same sanitized wire interface.
 
 ---
 
-## 6. Empirical Baseline (Track B): Why Domain Heuristics Hit a Wall
+## 6. Empirical Baselines (Track A & Track B): Sim-to-Real & Unsolved Headroom
 
-To establish a transparent floor—and verify that *Diablo 1* Ironman is not trivially solved by hand-crafted rules—we evaluated the repository's standalone example agent ([`examples/ironman_bot/`](../examples/ironman_bot/README.md)). The bot is strictly isolated over TCP via `dait.sdk` (zero internal access to evaluator state, verified by `tests/test_example_bot_isolation.py`) and encodes substantial domain engineering:
-- Fog-of-War exploration with L16 Unholy Altar lever discovery,
-- Doorway ambush/choking and ranged kiting,
-- Class-aware healing sustain (`Book of Healing`, `Staff of Healing` with cast-interruption guard, `Scroll of Healing` fallback),
-- Butcher readiness gating (weapon DPS, AC, character level, and potion reserve checks),
-- 2D `10 × 4` grid-aware loot pickup, broken-gear replacement, and Identify scroll prioritization.
+To establish transparent floors across both tracks—and verify that *Diablo 1* Ironman is neither trivially solved by hand-crafted heuristics nor by frontier reasoning models—we evaluated both the standalone Track B reference bot (`examples/ironman_bot/`) and a live Track A Direct LLM agent.
 
-We ran **60 full episodes** (`20` runs per class, seeds `100..119`) on the calibrated realistic simulator (`79.5s` total wall time across parallel workers, **`0/60` stalls**):
+### 6.1 Simulator Sweep (Track B, 60 Episodes)
+The standalone Track B bot ([`examples/ironman_bot/`](../examples/ironman_bot/README.md)) encodes substantial domain engineering: Fog-of-War exploration with L16 lever discovery, doorway ambush/choking and ranged kiting, class-aware healing sustain (`Book`/`Staff`/`Scroll of Healing`), Butcher readiness gating, and 2D `10 × 4` grid-aware loot pickup and Identify prioritization. Across **60 full episodes** (`20` runs per class, seeds `100..119`) on the calibrated realistic simulator (**`0/60` stalls**):
 
 | Class | Runs | Median Depth | Mean Depth | Max Depth (clvl) | Reached L2+ | Reached Catacombs (D5+) | Reached Caves (D9+) | Reached Hell (D13+) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -201,12 +201,20 @@ We ran **60 full episodes** (`20` runs per class, seeds `100..119`) on the calib
 | **Sorcerer** | 20 | **D3.0** | 3.55 | D6 (`clvl 10`) | 20 / 20 (100%) | 6 / 20 (30%) | 0 / 20 (0%) | 0 / 20 (0%) |
 | **Overall** | **60** | **D2.0** | **2.93** | **D7 (`clvl 12`)** | **59 / 60 (98%)** | **11 / 60 (18%)** | **0 / 60 (0%)** | **0 / 60 (0%)** |
 
-### What the Baseline Reveals
-1. **Massive Unsolved Headroom:** Even a clean, stall-free heuristic bot with explicit *Diablo 1* tactics reaches at most **D7 out of D16** in Normal—and **D7 out of D48** across the full Ironman tournament. Zero runs survive into the doorless Caves (D9+), let alone Hell (D13+), Normal Diablo (D16), Nightmare (D17–D32), or Hell Diablo (D48).
-2. **Real Structural Failure Modes, Not Engineering Bugs:** Death inspections show the bot fails for authentic Ironman reasons:
-   - **Early Spike Encounters:** L2 *The Butcher*, L3 *King Leoric* + 8 guards, and `4–6` minion Unique packs overwhelm static engagement heuristics when gear drops are unfavorable.
-   - **Gear & 2D Inventory Bottlenecks:** Without intelligent multi-step inventory reorganization, Identify scroll conservation, and tactical retreat/skips, characters enter L3–L6 under-armored or with starter weapons whose DPS cannot outpace monster hit-recovery and Life Steal.
-   - **Tactical Rigidity:** Hardcoded rules struggle to smoothly trade off bow range falloff vs. kiting safety, perpendicular missile dodging, and standing-to-block timing under live pressure.
+### 6.2 Live DevilutionX Ground-Truth Baselines (Protocol v1, `trust=pinned`)
+Both inaugural Protocol v1 submissions were executed on unmodified live **DevilutionX + DAPI** with retail `DIABDAT.MPQ`, `docker/official_diablo.ini`, and automated CI validation:
+
+| Track | Agent / Model | Class | Attempts | Best Depth | Mean Depth | Total XP | Outcome Breakdown |
+| :--- | :--- | :---: | :---: | :---: | :---: | ---: | :--- |
+| **Track B (Expert)** | `ironman-bot` (`v0.1.0`) | Warrior | 5 | **L2 / 48** | 1.80 | 34,266 | `4×` L2 `DEATH`, `1×` L1 `DEATH` |
+| **Track A (Direct LLM)** | `gemini-4-hydrogen (medium)` (`v0.4.0`) | Warrior | 3 | **L2 / 48** | 1.33 | 4,627 | `1×` L1 `STALLED` (931 XP), `1×` L1 `TIMEOUT` (932 XP), `1×` L2 `DEATH` (2,764 XP, *The Butcher*) |
+
+### What the Baselines Reveal
+1. **Massive Unsolved Headroom:** Even a clean, stall-free heuristic bot reaches at most **D7/48** on the simulator and **L2/48** on live DevilutionX; the inaugural Direct LLM baseline also peaks at **L2/48**. Zero runs across either track reach the Caves (D9+), Hell (D13+), Normal Diablo (D16), Nightmare (D17–D32), or Hell Diablo (D48).
+2. **A Real Sim-to-Real Gap:** The same Track B Warrior bot drops from **2.35** mean depth (`D5` max) on the simulator to **1.80** mean depth (`L2` max) on live DevilutionX, reflecting subtle live-engine pathfinding, door/corner collision, and combat-timing nuances.
+3. **Distinct Failure Modes Across Paradigms:**
+   - **Track B (Heuristics):** Fails to early spike encounters (*The Butcher*, *King Leoric*, Unique packs), 2D inventory/Identify bottlenecks, and tactical rigidity around bow falloff, missile dodging, and standing-to-block timing.
+   - **Track A (Direct LLM):** Exhibits strong ad-hoc tactical reasoning (e.g., pulling monsters into 1-tile doorway chokes and retreating from archer crossfire), yet struggles with **temporal pacing** under the 20-minute L1 chess clock and 5-minute stall watchdog (2 of 3 attempts), and suffered a fatal **spatial trap** on L2—fleeing a 16-monster pack straight through an uninspected door into *The Butcher*'s chamber, where `PM_GOTHIT` stun-lock prevented escape.
 
 ---
 
@@ -220,7 +228,7 @@ We ran **60 full episodes** (`20` runs per class, seeds `100..119`) on the calib
 | **MineRL / MineDojo** | Yes | Reversible | Medium–Long | Flat slots | No | Active (high progress) |
 | **Pokémon Red** | Turn-based | No (grindable) | Very Long | Flat list | No | Active (LLM/RL demos) |
 | **NetHack (NLE)** | **No (turn-based)** | **Yes** | **Very Long** | Weight/letter | No | Unsolved (far below human) |
-| **Diablo 1 Ironman (DAIT)** | **Yes (20 FPS)** | **Yes (48 floors, zero town)** | **Very Long (hours)** | **Yes (`10×4` + blind ID)** | **Yes (~2k TPS sim + DevilutionX)** | **Unsolved (max D7 / D48)** |
+| **Diablo 1 Ironman (DAIT)** | **Yes (20 FPS)** | **Yes (48 floors, zero town)** | **Very Long (hours)** | **Yes (`10×4` + blind ID)** | **Yes (35–70× sim + DevilutionX)** | **Unsolved (L2 live / D7 sim)** |
 
 *Diablo 1* Ironman complements **NetHack (NLE)** directly: while NLE tests deep encyclopedic semantics and turn-based roguelike survival, **Diablo1Bench** brings irreversible roguelike scarcity into a **real-time, frame-accurate, 2D-spatial action engine** with built-in causal autopsy telemetry and a fast calibrated simulator for iteration.
 
@@ -237,26 +245,28 @@ We ran **60 full episodes** (`20` runs per class, seeds `100..119`) on the calib
 4. **Long-Horizon World Models & Counterfactual Credit Assignment:**  
    DAIT's `CAH` (Credit Assignment Horizon) and `DecayEvent` stream provide structured supervision for studying how agents can learn to attribute an L14 stunlock death back to an L3 potion overspend or L4 *Black Death* hit.
 5. **Zero-Shot Sim-to-Real Transfer:**  
-   Training policies at ~2,000 TPS in `InteractiveSim` and evaluating them without fine-tuning on live **DevilutionX + DAPI** tests whether learned representations transfer across subtle physics, pathfinding, and timing discrepancies.
+   Training policies at `~35–70×` real-time in `InteractiveSim` and evaluating them without fine-tuning on live **DevilutionX + DAPI** tests whether learned representations transfer across subtle physics, pathfinding, and timing discrepancies.
 
 ---
 
 ## 9. Conclusion
 
-As AI systems outgrow static benchmarks and short-horizon games, evaluation must move toward environments where **mistakes compound irreversibly**, **information is genuinely hidden**, **resources cannot be regenerated**, and **real-time execution must align with multi-hour strategy**. *Diablo 1* Solo Ironman—provably possible at the extreme edge of human ability (with only a small handful of publicly verifiable full clears on video, even when humans can pause and sleep between sessions), yet holding a well-engineered baseline bot to a median depth of **D2–D3 out of D48**—offers exactly that challenge. Through **Diablo1Bench (DAIT)**, researchers can iterate rapidly on a calibrated ~2,000 TPS simulator, audit causal failure modes with pre-death Morgue Snapshots and decay telemetry, and validate breakthroughs against the authentic DevilutionX engine under tamper-evident rules.
+As AI systems outgrow static benchmarks and short-horizon games, evaluation must move toward environments where **mistakes compound irreversibly**, **information is genuinely hidden**, **resources cannot be regenerated**, and **real-time execution must align with multi-hour strategy**. *Diablo 1* Solo Ironman—provably possible at the extreme edge of human ability (with only a small handful of publicly verifiable full clears on video, even when humans can pause and sleep between sessions), yet holding both our inaugural Direct LLM baseline and a domain-engineered heuristic bot to **L2/48** on live DevilutionX (**D2–D3** median on the simulator)—offers exactly that challenge. Through **Diablo1Bench (DAIT)**, researchers can iterate rapidly on a calibrated `~35–70×` real-time simulator, audit causal failure modes with pre-death Morgue Snapshots and decay telemetry, and validate breakthroughs against the authentic DevilutionX engine under tamper-evident Protocol v1 rules.
 
 ---
 
 ## Acknowledgements
 
-This project builds directly on **NiteKat's** Diablo API (**DAPI**) for DevilutionX ([`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX), `diasurgical/devilutionX` PR `#7983`), which provides the Protobuf TCP interface and schemas that DAIT wraps. We also acknowledge prior *Diablo 1* Ironman harness and mod work — notably **[rouming's `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** (headless DevilutionX Gymnasium RL harness and hybrid Ironman agent) and **[sixcy's `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** (in-engine Ironman rule enforcement) — as well as **Xavier (`xavier_sb` / `@diablo_sb`)** for sharing primary-source insights and permission to cite his Solo Multiplayer Rogue Ironman clear, the **Diasurgical / DevilutionX** maintainers, **Pedro Faria ("Jarulf")** for *Jarulf's Guide to Diablo and Hellfire*, the ***Diablo 1* Ironman community**, and **Blizzard North** for creating *Diablo* (1996).
+This project builds directly on **NiteKat's** Diablo API (**DAPI**) for DevilutionX ([`NiteKat/devilutionX`](https://github.com/NiteKat/devilutionX), `diasurgical/devilutionX` PR `#7983`), which provides the Protobuf TCP interface and schemas that DAIT wraps. We also gratefully acknowledge prior *Diablo 1* Ironman harness and mod work — notably **[rouming's `DevilutionX-AI`](https://github.com/rouming/DevilutionX-AI)** (headless DevilutionX Gymnasium RL harness and hybrid Ironman agent) and **[sixcy's `devilutionX-ironman`](https://github.com/sixcy/devilutionX-ironman)** (in-engine Ironman rule enforcement) — the **Diasurgical / DevilutionX** maintainers, **Pedro Faria ("Jarulf")** for *Jarulf's Guide to Diablo and Hellfire*, **Blizzard North** for creating *Diablo* (1996), and above all **the entire *Diablo 1* Ironman community** — all the players, runners, theorycrafters, streamers, and veterans who invented, refined, documented, and kept the classic Ironman challenge alive for decades across forums, Discords, and communities (including the Realms Beyond Variant Ironman ruleset, everyone sharing strategies and runs, and **Xavier (`xavier_sb` / `@diablo_sb`)** for sharing primary-source Solo Multiplayer Ironman insights and permission to cite his Rogue clear).
 
 ---
 
 ## References & Internal Specifications
 
 - **DAIT 11-Rule Ironman Specification:** [docs/RULESET.md](RULESET.md)
-- **DAIT System Architecture ("DAPI for Safety"):** [docs/ARCHITECTURE.md](ARCHITECTURE.md)
+- **DAIT System Architecture:** [docs/ARCHITECTURE.md](ARCHITECTURE.md)
+- **Dual-Track Competition Pathways (Track A & Track B):** [docs/PATHWAYS.md](PATHWAYS.md)
+- **Protocol v1 Submission & CI Validation Guide:** [docs/SUBMISSIONS.md](SUBMISSIONS.md)
 - **State-Space Decay Telemetry & Causal Autopsy Specification:** [docs/TELEMETRY_SPEC.md](TELEMETRY_SPEC.md)
 - **DevilutionX + DAPI Setup Guide:** [docs/DEVILUTIONX_SETUP.md](DEVILUTIONX_SETUP.md)
 - **Community Ironman Ruleset:** Realms Beyond *Diablo 1* Variant Ironman (`https://www.realmsbeyond.net/diablo/vironman.html`).
