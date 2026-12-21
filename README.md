@@ -240,6 +240,7 @@ dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_b
 - [ ] **Reference Track A Direct API Runner & Multi-Model Suite:** Lightweight zero-heuristic API runner (sliding window + LLM scratchpad + `batch`) to benchmark frontier LLMs head-to-head on Track A.
 - [ ] **DAPI Audio Feedback Support (future protocol):** Adopt per-frame `(sfx_id, volume, pan)` cues once available in upstream DevilutionX + DAPI.
 - [ ] **Vision-Only / Pixel-Input Mode:** Optional screen-frame observation track alongside structured sanitized DAPI observations.
+- [ ] **Real-Time / Latency-Bounded Track A Mode (long-term):** Protocol v1 uses synchronous lockstep stepping with a bounded chess clock so Track A remains accessible beyond hyperscale low-latency deployments; revisit fixed tick-commitment or true wall-clock real-time play as AI inference speed improves.
 - [ ] **Protocol v2 (Maintainer-Run Evaluation):** Automated server-side evaluation on submitted agents if the benchmark gains traction.
 
 ---
