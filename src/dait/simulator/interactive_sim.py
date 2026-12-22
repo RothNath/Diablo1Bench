@@ -51,6 +51,7 @@ from dait.proto import command_pb2, data_pb2, game_pb2, message_pb2
 from dait.protocol.adapter import is_tile_on_screen
 from dait.protocol.framing import read_message_batch, write_message_batch
 from dait.simulator.item_drops import (
+    BASE_ITEMS,
     compute_ilvl,
     generate_consumable_kwargs,
     generate_container_drops,
@@ -404,7 +405,6 @@ class InteractiveDAPIServer:
         self.max_ticks = max_ticks
         self.max_depth_cap = max_depth_cap
         self.inject_leaks = inject_leaks
-        self.realistic = True
         self._map_size = 96
 
         self.bound_port = port
@@ -425,8 +425,8 @@ class InteractiveDAPIServer:
         self.floors: dict[tuple[int, int], _FloorMap] = {}
 
         # Player attributes
-        self.px = 75 if self.realistic else 25
-        self.py = 68 if self.realistic else 25
+        self.px = 75
+        self.py = 68
         self.futx = self.px
         self.futy = self.py
         self.pmode = PlayerMode.PM_STAND
@@ -450,9 +450,9 @@ class InteractiveDAPIServer:
         self.base_dex = 20 if hero_class == HeroClass.WARRIOR else (30 if hero_class == HeroClass.ROGUE else 15)
         self.base_vit = 25 if hero_class == HeroClass.WARRIOR else 20
         self.stat_pts = 0
-        self.max_hp = (70 if self.realistic else 64) if hero_class == HeroClass.WARRIOR else (54 if hero_class == HeroClass.ROGUE else 48)
+        self.max_hp = 70 if hero_class == HeroClass.WARRIOR else (45 if hero_class == HeroClass.ROGUE else 30)
+        self.max_mana = 10 if hero_class == HeroClass.WARRIOR else (22 if hero_class == HeroClass.ROGUE else 70)
         self.hp = self.max_hp
-        self.max_mana = 20 if hero_class == HeroClass.WARRIOR else (28 if hero_class == HeroClass.ROGUE else 60)
         self.mana = self.max_mana
         self.mana_shield: bool = False
         self.rspell = SpellID.FIREBOLT if hero_class == HeroClass.SORCERER else SpellID.NULL
@@ -494,106 +494,35 @@ class InteractiveDAPIServer:
         return it
 
     def _init_hero_inventory(self) -> None:
-        if self.realistic:
-            self.gold = 100
-            if self.hero_class == HeroClass.WARRIOR:
-                weapon = self._alloc_item(
-                    name="Short Sword", itype=ItemType.SWORD, durability=24, max_dur=24, min_dam=2, max_dam=6, value=60
-                )
-                shield = self._alloc_item(
-                    name="Buckler", itype=ItemType.SHIELD, durability=16, max_dur=16, ac=3, value=40
-                )
-                self.inv_body[EquipSlot.LEFTHAND] = weapon.id
-                self.inv_body[EquipSlot.RIGHTHAND] = shield.id
-            elif self.hero_class == HeroClass.ROGUE:
-                weapon = self._alloc_item(
-                    name="Short Bow", itype=ItemType.BOW, durability=30, max_dur=30, min_dam=1, max_dam=4, value=100
-                )
-                self.inv_body[EquipSlot.LEFTHAND] = weapon.id
-            elif self.hero_class == HeroClass.SORCERER:
-                weapon = self._alloc_item(
-                    name="Short Staff", iname="Short Staff of Charged Bolt", itype=ItemType.STAFF, misc_id=ItemMiscId.IMISC_STAFF,
-                    spell=SpellID.CHARGED_BOLT, magical=ItemQuality.MAGIC, identified=True,
-                    durability=25, max_dur=25, charges=40, max_charges=40, min_dam=2, max_dam=4, value=120
-                )
-                self.inv_body[EquipSlot.LEFTHAND] = weapon.id
-            for slot in range(2):
-                pot = self._alloc_item(
-                    name="Potion of Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_HEAL, value=50
-                )
-                self.spd_list[slot] = pot.id
-            return
-
-        if self.hero_class == HeroClass.ROGUE:
-            if self.realistic:
-                weapon = self._alloc_item(
-                    name="Short Bow", itype=ItemType.BOW, durability=30, max_dur=30, min_dam=1, max_dam=4, value=100
-                )
-                armor = None
-            else:
-                weapon = self._alloc_item(
-                    name="Short Bow", itype=ItemType.BOW, durability=30, max_dur=30, min_dam=5, max_dam=8, value=100
-                )
-                armor = self._alloc_item(
-                    name="Quilted Armor", itype=ItemType.LIGHT_ARMOR, durability=22, max_dur=22, ac=6, value=80
-                )
+        self.gold = 0
+        self._add_gold_to_inv(100)
+        if self.hero_class == HeroClass.WARRIOR:
+            weapon = self._alloc_item(
+                name="Short Sword", itype=ItemType.SWORD, durability=24, max_dur=24, min_dam=2, max_dam=6, value=60
+            )
+            shield = self._alloc_item(
+                name="Buckler", itype=ItemType.SHIELD, durability=16, max_dur=16, ac=3, value=40
+            )
+            self.inv_body[EquipSlot.LEFTHAND] = weapon.id
+            self.inv_body[EquipSlot.RIGHTHAND] = shield.id
+        elif self.hero_class == HeroClass.ROGUE:
+            weapon = self._alloc_item(
+                name="Short Bow", itype=ItemType.BOW, durability=30, max_dur=30, min_dam=1, max_dam=4, value=100
+            )
+            self.inv_body[EquipSlot.LEFTHAND] = weapon.id
         elif self.hero_class == HeroClass.SORCERER:
-            if self.realistic:
-                weapon = self._alloc_item(
-                    name="Short Staff", iname="Short Staff of Charged Bolt", itype=ItemType.STAFF, misc_id=ItemMiscId.IMISC_STAFF,
-                    spell=SpellID.CHARGED_BOLT, magical=ItemQuality.MAGIC, identified=True,
-                    durability=25, max_dur=25, charges=40, max_charges=40, min_dam=2, max_dam=4, value=120
-                )
-                armor = None
-            else:
-                weapon = self._alloc_item(
-                    name="Gnarled Staff", itype=ItemType.STAFF, misc_id=ItemMiscId.IMISC_STAFF, spell=SpellID.FIREBOLT,
-                    durability=28, max_dur=28, charges=40, max_charges=40, min_dam=3, max_dam=6, value=120
-                )
-                armor = self._alloc_item(
-                    name="Rags", itype=ItemType.LIGHT_ARMOR, durability=20, max_dur=20, ac=4, value=50
-                )
-        else:
-            if self.realistic:
-                weapon = self._alloc_item(
-                    name="Short Sword", itype=ItemType.SWORD, durability=28, max_dur=28, min_dam=2, max_dam=6, value=100
-                )
-                armor = self._alloc_item(
-                    name="Buckler", itype=ItemType.SHIELD, durability=16, max_dur=16, ac=3, value=70
-                )
-            else:
-                weapon = self._alloc_item(
-                    name="Short Sword", itype=ItemType.SWORD, durability=28, max_dur=28, min_dam=6, max_dam=10, value=100
-                )
-                armor = self._alloc_item(
-                    name="Buckler", itype=ItemType.SHIELD, durability=22, max_dur=22, ac=5, value=70
-                )
-            self.inv_body[EquipSlot.RIGHTHAND] = armor.id
-
-        self.inv_body[EquipSlot.LEFTHAND] = weapon.id
-        if self.hero_class != HeroClass.WARRIOR and armor is not None:
-            self.inv_body[EquipSlot.BODY] = armor.id
-
-        starter_heals = 2 if self.realistic else 4
-        for slot in range(starter_heals):
+            weapon = self._alloc_item(
+                name="Short Staff", iname="Short Staff of Charged Bolt", itype=ItemType.STAFF, misc_id=ItemMiscId.IMISC_STAFF,
+                spell=SpellID.CHARGED_BOLT, magical=ItemQuality.MAGIC, identified=True,
+                durability=25, max_dur=25, charges=40, max_charges=40, min_dam=2, max_dam=4, value=120
+            )
+            self.inv_body[EquipSlot.LEFTHAND] = weapon.id
+        for slot in range(2):
             pot = self._alloc_item(
                 name="Potion of Healing", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_HEAL, value=50
             )
             self.spd_list[slot] = pot.id
-
-        if self.hero_class == HeroClass.SORCERER:
-            starter_manas = 2 if self.realistic else 1
-            for m_off in range(starter_manas):
-                mpot = self._alloc_item(
-                    name="Potion of Mana", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_MANA, value=50
-                )
-                self.spd_list[starter_heals + m_off] = mpot.id
-
-        scroll = self._alloc_item(
-            name="Scroll of Identify", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_SCROLL, spell=SpellID.IDENTIFY, value=100
-        )
-        self.inv_list[0] = scroll.id
-        self._inv_anchors[0] = (0, 0, 1, 1)
+        return
 
     @classmethod
     def _item_grid_size(cls, item: _SimItem | None) -> tuple[int, int]:
@@ -630,12 +559,6 @@ class InteractiveDAPIServer:
         return None
 
     def _place_in_inv(self, item: _SimItem, *, prefer_cell: int | None = None) -> bool:
-        if not self.realistic:
-            for idx, v in enumerate(self.inv_list):
-                if v == -1:
-                    self.inv_list[idx] = item.id
-                    return True
-            return False
         w, h = self._item_grid_size(item)
         rect = self._find_free_2d_rect(w, h, prefer_cell=prefer_cell)
         if rect is None:
@@ -651,16 +574,92 @@ class InteractiveDAPIServer:
         self.inv_list[slot] = -1
         self._inv_anchors.pop(slot, None)
 
+    _GOLD_MAX_LIMIT = 5000
+
+    def _sync_gold_from_inv(self) -> None:
+        total = 0
+        for iid_g in self.inv_list:
+            if iid_g >= 0 and iid_g in self.items and self.items[iid_g].itype == ItemType.GOLD:
+                total += max(0, int(self.items[iid_g].value))
+        self.gold = total
+
+    def _add_gold_to_inv(self, amount: int) -> int:
+        """Add gold respecting DevilutionX's 5000g-per-1x1-slot pile cap. Returns amount added."""
+        rem = max(0, int(amount))
+        if rem <= 0:
+            return 0
+        added = 0
+        # 1. Fill existing non-full gold piles first
+        for iid_g in self.inv_list:
+            if rem <= 0:
+                break
+            if iid_g >= 0 and iid_g in self.items and self.items[iid_g].itype == ItemType.GOLD:
+                pile = self.items[iid_g]
+                space = self._GOLD_MAX_LIMIT - max(0, int(pile.value))
+                if space > 0:
+                    take = min(rem, space)
+                    pile.value += take
+                    rem -= take
+                    added += take
+        # 2. Allocate new 1x1 gold pile(s) for remaining gold
+        while rem > 0:
+            chunk = min(rem, self._GOLD_MAX_LIMIT)
+            pile = self._alloc_item(name="Gold", itype=ItemType.GOLD, value=chunk)
+            if not self._place_in_inv(pile):
+                self.items.pop(pile.id, None)
+                break
+            rem -= chunk
+            added += chunk
+        self._sync_gold_from_inv()
+        return added
+
+    def _spend_gold(self, amount: int) -> bool:
+        """Deduct gold from inventory gold piles (smallest pile first). Returns True if paid."""
+        cost = max(0, int(amount))
+        if cost == 0:
+            return True
+        self._sync_gold_from_inv()
+        if self.gold < cost:
+            return False
+        gold_slots = [
+            (slot, self.items[iid_g])
+            for slot, iid_g in enumerate(self.inv_list)
+            if iid_g >= 0 and iid_g in self.items and self.items[iid_g].itype == ItemType.GOLD
+        ]
+        gold_slots.sort(key=lambda pair: int(pair[1].value))
+        rem = cost
+        for slot, pile in gold_slots:
+            if rem <= 0:
+                break
+            val = max(0, int(pile.value))
+            if val <= rem:
+                rem -= val
+                self._remove_inv_slot(slot)
+                self.items.pop(pile.id, None)
+            else:
+                pile.value = val - rem
+                rem = 0
+        self._sync_gold_from_inv()
+        return True
+
+    def _spawn_gold_pile(self, fmap: _FloorMap, x: int, y: int, amount: int) -> None:
+        rem = max(0, int(amount))
+        while rem > 0:
+            chunk = min(rem, self._GOLD_MAX_LIMIT)
+            it = self._alloc_item(name="Gold", itype=ItemType.GOLD, value=chunk, x=x, y=y)
+            fmap.ground_items.append(it.id)
+            rem -= chunk
+
     def _add_to_inv_or_belt(self, item: _SimItem) -> bool:
         if item.itype == ItemType.GOLD:
-            self.gold += max(0, int(item.value))
-            # Authentic DevilutionX: picking up gold merges into an existing pack gold
-            # stack (removing the ground ID without adding a new InvList entry).
-            for iid_g in self.inv_list:
-                if iid_g >= 0 and iid_g in self.items and self.items[iid_g].itype == ItemType.GOLD:
-                    self.items[iid_g].value += max(0, int(item.value))
-                    return True
-            return self._place_in_inv(item)
+            added = self._add_gold_to_inv(item.value)
+            if added <= 0:
+                return False
+            if added < item.value:
+                # Keep unpicked remainder on the ground item
+                item.value -= added
+                return False
+            return True
         if item.misc_id in {ItemMiscId.IMISC_HEAL, ItemMiscId.IMISC_FULLHEAL, ItemMiscId.IMISC_MANA, ItemMiscId.IMISC_FULLMANA, ItemMiscId.IMISC_REJUV, ItemMiscId.IMISC_FULLREJUV}:
             for idx, v in enumerate(self.spd_list):
                 if v == -1:
@@ -669,31 +668,25 @@ class InteractiveDAPIServer:
         return self._place_in_inv(item)
 
     def _compute_inv_grid(self) -> list[int]:
-        if self.realistic:
-            grid = [-1] * 40
-            for slot, iid in enumerate(self.inv_list):
-                if iid < 0 or slot >= 40:
-                    continue
-                anc = self._inv_anchors.get(slot)
-                if anc is None:
-                    # Fallback for any direct inv_list mutation
-                    w, h = self._item_grid_size(self.items.get(iid))
-                    r, c = slot // 10, slot % 10
-                    if r + h <= 4 and c + w <= 10:
-                        anc = (r, c, w, h)
-                    else:
-                        anc = (r, c, 1, 1)
-                row, col, w, h = anc
-                for dr in range(h):
-                    for dc in range(w):
-                        ci = (row + dr) * 10 + (col + dc)
-                        if 0 <= ci < 40:
-                            grid[ci] = slot + 1
-            return grid
-        grid = [0] * 40
-        for idx, iid in enumerate(self.inv_list):
-            if iid >= 0 and idx < 40:
-                grid[idx] = idx + 1
+        grid = [-1] * 40
+        for slot, iid in enumerate(self.inv_list):
+            if iid < 0 or slot >= 40:
+                continue
+            anc = self._inv_anchors.get(slot)
+            if anc is None:
+                # Fallback for any direct inv_list mutation
+                w, h = self._item_grid_size(self.items.get(iid))
+                r, c = slot // 10, slot % 10
+                if r + h <= 4 and c + w <= 10:
+                    anc = (r, c, w, h)
+                else:
+                    anc = (r, c, 1, 1)
+            row, col, w, h = anc
+            for dr in range(h):
+                for dc in range(w):
+                    ci = (row + dr) * 10 + (col + dc)
+                    if 0 <= ci < 40:
+                        grid[ci] = slot + 1
         return grid
 
     def _ensure_floor(self, diff: int, lvl: int) -> _FloorMap:
@@ -1106,111 +1099,81 @@ class InteractiveDAPIServer:
         # Room 1..8 packs (~24-30 monsters per floor matching real Diablo 1 progression)
         if base_lvl == 1:
             for mx, my in ((25, 11), (26, 14), (30, 11), (31, 15)):
-                add_mob("Fallen One", mx, my, 5 if self.realistic else 10, 2, 4, 52)
+                add_mob("Fallen One", mx, my, 5, 2, 4, 52)
             for mx, my in ((42, 11), (44, 15), (48, 12), (49, 15)):
-                add_mob("Skeleton", mx, my, 6 if self.realistic else 14, 2, 5, 68)
+                add_mob("Skeleton", mx, my, 6, 2, 5, 68)
             for mx, my in ((42, 27), (46, 31), (48, 27)):
-                add_mob("Zombie", mx, my, 11 if self.realistic else 20, 2, 6, 75)
+                add_mob("Zombie", mx, my, 11, 2, 6, 75)
             for mx, my in ((25, 27), (30, 31), (13, 28), (15, 32)):
-                add_mob("Skeleton", mx, my, 6 if self.realistic else 14, 2, 5, 68)
+                add_mob("Skeleton", mx, my, 6, 2, 5, 68)
             for mx, my in ((11, 44), (15, 47), (26, 43), (31, 46)):
-                add_mob("Scavenger", mx, my, 8 if self.realistic else 15, 2, 5, 72)
+                add_mob("Scavenger", mx, my, 8, 2, 5, 72)
             for mx, my in ((43, 43), (47, 46), (48, 48)):
-                add_mob("Fallen One", mx, my, 5 if self.realistic else 10, 2, 4, 52)
+                add_mob("Fallen One", mx, my, 5, 2, 4, 52)
         elif base_lvl == 2:
-            add_mob("Fallen Shaman", 31, 12, 10 if self.realistic else 16, 4, 7, 110, ranged=True, shaman=True)
+            add_mob("Fallen Shaman", 31, 12, 10, 4, 7, 110, ranged=True, shaman=True)
             for mx, my in ((25, 11), (26, 14), (29, 15)):
-                add_mob("Fallen One", mx, my, 8 if self.realistic else 12, 2, 5, 65)
-            if self.realistic:
-                # Open-hall 6-archer Skeleton Archer cluster (authentic MP L2 stats: 4 HP, 1-3 dmg)
-                for mx, my in ((44, 28), (46, 28), (47, 30), (45, 31), (43, 30), (48, 29)):
-                    add_mob("Skeleton Archer", mx, my, 4, 1, 3, 65, ranged=True)
+                add_mob("Fallen One", mx, my, 8, 2, 5, 65)
+            # Open-hall 6-archer Skeleton Archer cluster (authentic MP L2 stats: 4 HP, 1-3 dmg)
+            for mx, my in ((44, 28), (46, 28), (47, 30), (45, 31), (43, 30), (48, 29)):
+                add_mob("Skeleton Archer", mx, my, 4, 1, 3, 65, ranged=True)
             for mx, my in ((42, 28), (47, 32), (43, 32), (49, 27)):
-                add_mob("Scavenger", mx, my, 11 if self.realistic else 18, 3, 6, 88)
+                add_mob("Scavenger", mx, my, 11, 3, 6, 88)
             for mx, my in ((25, 27), (30, 30), (14, 29), (11, 31)):
-                add_mob("Skeleton", mx, my, 10 if self.realistic else 18, 3, 6, 82)
-            add_mob("Fallen Shaman", 14, 46, 10 if self.realistic else 16, 4, 7, 110, ranged=True, shaman=True)
+                add_mob("Skeleton", mx, my, 10, 3, 6, 82)
+            add_mob("Fallen Shaman", 14, 46, 10, 4, 7, 110, ranged=True, shaman=True)
             for mx, my in ((11, 44), (26, 43), (31, 46), (43, 43), (47, 47)):
-                add_mob("Corpse Axe", mx, my, 13 if self.realistic else 22, 3, 7, 105)
+                add_mob("Corpse Axe", mx, my, 13, 3, 7, 105)
             # Optional Level 2 boss: The Butcher inside closed dead-end Room 3 (MP: 220 HP, 6-12 dmg, fast 6 ticks/tile)
-            add_mob("The Butcher", 45, 12, 220 if self.realistic else 110, 6, 12, 650, unique=True)
+            add_mob("The Butcher", 45, 12, 220, 6, 12, 650, unique=True)
         elif base_lvl == 3:
             for mx, my in ((25, 11), (30, 14), (26, 14), (32, 12)):
-                add_mob("Skeleton Captain", mx, my, 15 if self.realistic else 26, 3 if self.realistic else 4, 7 if self.realistic else 8, 130)
-            add_mob("Black Death", 43, 11, 16 if self.realistic else 24, 4, 7 if self.realistic else 8, 165, bd=True)
-            if self.realistic:
-                # Authentic Cathedral L3 archers: Corpse Bow (4-8 HP, 1-4 dmg, MAI_SkelBow)
-                for mx, my in ((47, 13), (43, 14), (49, 15), (44, 28), (46, 29), (47, 31), (43, 31)):
-                    add_mob("Corpse Bow", mx, my, 8, 1, 4, 95, ranged=True)
-            else:
-                for mx, my in ((47, 13), (43, 14), (49, 15)):
-                    add_mob("Goat Archer", mx, my, 20, 4, 8, 130, ranged=True)
+                add_mob("Skeleton Captain", mx, my, 15, 3, 7, 130)
+            add_mob("Black Death", 43, 11, 16, 4, 7, 165, bd=True)
+            # Authentic Cathedral L3 archers: Corpse Bow (4-8 HP, 1-4 dmg, MAI_SkelBow)
+            for mx, my in ((47, 13), (43, 14), (49, 15), (44, 28), (46, 29), (47, 31), (43, 31)):
+                add_mob("Corpse Bow", mx, my, 8, 1, 4, 95, ranged=True)
             for mx, my in ((42, 28), (46, 31), (26, 27), (30, 31)):
-                add_mob("Flesh Clan", mx, my, 18 if self.realistic else 24, 3 if self.realistic else 4, 7 if self.realistic else 8, 135)
+                add_mob("Flesh Clan", mx, my, 18, 3, 7, 135)
             for mx, my in ((12, 28), (15, 30), (12, 44), (16, 47)):
-                add_mob("Skeleton Captain", mx, my, 16 if self.realistic else 28, 4 if self.realistic else 5, 8 if self.realistic else 9, 145)
+                add_mob("Skeleton Captain", mx, my, 16, 4, 8, 145)
             for mx, my in ((26, 43), (31, 47), (43, 43), (48, 46)):
-                add_mob("Plague Eater", mx, my, 15 if self.realistic else 24, 3 if self.realistic else 4, 7 if self.realistic else 8, 135)
+                add_mob("Plague Eater", mx, my, 15, 3, 7, 135)
             # King Leoric (Skeleton King) + authentic MP royal skeleton pack (8 guards) in Level 3
-            add_mob("King Leoric", 29, 45, 240 if self.realistic else 110, 6 if self.realistic else 7, 16 if self.realistic else 13, 1200, unique=True)
-            leoric_guards = (
-                ((27, 45), (30, 45), (28, 46), (30, 46), (27, 44), (31, 44), (28, 43), (30, 43))
-                if self.realistic
-                else ((27, 45), (30, 45), (28, 46), (30, 46), (27, 44), (31, 44))
-            )
+            add_mob("King Leoric", 29, 45, 240, 6, 16, 1200, unique=True)
+            leoric_guards = ((27, 45), (30, 45), (28, 46), (30, 46), (27, 44), (31, 44), (28, 43), (30, 43))
             for mx, my in leoric_guards:
-                add_mob("Skeleton Captain", mx, my, 16 if self.realistic else 30, 4 if self.realistic else 5, 8 if self.realistic else 9, 165)
+                add_mob("Skeleton Captain", mx, my, 16, 4, 8, 165)
         elif base_lvl == 4:
-            if self.realistic:
-                # Authentic Cathedral L4: Flesh Clan + first fast Flesh Clan Archers + Hidden + Black Death
-                for mx, my in ((25, 11), (30, 13), (26, 14), (32, 11)):
-                    add_mob("Flesh Clan", mx, my, 20, 4, 8, 185)
-                add_mob("Black Death", 43, 11, 18, 4, 8, 200, bd=True)
-                for mx, my in ((47, 13), (44, 28), (46, 29), (47, 31), (43, 31), (49, 27)):
-                    add_mob("Flesh Clan Archer", mx, my, 18, 1, 7, 180, ranged=True)
-                for mx, my in ((26, 27), (30, 31), (13, 28), (15, 32)):
-                    add_mob("Hidden", mx, my, 22, 4, 9, 205)
-                for mx, my in ((11, 44), (16, 47), (27, 43), (32, 46), (43, 43), (48, 47)):
-                    add_mob("Skeleton Captain", mx, my, 20, 4, 8, 190)
-            else:
-                for mx, my in ((25, 11), (30, 13), (26, 14), (32, 11)):
-                    add_mob("Horned Demon", mx, my, 32, 5, 10, 190)
-                add_mob("Black Death", 43, 11, 28, 5, 9, 200, bd=True)
-                for mx, my in ((47, 13), (42, 28), (46, 31), (49, 27)):
-                    add_mob("Acid Beast", mx, my, 28, 5, 10, 185, ranged=True)
-                for mx, my in ((26, 27), (30, 31), (13, 28), (15, 32)):
-                    add_mob("Overlord", mx, my, 36, 6, 11, 220)
-                for mx, my in ((11, 44), (16, 47), (27, 43), (32, 46), (43, 43), (48, 47)):
-                    add_mob("Horned Demon", mx, my, 32, 5, 10, 190)
+            # Authentic Cathedral L4: Flesh Clan + first fast Flesh Clan Archers + Hidden + Black Death
+            for mx, my in ((25, 11), (30, 13), (26, 14), (32, 11)):
+                add_mob("Flesh Clan", mx, my, 20, 4, 8, 185)
+            add_mob("Black Death", 43, 11, 18, 4, 8, 200, bd=True)
+            for mx, my in ((47, 13), (44, 28), (46, 29), (47, 31), (43, 31), (49, 27)):
+                add_mob("Flesh Clan Archer", mx, my, 18, 1, 7, 180, ranged=True)
+            for mx, my in ((26, 27), (30, 31), (13, 28), (15, 32)):
+                add_mob("Hidden", mx, my, 22, 4, 9, 205)
+            for mx, my in ((11, 44), (16, 47), (27, 43), (32, 46), (43, 43), (48, 47)):
+                add_mob("Skeleton Captain", mx, my, 20, 4, 8, 190)
         elif base_lvl <= 8:
             scale = base_lvl - 4
-            if self.realistic:
-                clan_melee = "Stone Clan" if base_lvl <= 6 else ("Fire Clan" if base_lvl == 7 else "Night Clan")
-                clan_arch, arch_hp, arch_min, arch_max = (
-                    ("Stone Clan Archer", 26, 2, 9)
-                    if base_lvl <= 6
-                    else (("Fire Clan Archer", 36, 3, 11) if base_lvl == 7 else ("Night Clan Archer", 46, 4, 13))
-                )
-                for mx, my in ((25, 11), (30, 13), (26, 14), (32, 11)):
-                    add_mob(clan_melee, mx, my, 28 + scale * 7, 5 + scale, 11 + scale * 2, 340 + scale * 55)
-                for mx, my in ((43, 11), (47, 13), (42, 28), (46, 31)):
-                    add_mob(clan_arch, mx, my, arch_hp, arch_min, arch_max, 320 + scale * 50, ranged=True)
-                for mx, my in ((26, 27), (30, 31)):
-                    add_mob("Acid Beast", mx, my, 26 + scale * 5, 4 + scale, 9 + scale, 350 + scale * 50, ranged=True)
-                for mx, my in ((13, 28), (15, 32)):
-                    add_mob("Gargoyle", mx, my, 34 + scale * 7, 6 + scale, 13 + scale * 2, 400 + scale * 60)
-                for mx, my in ((11, 44), (16, 47), (27, 43), (32, 46), (43, 43), (48, 47)):
-                    m_heavy = "Horned Demon" if (base_lvl >= 6 and (mx + my) % 2 == 0) else "Overlord"
-                    add_mob(m_heavy, mx, my, 40 + scale * 8, 7 + scale, 14 + scale * 2, 440 + scale * 65)
-            else:
-                for mx, my in ((25, 11), (30, 13), (26, 14), (32, 11)):
-                    add_mob("Night Clan", mx, my, 38 + scale * 8, 6 + scale, 12 + scale * 2, 340 + scale * 55)
-                for mx, my in ((43, 11), (47, 13), (42, 28), (46, 31)):
-                    add_mob("Night Clan Archer", mx, my, 32 + scale * 6, 6 + scale, 11 + scale * 2, 320 + scale * 50, ranged=True)
-                for mx, my in ((26, 27), (30, 31), (13, 28), (15, 32)):
-                    add_mob("Gargoyle", mx, my, 46 + scale * 10, 7 + scale, 14 + scale * 2, 410 + scale * 60)
-                for mx, my in ((11, 44), (16, 47), (27, 43), (32, 46), (43, 43), (48, 47)):
-                    add_mob("Overlord", mx, my, 52 + scale * 10, 8 + scale, 15 + scale * 2, 460 + scale * 65)
+            clan_melee = "Stone Clan" if base_lvl <= 6 else ("Fire Clan" if base_lvl == 7 else "Night Clan")
+            clan_arch, arch_hp, arch_min, arch_max = (
+                ("Stone Clan Archer", 26, 2, 9)
+                if base_lvl <= 6
+                else (("Fire Clan Archer", 36, 3, 11) if base_lvl == 7 else ("Night Clan Archer", 46, 4, 13))
+            )
+            for mx, my in ((25, 11), (30, 13), (26, 14), (32, 11)):
+                add_mob(clan_melee, mx, my, 28 + scale * 7, 5 + scale, 11 + scale * 2, 340 + scale * 55)
+            for mx, my in ((43, 11), (47, 13), (42, 28), (46, 31)):
+                add_mob(clan_arch, mx, my, arch_hp, arch_min, arch_max, 320 + scale * 50, ranged=True)
+            for mx, my in ((26, 27), (30, 31)):
+                add_mob("Acid Beast", mx, my, 26 + scale * 5, 4 + scale, 9 + scale, 350 + scale * 50, ranged=True)
+            for mx, my in ((13, 28), (15, 32)):
+                add_mob("Gargoyle", mx, my, 34 + scale * 7, 6 + scale, 13 + scale * 2, 400 + scale * 60)
+            for mx, my in ((11, 44), (16, 47), (27, 43), (32, 46), (43, 43), (48, 47)):
+                m_heavy = "Horned Demon" if (base_lvl >= 6 and (mx + my) % 2 == 0) else "Overlord"
+                add_mob(m_heavy, mx, my, 40 + scale * 8, 7 + scale, 14 + scale * 2, 440 + scale * 65)
         elif base_lvl <= 12:
             scale = base_lvl - 8
             for mx, my in ((25, 11), (30, 13), (26, 14), (32, 11)):
@@ -1232,28 +1195,22 @@ class InteractiveDAPIServer:
             for mx, my in ((11, 44), (16, 47), (27, 43), (32, 46), (43, 43)):
                 add_mob("Steel Lord", mx, my, 145 + scale * 25, 18 + scale * 3, 32 + scale * 4, 1680 + scale * 220)
             if base_lvl == 15:
-                add_mob("Archbishop Lazarus", 29, 44, 420 if self.realistic else 260, 20, 38, 4200, ranged=True, unique=True)
-                add_mob("Blackjade", 28, 46, 240 if self.realistic else 165, 16, 30, 2200, ranged=True, unique=True)
-                add_mob("Red Vex", 31, 45, 240 if self.realistic else 165, 16, 30, 2200, ranged=True, unique=True)
-                if self.realistic:
-                    # Authentic L15 Lazarus chamber escort: Hell Spawn + Advocates
-                    for mx, my in ((27, 44), (31, 43), (29, 47)):
-                        add_mob("Hell Spawn", mx, my, 155, 18, 32, 1650, ranged=True)
-                    for mx, my in ((27, 47), (31, 47)):
-                        add_mob("Advocate", mx, my, 165, 18, 32, 1800, ranged=True)
+                add_mob("Archbishop Lazarus", 29, 44, 420, 20, 38, 4200, ranged=True, unique=True)
+                add_mob("Blackjade", 28, 46, 240, 16, 30, 2200, ranged=True, unique=True)
+                add_mob("Red Vex", 31, 45, 240, 16, 30, 2200, ranged=True, unique=True)
+                # Authentic L15 Lazarus chamber escort: Hell Spawn + Advocates
+                for mx, my in ((27, 44), (31, 43), (29, 47)):
+                    add_mob("Hell Spawn", mx, my, 155, 18, 32, 1650, ranged=True)
+                for mx, my in ((27, 47), (31, 47)):
+                    add_mob("Advocate", mx, my, 165, 18, 32, 1800, ranged=True)
             if base_lvl == 16:
-                if self.realistic:
-                    # Diablo (authentic MP Normal 1666 HP, Immune Fire/Magic/Stone Curse, 75% Light res, vulnerable to Holy Bolt)
-                    add_mob("Diablo", 45, 45, 1666, 26, 46, 10000, ranged=True, unique=True)
-                    add_mob("Blood Knight", 48, 43, 210, 22, 38, 2200)
-                    add_mob("Blood Knight", 49, 46, 210, 22, 38, 2200)
-                    add_mob("Blood Knight", 45, 48, 210, 22, 38, 2200)
-                    add_mob("Advocate", 48, 48, 175, 20, 34, 1950, ranged=True)
-                    add_mob("Advocate", 46, 49, 175, 20, 34, 1950, ranged=True)
-                else:
-                    add_mob("Diablo", 48, 47, 420, 26, 46, 10000, ranged=True, unique=True)
-
-        # Extra pack density + Catacombs/Caves/Hell density boost + 1-3 random Unique packs per floor
+                # Diablo (authentic MP Normal 1666 HP, Immune Fire/Magic/Stone Curse, 75% Light res, vulnerable to Holy Bolt)
+                add_mob("Diablo", 45, 45, 1666, 26, 46, 10000, ranged=True, unique=True)
+                add_mob("Blood Knight", 48, 43, 210, 22, 38, 2200)
+                add_mob("Blood Knight", 49, 46, 210, 22, 38, 2200)
+                add_mob("Blood Knight", 45, 48, 210, 22, 38, 2200)
+                add_mob("Advocate", 48, 48, 175, 20, 34, 1950, ranged=True)
+                add_mob("Advocate", 46, 49, 175, 20, 34, 1950, ranged=True)
         extra_spots = (
             (27, 10), (31, 10),
             (43, 10), (48, 14),
@@ -1274,7 +1231,7 @@ class InteractiveDAPIServer:
             (26, 45), (30, 42), (31, 47),
             (42, 45), (45, 48), (49, 43),
         )
-        if self.realistic and base_lvl <= 8:
+        if base_lvl <= 8:
             base_pack_hp, base_pack_min, base_pack_max, base_pack_xp = {
                 1: (6, 2, 4, 60),
                 2: (10, 3, 6, 85),
@@ -1348,7 +1305,16 @@ class InteractiveDAPIServer:
         elif base_lvl == 16:
             unique_rooms = [r for r in unique_rooms if (r[0], r[1]) != (46, 45)]
         unique_names = ["Blighthorn", "Rotskull", "Goretooth", "Soulburn", "Ashwing", "Dreadclaw"]
-        num_uniques = self.rng.randint(2, 4) if base_lvl != 16 else self.rng.randint(1, 2)
+        if base_lvl == 1:
+            num_uniques = 0 if self.rng.random() < 0.55 else 1
+        elif base_lvl == 2:
+            num_uniques = self.rng.randint(1, 2)
+        elif base_lvl <= 4:
+            num_uniques = self.rng.randint(1, 3)
+        elif base_lvl != 16:
+            num_uniques = self.rng.randint(2, 4)
+        else:
+            num_uniques = self.rng.randint(1, 2)
         chosen_rooms = self.rng.sample(unique_rooms, min(num_uniques, len(unique_rooms)))
         unique_base_pools = {
             1: (("Fallen One", False), ("Skeleton", False), ("Scavenger", False)),
@@ -1367,9 +1333,9 @@ class InteractiveDAPIServer:
         for u_idx, (ux, uy, minions) in enumerate(chosen_rooms):
             uname = f"{unique_names[(lvl + u_idx) % len(unique_names)]} the Unclean"
             u_type, u_ranged = u_pool[(lvl + u_idx) % len(u_pool)]
-            # Authentic D1: ~30% of Uniques spawn solo (0 minions); ~70% spawn with a pack of 4-6 same-type minions
-            has_pack = self.rng.random() < 0.70
-            pack_count = self.rng.randint(4, 6) if has_pack else 0
+            # Authentic D1: ~30% of Uniques spawn solo (0 minions); L1 packs are smaller (1-3)
+            has_pack = self.rng.random() < (0.50 if base_lvl == 1 else 0.70)
+            pack_count = (self.rng.randint(1, 3) if base_lvl == 1 else self.rng.randint(4, 6)) if has_pack else 0
             add_mob(
                 f"{uname} ({u_type})",
                 ux,
@@ -1437,28 +1403,6 @@ class InteractiveDAPIServer:
 
     def _player_stats(self) -> tuple[int, int, int]:
         """Return `(min_dam, max_dam, ac)` accounting for durability, curses, and authentic D1 formulas."""
-        if not self.realistic:
-            min_d, max_d, ac = 1, 2, self.base_dex // 5
-            to_hit_penalty = 0
-            for iid in self.inv_body:
-                if iid < 0:
-                    continue
-                it = self.items.get(iid)
-                if it is None:
-                    continue
-                broken = it.max_dur != DUR_INDESTRUCTIBLE and it.durability <= 0
-                if broken:
-                    continue
-                if it.itype in WEAPON_ITEM_TYPES:
-                    min_d = max(min_d, it.min_dam + self.base_str // 6)
-                    max_d = max(max_d, it.max_dam + self.base_str // 5)
-                ac += it.ac + it.pl_ac
-                if it.pl_to_hit < 0:
-                    to_hit_penalty += abs(it.pl_to_hit)
-            if to_hit_penalty > 0:
-                min_d = max(1, min_d // 2)
-                max_d = max(2, max_d // 2)
-            return min_d, max_d, max(0, ac)
 
         total_str = self.base_str
         total_dex = self.base_dex
@@ -1478,7 +1422,7 @@ class InteractiveDAPIServer:
             total_str += it.pl_str
             total_dex += it.pl_dex
             total_pl_dam += it.pl_dam
-            ac += it.ac + it.pl_ac
+            ac += max(0, it.ac + (it.ac * it.pl_ac) // 100)
             if it.pl_to_hit < 0:
                 to_hit_penalty += abs(it.pl_to_hit)
             if slot == EquipSlot.LEFTHAND and it.itype in WEAPON_ITEM_TYPES:
@@ -1502,9 +1446,6 @@ class InteractiveDAPIServer:
         else:
             min_d = max(1, 1 + char_dam)
             max_d = max(min_d, 2 + char_dam)
-        if to_hit_penalty > 0:
-            min_d = max(1, min_d // 2)
-            max_d = max(2, max_d // 2)
         return min_d, max_d, max(0, ac)
 
     def _apply_damage(self, raw_dmg: int) -> int:
@@ -1512,7 +1453,7 @@ class InteractiveDAPIServer:
         dmg = max(0, int(raw_dmg))
         if dmg <= 0:
             return 0
-        if self.realistic and self.mana_shield and self.mana > 0:
+        if self.mana_shield and self.mana > 0:
             ms_dmg = max(1, int(dmg * 0.67))
             if self.mana >= ms_dmg:
                 self.mana -= ms_dmg
@@ -1564,7 +1505,7 @@ class InteractiveDAPIServer:
     def _is_step_passable(self, fmap: _FloorMap, x: int, y: int, nx: int, ny: int) -> bool:
         if not self._is_walkable(fmap, nx, ny):
             return False
-        if self.realistic and nx != x and ny != y:
+        if nx != x and ny != y:
             if not self._is_walkable(fmap, nx, y) and not self._is_walkable(fmap, x, ny):
                 return False
         return True
@@ -1576,7 +1517,6 @@ class InteractiveDAPIServer:
         solid_tiles = fmap.solid
         solid_objs = {(o.x, o.y) for o in fmap.objects if o.solid}
         msize = self._map_size
-        realistic = self.realistic
         pq: list[tuple[int, int, int, int, tuple[int, int] | None]] = [(abs(tx - sx) + abs(ty - sy), 0, sx, sy, None)]
         best_g: dict[tuple[int, int], int] = {(sx, sy): 0}
         expansions = 0
@@ -1596,7 +1536,7 @@ class InteractiveDAPIServer:
                 npos = (nx, ny)
                 if npos in solid_tiles or npos in solid_objs:
                     continue
-                if realistic and dx != 0 and dy != 0:
+                if dx != 0 and dy != 0:
                     p1 = (nx, y)
                     p2 = (x, ny)
                     if (p1 in solid_tiles or p1 in solid_objs) and (p2 in solid_tiles or p2 in solid_objs):
@@ -1642,18 +1582,28 @@ class InteractiveDAPIServer:
                 spent = True
             elif st == StatCommand.ADDMAG and self.base_mag < caps["mag"]:
                 self.base_mag += 1
-                mana_gain = 2 if self.hero_class == HeroClass.SORCERER else 1
+                if self.hero_class == HeroClass.SORCERER:
+                    mana_gain = 2
+                elif self.hero_class == HeroClass.ROGUE:
+                    mana_gain = 2 if (self.base_mag % 2 == 0) else 1
+                else:
+                    mana_gain = 1
                 self.max_mana += mana_gain
-                self.mana = min(self.max_mana, self.mana + mana_gain)
+                self.mana = min(self._effective_max_mana(), self.mana + mana_gain)
                 spent = True
             elif st == StatCommand.ADDDEX and self.base_dex < caps["dex"]:
                 self.base_dex += 1
                 spent = True
             elif st == StatCommand.ADDVIT and self.base_vit < caps["vit"]:
                 self.base_vit += 1
-                hp_gain = 2 if self.hero_class == HeroClass.WARRIOR else 1
+                if self.hero_class == HeroClass.WARRIOR:
+                    hp_gain = 2
+                elif self.hero_class == HeroClass.ROGUE:
+                    hp_gain = 2 if (self.base_vit % 2 == 0) else 1
+                else:
+                    hp_gain = 1
                 self.max_hp += hp_gain
-                self.hp = min(self.max_hp, self.hp + hp_gain)
+                self.hp = min(self._effective_max_hp(), self.hp + hp_gain)
                 spent = True
             if spent:
                 self.stat_pts -= 1
@@ -1667,8 +1617,7 @@ class InteractiveDAPIServer:
                 # Authentic DevilutionX: useBeltItem only consumes potions/elixirs;
                 # scrolls in the belt must be cast via setSpell(..., SCROLL) + castXY.
                 if (
-                    self.realistic
-                    and it_b is not None
+                    it_b is not None
                     and it_b.misc_id in {ItemMiscId.IMISC_SCROLL, ItemMiscId.IMISC_SCROLLT}
                 ):
                     return
@@ -1676,7 +1625,7 @@ class InteractiveDAPIServer:
             return
 
         if cname == "useItem":
-            if self.realistic and self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK}:
+            if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK}:
                 return
             self._consume_item(cmd.useItem.ID)
             return
@@ -1687,7 +1636,7 @@ class InteractiveDAPIServer:
 
         if cname == "skillRecharge":
             iid = cmd.skillRecharge.ID
-            if self.realistic and self.cursor != CursorId.CURSOR_RECHARGE:
+            if self.cursor != CursorId.CURSOR_RECHARGE:
                 return
             it = self.items.get(iid)
             if self.hero_class == HeroClass.SORCERER and it is not None and it.max_charges > 2:
@@ -1710,17 +1659,16 @@ class InteractiveDAPIServer:
                     if int(self.rspell) == int(SpellID.IDENTIFY):
                         self.cursor = CursorId.CURSOR_IDENTIFY
                         return
-                    if self.realistic:
-                        if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
-                            return
-                        self._pending_walk_target = None
-                        self._pending_operate_idx = None
-                        self._pending_get_item_id = None
-                        self._queued_action_cmd = None
-                        self.pmode = PlayerMode.PM_SPELL
-                        self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
-                        self._pending_scroll_cast = (scroll_id, int(self.rspell))
+                    if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
                         return
+                    self._pending_walk_target = None
+                    self._pending_operate_idx = None
+                    self._pending_get_item_id = None
+                    self._queued_action_cmd = None
+                    self.pmode = PlayerMode.PM_SPELL
+                    self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
+                    self._pending_scroll_cast = (scroll_id, int(self.rspell))
+                    return
                     self._resolve_scroll_cast(scroll_id, int(self.rspell))
                     return
             if self.rspell == SpellID.IDENTIFY and self.rspl_type == SpellType.CHARGES and self.inv_body[EquipSlot.LEFTHAND] >= 0:
@@ -1733,36 +1681,27 @@ class InteractiveDAPIServer:
                 if self.rspl_type == SpellType.CHARGES and self.inv_body[EquipSlot.LEFTHAND] >= 0:
                     st = self.items[self.inv_body[EquipSlot.LEFTHAND]]
                     if st.itype == ItemType.STAFF and st.spell == SpellID.HEALING and st.charges > 0:
-                        if self.realistic:
-                            if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
-                                return
-                            self.pmode = PlayerMode.PM_SPELL
-                            self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
-                            self._pending_self_cast = ("heal_charge", st.id)
-                            return
-                        st.charges -= 1
-                        self.hp = min(self.max_hp, self.hp + 12 + self.plevel * 2)
-                elif self.mana >= 12:
-                    if self.realistic:
                         if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
                             return
                         self.pmode = PlayerMode.PM_SPELL
                         self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
-                        self._pending_self_cast = ("heal_spell", 12)
+                        self._pending_self_cast = ("heal_charge", st.id)
                         return
-                    self.mana -= 12
-                    self.hp = min(self.max_hp, self.hp + 12 + self.plevel * 2)
-            elif self.rspell == SpellID.MANA_SHIELD and self.rspl_type == SpellType.SPELL and self.mana >= 20:
-                if self.realistic:
+                elif self.mana >= 12:
                     if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
                         return
                     self.pmode = PlayerMode.PM_SPELL
                     self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
-                    self._pending_self_cast = ("mana_shield", 20)
+                    self._pending_self_cast = ("heal_spell", 12)
                     return
-                self.mana -= 20
-                self.mana_shield = True
-            elif self.realistic:
+            elif self.rspell == SpellID.MANA_SHIELD and self.rspl_type == SpellType.SPELL and self.mana >= 20:
+                if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
+                    return
+                self.pmode = PlayerMode.PM_SPELL
+                self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
+                self._pending_self_cast = ("mana_shield", 20)
+                return
+            else:
                 if self.rspell == SpellID.ITEM_REPAIR and self.rspl_type == SpellType.SKILL:
                     self.cursor = CursorId.CURSOR_REPAIR
                     return
@@ -1802,16 +1741,13 @@ class InteractiveDAPIServer:
                         None,
                     )
                     if hit_m is not None:
-                        if self.realistic:
-                            self._pending_attack_target = hit_m.index
-                            self.pmode = PlayerMode.PM_SPELL
-                            self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
-                        else:
-                            self._resolve_player_attack(fmap, hit_m, is_bow=False, use_spell=True)
+                        self._pending_attack_target = hit_m.index
+                        self.pmode = PlayerMode.PM_SPELL
+                        self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
             return
 
         if cname == "attackXY":
-            if self.realistic and self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_ATTACK, PlayerMode.PM_RATTACK, PlayerMode.PM_SPELL}:
+            if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_ATTACK, PlayerMode.PM_RATTACK, PlayerMode.PM_SPELL}:
                 return
             tx, ty = int(cmd.attackXY.x), int(cmd.attackXY.y)
             is_bow = (
@@ -1828,35 +1764,24 @@ class InteractiveDAPIServer:
                         None,
                     )
                     if hit_m is not None:
-                        if self.realistic:
-                            self._pending_attack_target = hit_m.index
-                            self._pending_attack_xy = None
-                            self.pmode = PlayerMode.PM_RATTACK
-                            total_t = self._attack_action_ticks(is_bow=True, use_spell=False)
-                            self._action_ticks_left = total_t
-                            self._attack_hit_tick = max(1, total_t // 2)
-                        else:
-                            self._resolve_player_attack(fmap, hit_m, is_bow=True, use_spell=False)
+                        self._pending_attack_target = hit_m.index
+                        self._pending_attack_xy = None
+                        self.pmode = PlayerMode.PM_RATTACK
+                        total_t = self._attack_action_ticks(is_bow=True, use_spell=False)
+                        self._action_ticks_left = total_t
+                        self._attack_hit_tick = max(1, total_t // 2)
             elif (not is_bow) and max(abs(tx - self.px), abs(ty - self.py)) <= 1:
-                if self.realistic:
-                    self._pending_attack_target = None
-                    self._pending_attack_xy = (tx, ty)
-                    self.pmode = PlayerMode.PM_ATTACK
-                    total_t = self._attack_action_ticks(is_bow=False, use_spell=False)
-                    self._action_ticks_left = total_t
-                    self._attack_hit_tick = max(1, total_t // 2)
-                else:
-                    hit_m = next(
-                        (m for m in fmap.monsters if m.mode != MonsterMode.DEATH and m.x == tx and m.y == ty),
-                        None,
-                    )
-                    if hit_m is not None:
-                        self._resolve_player_attack(fmap, hit_m, is_bow=False, use_spell=False)
+                self._pending_attack_target = None
+                self._pending_attack_xy = (tx, ty)
+                self.pmode = PlayerMode.PM_ATTACK
+                total_t = self._attack_action_ticks(is_bow=False, use_spell=False)
+                self._action_ticks_left = total_t
+                self._attack_hit_tick = max(1, total_t // 2)
             return
 
         if cname == "disarmTrap":
             idx = cmd.disarmTrap.index
-            if self.realistic and self.cursor != CursorId.CURSOR_DISARM:
+            if self.cursor != CursorId.CURSOR_DISARM:
                 return
             for obj in fmap.objects:
                 if obj.index == idx and max(abs(obj.x - self.px), abs(obj.y - self.py)) <= 2:
@@ -1867,7 +1792,7 @@ class InteractiveDAPIServer:
 
         if cname == "identifyItem":
             iid = cmd.identifyItem.ID
-            if self.realistic and self.cursor == CursorId.CURSOR_IDENTIFY:
+            if self.cursor == CursorId.CURSOR_IDENTIFY:
                 if iid in self.items:
                     self.items[iid].identified = True
                 self.cursor = CursorId.CURSOR_HAND
@@ -1881,7 +1806,7 @@ class InteractiveDAPIServer:
 
         if cname == "skillRepair":
             iid = cmd.skillRepair.ID
-            if self.realistic and self.cursor != CursorId.CURSOR_REPAIR:
+            if self.cursor != CursorId.CURSOR_REPAIR:
                 return
             it = self.items.get(iid)
             if self.hero_class == HeroClass.WARRIOR and it is not None and it.max_dur > 2 and it.max_dur != DUR_INDESTRUCTIBLE:
@@ -1892,7 +1817,7 @@ class InteractiveDAPIServer:
 
         if cname == "skillRecharge":
             iid = cmd.skillRecharge.ID
-            if self.realistic and self.cursor != CursorId.CURSOR_RECHARGE:
+            if self.cursor != CursorId.CURSOR_RECHARGE:
                 return
             it = self.items.get(iid)
             if self.hero_class == HeroClass.SORCERER and it is not None and it.max_charges > 2:
@@ -1919,7 +1844,14 @@ class InteractiveDAPIServer:
             target = cmd.putCursorItem.target
             if 0 <= target < 7:
                 held_it = self.items.get(self.hold_item)
-                if self.realistic and target == EquipSlot.LEFTHAND and self._is_two_handed(held_it):
+                if held_it is not None:
+                    if (
+                        self._total_str() < held_it.min_str
+                        or self._total_dex() < held_it.min_dex
+                        or self._total_mag() < held_it.min_mag
+                    ):
+                        return
+                if target == EquipSlot.LEFTHAND and self._is_two_handed(held_it):
                     # Authentic D1: equipping a 2-handed weapon unequips any RIGHTHAND shield
                     rh_id = self.inv_body[EquipSlot.RIGHTHAND]
                     if rh_id >= 0:
@@ -1933,7 +1865,7 @@ class InteractiveDAPIServer:
                             return
                         else:
                             return
-                elif self.realistic and target == EquipSlot.RIGHTHAND:
+                elif target == EquipSlot.RIGHTHAND:
                     # Authentic D1: equipping a shield unequips any 2-handed weapon in LEFTHAND
                     lh_id = self.inv_body[EquipSlot.LEFTHAND]
                     if lh_id >= 0 and self._is_two_handed(self.items.get(lh_id)):
@@ -1952,14 +1884,9 @@ class InteractiveDAPIServer:
                 self.hold_item = old
             elif EquipSlot.INV1 <= target <= EquipSlot.INV40:
                 slot = target - EquipSlot.INV1
-                if self.realistic:
-                    held_it = self.items.get(self.hold_item)
-                    if held_it is not None and self._place_in_inv(held_it, prefer_cell=slot):
-                        self.hold_item = -1
-                else:
-                    old = self.inv_list[slot]
-                    self.inv_list[slot] = self.hold_item
-                    self.hold_item = old
+                held_it = self.items.get(self.hold_item)
+                if held_it is not None and self._place_in_inv(held_it, prefer_cell=slot):
+                    self.hold_item = -1
             elif EquipSlot.BELT1 <= target <= EquipSlot.BELT8:
                 slot = target - EquipSlot.BELT1
                 old = self.spd_list[slot]
@@ -1979,15 +1906,18 @@ class InteractiveDAPIServer:
         if self.currlevel == 0:
             if cname == "talk":
                 tx, ty = cmd.talk.targetX, cmd.talk.targetY
-                gx, gy = (62, 63) if self.realistic else (22, 22)
-                px_npc, py_npc = (55, 79) if self.realistic else (28, 22)
-                cx, cy = (55, 42) if self.realistic else (25, 28)
+                gx, gy = (62, 63)
+                px_npc, py_npc = (55, 79)
+                cx, cy = (55, 42)
+                ax, ay = (74, 48)
                 if abs(tx - gx) <= 1 and abs(ty - gy) <= 1 and max(abs(self.px - gx), abs(self.py - gy)) <= 3:
                     self.active_store = "griswold_root"
                 elif abs(tx - px_npc) <= 1 and abs(ty - py_npc) <= 1 and max(abs(self.px - px_npc), abs(self.py - py_npc)) <= 3:
                     self.active_store = "pepin_root"
                 elif abs(tx - cx) <= 1 and abs(ty - cy) <= 1 and max(abs(self.px - cx), abs(self.py - cy)) <= 3:
                     self.active_store = "cain_root"
+                elif abs(tx - ax) <= 1 and abs(ty - ay) <= 1 and max(abs(self.px - ax), abs(self.py - ay)) <= 3:
+                    self.active_store = "adria_root"
                 return
             if cname == "option" and self.active_store:
                 opt = cmd.option.option
@@ -1999,48 +1929,121 @@ class InteractiveDAPIServer:
                     self.store_stock.clear()
                 elif opt == StoreOption.REPAIR and self.active_store == "griswold_root":
                     self.active_store = "griswold_repair"
-                elif opt == StoreOption.BUYBASIC and self.active_store == "griswold_root" and self.realistic:
+                elif opt == StoreOption.BUYBASIC and self.active_store == "griswold_root":
                     self.active_store = "griswold_buy"
                     self._refresh_griswold_stock()
+                elif opt == StoreOption.SELL and self.active_store == "griswold_root":
+                    self.active_store = "griswold_sell"
                 elif opt == StoreOption.HEAL and self.active_store == "pepin_root":
-                    self.hp = self.max_hp
-                    self.mana = self.max_mana
+                    self.hp = self._effective_max_hp()
+                    self.mana = self._effective_max_mana()
                 elif opt == StoreOption.BUYITEMS and self.active_store == "pepin_root":
                     self.active_store = "pepin_buy"
                     self._refresh_pepin_stock()
+                elif opt == StoreOption.BUYITEMS and self.active_store == "adria_root":
+                    self.active_store = "adria_buy"
+                    self._refresh_adria_stock()
+                elif opt == StoreOption.SELL and self.active_store == "adria_root":
+                    self.active_store = "adria_sell"
                 elif opt == StoreOption.IDENTIFYANITEM and self.active_store == "cain_root":
                     self.active_store = "cain_id"
                 return
+            if cname == "sellItem" and self.active_store in {"griswold_sell", "adria_sell"}:
+                sid = cmd.sellItem.ID
+                it = self.items.get(sid)
+                if it is not None and sid in self.inv_list and it.itype != ItemType.GOLD:
+                    is_adria_type = (
+                        it.itype in {ItemType.STAFF, ItemType.MISC}
+                        or it.misc_id in {
+                            ItemMiscId.IMISC_BOOK,
+                            ItemMiscId.IMISC_SCROLL,
+                            ItemMiscId.IMISC_STAFF,
+                            ItemMiscId.IMISC_HEAL,
+                            ItemMiscId.IMISC_FULLHEAL,
+                            ItemMiscId.IMISC_MANA,
+                            ItemMiscId.IMISC_FULLMANA,
+                            ItemMiscId.IMISC_REJUV,
+                            ItemMiscId.IMISC_FULLREJUV,
+                            ItemMiscId.IMISC_ELIXSTR,
+                            ItemMiscId.IMISC_ELIXDEX,
+                            ItemMiscId.IMISC_ELIXMAG,
+                            ItemMiscId.IMISC_ELIXVIT,
+                        }
+                    )
+                    allowed = is_adria_type if self.active_store == "adria_sell" else (not is_adria_type)
+                    if allowed:
+                        slot = self.inv_list.index(sid)
+                        self._remove_inv_slot(slot)
+                        self.items.pop(sid, None)
+                        sell_val = max(1, int(it.value) // 4)
+                        self._add_gold_to_inv(sell_val)
+                return
             if cname == "repairItem" and self.active_store == "griswold_repair":
                 it = self.items.get(cmd.repairItem.ID)
-                if it is not None and it.durability < it.max_dur and self.gold >= 30:
-                    self.gold -= 30
+                if it is not None and it.durability < it.max_dur and self._spend_gold(30):
                     it.durability = it.max_dur
                 return
-            if cname == "buyItem" and self.active_store in {"pepin_buy", "griswold_buy"}:
+            if cname == "buyItem" and self.active_store in {"pepin_buy", "griswold_buy", "adria_buy"}:
                 it = self.items.get(cmd.buyItem.ID)
                 if it is not None and self.gold >= it.value:
-                    self.gold -= it.value
                     bought = self._alloc_item(
                         name=it.name,
+                        iname=it.iname,
                         itype=it.itype,
                         misc_id=it.misc_id,
                         spell=it.spell,
+                        magical=it.magical,
+                        identified=it.identified,
                         durability=it.durability,
                         max_dur=it.max_dur,
+                        charges=it.charges,
+                        max_charges=it.max_charges,
                         min_dam=it.min_dam,
                         max_dam=it.max_dam,
                         ac=it.ac,
+                        min_str=it.min_str,
+                        min_dex=it.min_dex,
+                        min_mag=it.min_mag,
+                        pl_dam=it.pl_dam,
+                        pl_to_hit=it.pl_to_hit,
+                        pl_ac=it.pl_ac,
+                        pl_hp=it.pl_hp,
+                        pl_mana=it.pl_mana,
+                        pl_fr=it.pl_fr,
+                        pl_lr=it.pl_lr,
+                        pl_mr=it.pl_mr,
+                        pl_str=it.pl_str,
+                        pl_dex=it.pl_dex,
+                        pl_mag=it.pl_mag,
+                        pl_vit=it.pl_vit,
+                        pl_light=it.pl_light,
+                        dmg_red=it.dmg_red,
+                        flags=it.flags,
                         value=it.value,
                     )
-                    self._add_to_inv_or_belt(bought)
-                    if self.active_store == "griswold_buy" and it.id in self.store_stock:
+                    if not self._add_to_inv_or_belt(bought):
+                        self.items.pop(bought.id, None)
+                        return
+                    self._spend_gold(it.value)
+                    is_unlimited = (
+                        (
+                            self.active_store == "pepin_buy"
+                            and it.misc_id in {ItemMiscId.IMISC_HEAL, ItemMiscId.IMISC_FULLHEAL}
+                        )
+                        or (
+                            self.active_store == "adria_buy"
+                            and (
+                                it.misc_id in {ItemMiscId.IMISC_MANA, ItemMiscId.IMISC_FULLMANA}
+                                or (it.misc_id == ItemMiscId.IMISC_SCROLL and it.spell == SpellID.TOWN_PORTAL)
+                            )
+                        )
+                    )
+                    if not is_unlimited and it.id in self.store_stock:
                         self.store_stock.remove(it.id)
                 return
             if cname == "identifyStoreItem" and self.active_store == "cain_id":
                 it = self.items.get(cmd.identifyStoreItem.ID)
-                if it is not None and not it.identified and self.gold >= 80:
-                    self.gold -= 80
+                if it is not None and not it.identified and self._spend_gold(100):
                     it.identified = True
                 return
 
@@ -2050,8 +2053,7 @@ class InteractiveDAPIServer:
         # Authentic DevilutionX 2-tick engine dispatch latency for world actions
         # (a newer move/operate/get arriving before dispatch overwrites the queued one).
         if (
-            self.realistic
-            and not getattr(self, "_executing_queued_cmd", False)
+            not getattr(self, "_executing_queued_cmd", False)
             and cname in {"move", "operateObject", "getItem"}
         ):
             if self.pmode in {
@@ -2078,21 +2080,20 @@ class InteractiveDAPIServer:
 
         if cname == "move":
             tx, ty = int(cmd.move.targetX), int(cmd.move.targetY)
-            if self.realistic:
-                if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_ATTACK, PlayerMode.PM_RATTACK, PlayerMode.PM_SPELL}:
-                    return
-                if (
-                    self.pmode in {PlayerMode.PM_WALK_NORTHWARDS, PlayerMode.PM_WALK_SOUTHWARDS, PlayerMode.PM_WALK_SIDEWAYS}
-                    and self._pending_walk_target == (tx, ty)
-                ):
-                    return
-                step = self._next_step_toward(fmap, self.px, self.py, tx, ty)
-                if step is not None:
-                    self._pending_walk_target = (tx, ty)
-                    self.futx, self.futy = step
-                    self.pmode = PlayerMode.PM_WALK_SIDEWAYS
-                    self._action_ticks_left = 8
+            if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_ATTACK, PlayerMode.PM_RATTACK, PlayerMode.PM_SPELL}:
                 return
+            if (
+                self.pmode in {PlayerMode.PM_WALK_NORTHWARDS, PlayerMode.PM_WALK_SOUTHWARDS, PlayerMode.PM_WALK_SIDEWAYS}
+                and self._pending_walk_target == (tx, ty)
+            ):
+                return
+            step = self._next_step_toward(fmap, self.px, self.py, tx, ty)
+            if step is not None:
+                self._pending_walk_target = (tx, ty)
+                self.futx, self.futy = step
+                self.pmode = PlayerMode.PM_WALK_SIDEWAYS
+                self._action_ticks_left = 8
+            return
             step = self._next_step_toward(fmap, self.px, self.py, tx, ty)
             if step is not None:
                 self.px, self.py = step
@@ -2106,7 +2107,7 @@ class InteractiveDAPIServer:
 
         if cname == "operateObject":
             idx = cmd.operateObject.index
-            op_range = 1 if self.realistic else 2
+            op_range = 1
             for obj in fmap.objects:
                 if obj.index == idx:
                     if max(abs(obj.x - self.px), abs(obj.y - self.py)) <= op_range:
@@ -2188,8 +2189,8 @@ class InteractiveDAPIServer:
                         elif obj.otype in {ObjectId.OBJ_SHRINEL, ObjectId.OBJ_SHRINER, ObjectId.OBJ_GOATSHRINE, ObjectId.OBJ_CAULDRON} and not obj.used:
                             obj.used = True
                             if obj.shrine_type == ShrineType.DIVINE:
-                                self.hp = self.max_hp
-                                self.mana = self.max_mana
+                                self.hp = self._effective_max_hp()
+                                self.mana = self._effective_max_mana()
                                 for _ in range(self.rng.randint(1, 2)):
                                     pot_s = self._alloc_item(
                                         name="Potion of Full Rejuvenation" if self.currlevel >= 5 else "Potion of Healing",
@@ -2201,7 +2202,7 @@ class InteractiveDAPIServer:
                             elif obj.shrine_type in {ShrineType.QUIET, ShrineType.EERIE}:
                                 self.base_mag += 2
                                 self.max_mana += 4 if self.hero_class == HeroClass.SORCERER else 2
-                                self.mana = min(self.max_mana, self.mana + 4)
+                                self.mana = min(self._effective_max_mana(), self.mana + 4)
                             elif obj.shrine_type == ShrineType.CREEPY:
                                 self.base_str += 2
                             elif obj.shrine_type == ShrineType.ABANDONED:
@@ -2225,7 +2226,7 @@ class InteractiveDAPIServer:
                                             it_e.misc_id = ItemMiscId.IMISC_FULLREJUV if is_full else ItemMiscId.IMISC_REJUV
                                             it_e.name = "Potion of Full Rejuvenation" if is_full else "Potion of Rejuvenation"
                             elif obj.shrine_type == ShrineType.CRYPTIC:
-                                self.mana = self.max_mana
+                                self.mana = self._effective_max_mana()
                             elif obj.shrine_type == ShrineType.MAGICAL:
                                 self.mana_shield = True
                             elif obj.shrine_type == ShrineType.THAUMATURGIC:
@@ -2258,7 +2259,7 @@ class InteractiveDAPIServer:
                                 self.max_mana = max(0, self.max_mana - 6)
                                 self.mana = min(self.mana, self.max_mana)
                         return
-                    elif self.realistic:
+                    else:
                         adj_targets = [
                             (obj.x + dx, obj.y + dy)
                             for dx in (-1, 0, 1)
@@ -2290,14 +2291,11 @@ class InteractiveDAPIServer:
                 else:
                     step = self._next_step_toward(fmap, self.px, self.py, it.x, it.y)
                     if step is not None:
-                        if self.realistic:
-                            self._pending_walk_target = (it.x, it.y)
-                            self._pending_get_item_id = iid
-                            self.futx, self.futy = step
-                            self.pmode = PlayerMode.PM_WALK_SIDEWAYS
-                            self._action_ticks_left = 7
-                        else:
-                            self.px, self.py = step
+                        self._pending_walk_target = (it.x, it.y)
+                        self._pending_get_item_id = iid
+                        self.futx, self.futy = step
+                        self.pmode = PlayerMode.PM_WALK_SIDEWAYS
+                        self._action_ticks_left = 7
             return
 
         if cname == "setSpell":
@@ -2310,7 +2308,7 @@ class InteractiveDAPIServer:
             target = next((m for m in fmap.monsters if m.index == midx and m.mode != MonsterMode.DEATH), None)
             if target is None:
                 return
-            if self.realistic and self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_ATTACK, PlayerMode.PM_RATTACK, PlayerMode.PM_SPELL}:
+            if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_ATTACK, PlayerMode.PM_RATTACK, PlayerMode.PM_SPELL}:
                 return
             dist = max(abs(target.x - self.px), abs(target.y - self.py))
             is_bow = (
@@ -2340,42 +2338,80 @@ class InteractiveDAPIServer:
             use_spell = (cname == "castMonster" and has_mem_spell and self.mana >= spell_cost) or use_charges
             attack_range = 7 if (is_bow or use_spell) else 1
             if dist <= attack_range:
-                if self.realistic:
-                    self._pending_attack_target = midx
-                    self._pending_attack_xy = None
-                    self.pmode = PlayerMode.PM_SPELL if use_spell else (PlayerMode.PM_RATTACK if is_bow else PlayerMode.PM_ATTACK)
-                    total_t = self._attack_action_ticks(is_bow=is_bow, use_spell=use_spell)
-                    self._action_ticks_left = total_t
-                    self._attack_hit_tick = max(1, total_t // 2)
-                    return
-                self._resolve_player_attack(fmap, target, is_bow=is_bow, use_spell=use_spell)
+                self._pending_attack_target = midx
+                self._pending_attack_xy = None
+                self.pmode = PlayerMode.PM_SPELL if use_spell else (PlayerMode.PM_RATTACK if is_bow else PlayerMode.PM_ATTACK)
+                total_t = self._attack_action_ticks(is_bow=is_bow, use_spell=use_spell)
+                self._action_ticks_left = total_t
+                self._attack_hit_tick = max(1, total_t // 2)
+                return
             else:
                 step = self._next_step_toward(fmap, self.px, self.py, target.x, target.y)
                 if step is not None:
-                    if self.realistic:
-                        if (
-                            self.pmode in {PlayerMode.PM_WALK_NORTHWARDS, PlayerMode.PM_WALK_SOUTHWARDS, PlayerMode.PM_WALK_SIDEWAYS}
-                            and self._pending_attack_target == midx
-                        ):
-                            return
-                        self._pending_walk_target = (target.x, target.y)
-                        self._pending_attack_target = midx
-                        self.futx, self.futy = step
-                        self.pmode = PlayerMode.PM_WALK_SIDEWAYS
-                        self._action_ticks_left = 8
-                    else:
-                        self.px, self.py = step
-                        self.pmode = PlayerMode.PM_WALK_SIDEWAYS
+                    if (
+                        self.pmode in {PlayerMode.PM_WALK_NORTHWARDS, PlayerMode.PM_WALK_SOUTHWARDS, PlayerMode.PM_WALK_SIDEWAYS}
+                        and self._pending_attack_target == midx
+                    ):
+                        return
+                    self._pending_walk_target = (target.x, target.y)
+                    self._pending_attack_target = midx
+                    self.futx, self.futy = step
+                    self.pmode = PlayerMode.PM_WALK_SIDEWAYS
+                    self._action_ticks_left = 8
             return
 
-    def _total_mag(self) -> int:
-        mag = self.base_mag
+    def _iter_active_equipped(self):
         for iid in self.inv_body:
             if iid >= 0 and iid in self.items:
                 it = self.items[iid]
                 if it.max_dur == DUR_INDESTRUCTIBLE or it.max_dur <= 0 or it.durability > 0:
-                    mag += it.pl_mag
-        return max(0, mag)
+                    yield it
+
+    def _total_str(self) -> int:
+        return max(0, self.base_str + sum(it.pl_str for it in self._iter_active_equipped()))
+
+    def _total_dex(self) -> int:
+        return max(0, self.base_dex + sum(it.pl_dex for it in self._iter_active_equipped()))
+
+    def _total_mag(self) -> int:
+        return max(0, self.base_mag + sum(it.pl_mag for it in self._iter_active_equipped()))
+
+    def _total_vit(self) -> int:
+        return max(0, self.base_vit + sum(it.pl_vit for it in self._iter_active_equipped()))
+
+    def _item_hp_bonus(self) -> int:
+        pl_hp = 0
+        pl_vit = 0
+        for it in self._iter_active_equipped():
+            pl_hp += it.pl_hp
+            pl_vit += it.pl_vit
+        if self.hero_class == HeroClass.WARRIOR:
+            vit_hp = pl_vit * 2
+        elif self.hero_class == HeroClass.ROGUE:
+            vit_hp = (pl_vit * 3) // 2
+        else:
+            vit_hp = pl_vit
+        return pl_hp + vit_hp
+
+    def _item_mana_bonus(self) -> int:
+        pl_mana = 0
+        pl_mag = 0
+        for it in self._iter_active_equipped():
+            pl_mana += it.pl_mana
+            pl_mag += it.pl_mag
+        if self.hero_class == HeroClass.SORCERER:
+            mag_mana = pl_mag * 2
+        elif self.hero_class == HeroClass.ROGUE:
+            mag_mana = (pl_mag * 3) // 2
+        else:
+            mag_mana = pl_mag
+        return pl_mana + mag_mana
+
+    def _effective_max_hp(self) -> int:
+        return max(1, self.max_hp + self._item_hp_bonus())
+
+    def _effective_max_mana(self) -> int:
+        return max(0, self.max_mana + self._item_mana_bonus())
 
     def _spell_mana_cost(self, sp_id: int) -> int:
         base_costs = {
@@ -2392,8 +2428,6 @@ class InteractiveDAPIServer:
             int(SpellID.STONE_CURSE): (60, 40),
         }
         base_c, min_c = base_costs.get(int(sp_id), (6, 3))
-        if not self.realistic:
-            return base_c
         slvl = max(1, self.spell_levels.get(int(sp_id), 1))
         return max(min_c, base_c - (slvl - 1))
 
@@ -2567,9 +2601,9 @@ class InteractiveDAPIServer:
                     if any(k in lname_l for k in ("vampire", "bat", "stealing")):
                         mana_leech_pct += 0.05 if "vampire" in lname_l else 0.03
                 if life_leech_pct > 0.0:
-                    self.hp = min(self.max_hp, self.hp + max(1, int(dmg * min(0.15, life_leech_pct))))
+                    self.hp = min(self._effective_max_hp(), self.hp + max(1, int(dmg * min(0.15, life_leech_pct))))
                 if mana_leech_pct > 0.0 and self.max_mana > 0:
-                    self.mana = min(self.max_mana, self.mana + max(1, int(dmg * min(0.15, mana_leech_pct))))
+                    self.mana = min(self._effective_max_mana(), self.mana + max(1, int(dmg * min(0.15, mana_leech_pct))))
             self.pmode = PlayerMode.PM_RATTACK if is_bow else PlayerMode.PM_ATTACK
             self._swing_counter += 1
             if not is_bow and self.rng.random() < 0.10:
@@ -2681,8 +2715,9 @@ class InteractiveDAPIServer:
             return
         ilvl_m = compute_ilvl(max(1, int(target.mlvl)), self.difficulty)
         if roll < 0.893:
-            # Gold drop (30.3%): credit directly to avoid bloating frame.itemData with uncollected ground piles
-            self.gold += self.rng.randint(5 * ilvl_m, 15 * ilvl_m + 10)
+            # DevilutionX gold drop formula: 5 * ilvl + Rnd[10 * ilvl] (spawned as real ground pile in realistic mode)
+            g_amt = self.rng.randint(5 * ilvl_m, max(5 * ilvl_m, 15 * ilvl_m - 1))
+            self._spawn_gold_pile(fmap, target.x, target.y, g_amt)
             return
         # Item drop (10.7%): consumables dominate early Cathedral qlvl pool, equipment grows deeper
         cons_prob = 0.55 if ilvl_m <= 4 else (0.45 if ilvl_m <= 10 else 0.35)
@@ -2702,12 +2737,12 @@ class InteractiveDAPIServer:
             fmap.ground_items.append(pot.id)
         elif "leoric" in tname:
             pot = self._alloc_item(
-                name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=250, x=target.x, y=target.y
+                name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=600, x=target.x, y=target.y
             )
             fmap.ground_items.append(pot.id)
         elif "lazarus" in tname or "diablo" in tname:
             pot = self._alloc_item(
-                name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=250, x=target.x, y=target.y
+                name="Potion of Full Rejuvenation", itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_FULLREJUV, value=600, x=target.x, y=target.y
             )
             fmap.ground_items.append(pot.id)
         elif self.rng.random() < 0.45:
@@ -2735,45 +2770,206 @@ class InteractiveDAPIServer:
             y=obj.y,
             dropped_uniques=self._dropped_uniques,
         )
-        self.gold += gold_bonus
+        if gold_bonus > 0:
+            self._spawn_gold_pile(fmap, obj.x, obj.y, gold_bonus)
         for kw in item_kws:
             it = self._alloc_item(**kw)
             fmap.ground_items.append(it.id)
 
+    def _store_level(self) -> int:
+        # DevilutionX: Multi = clamp(clvl // 2 + 2, 6, 16); Solo = clamp(max_dlvl + 2, 6, 16).
+        # Using clvl // 2 + 2 clamped to [6, 16] (with diff >= 1 floor 12 to reflect cleared Normal).
+        lvl = max(6, min(16, int(self.plevel) // 2 + 2))
+        if int(self.difficulty) >= 1:
+            lvl = max(lvl, 12)
+        return lvl
+
     def _refresh_pepin_stock(self) -> None:
+        # DevilutionX SpawnHealer: unlimited Healing (50g) & Full Healing (150g),
+        # plus 7-14 random items (Scroll of Healing, Rejuvenation 120g, Full Rejuv 600g,
+        # and Str/Dex/Mag Elixirs 5000g at high level/difficulty). No Scroll of Identify.
+        stock_key = (int(self.difficulty), int(self.plevel))
+        if getattr(self, "_pepin_stock_key", None) == stock_key and self.store_stock:
+            return
+        self._pepin_stock_key = stock_key
         self.store_stock.clear()
-        for name, misc_id, spell, val in (
-            ("Potion of Healing", ItemMiscId.IMISC_HEAL, SpellID.NULL, 60),
-            ("Potion of Full Rejuvenation", ItemMiscId.IMISC_FULLREJUV, SpellID.NULL, 160),
-            ("Scroll of Identify", ItemMiscId.IMISC_SCROLL, SpellID.IDENTIFY, 90),
-        ):
+        unlimited: list[tuple[str, int, int, int]] = [
+            ("Potion of Healing", ItemMiscId.IMISC_HEAL, SpellID.NULL, 50),
+            ("Potion of Full Healing", ItemMiscId.IMISC_FULLHEAL, SpellID.NULL, 150),
+        ]
+        for name, misc_id, spell, val in unlimited:
+            it = self._alloc_item(name=name, itype=ItemType.MISC, misc_id=misc_id, spell=spell, value=val)
+            self.store_stock.append(it.id)
+        extra_pool: list[tuple[str, int, int, int]] = [
+            ("Scroll of Healing", ItemMiscId.IMISC_SCROLL, SpellID.HEALING, 50),
+            ("Potion of Rejuvenation", ItemMiscId.IMISC_REJUV, SpellID.NULL, 120),
+            ("Potion of Full Rejuvenation", ItemMiscId.IMISC_FULLREJUV, SpellID.NULL, 600),
+        ]
+        if int(self.difficulty) >= 1 and int(self.plevel) >= 15 or int(self.plevel) >= 26:
+            extra_pool.extend([
+                ("Elixir of Strength", ItemMiscId.IMISC_ELIXSTR, SpellID.NULL, 5000),
+                ("Elixir of Dexterity", ItemMiscId.IMISC_ELIXDEX, SpellID.NULL, 5000),
+                ("Elixir of Magic", ItemMiscId.IMISC_ELIXMAG, SpellID.NULL, 5000),
+            ])
+        extra_count = self.rng.randint(7, 14)
+        for name, misc_id, spell, val in self.rng.choices(extra_pool, k=extra_count):
             it = self._alloc_item(name=name, itype=ItemType.MISC, misc_id=misc_id, spell=spell, value=val)
             self.store_stock.append(it.id)
 
-    def _refresh_griswold_stock(self) -> None:
+    def _refresh_adria_stock(self) -> None:
+        # DevilutionX SpawnWitch: unlimited Mana (50g), Full Mana (150g), Town Portal scroll (200g),
+        # plus 7-14 random items drawn from scrolls (incl. Identify 100g), books, charged staves,
+        # potions (Mana/Full Mana/Rejuv/Full Rejuv), and Str/Dex/Mag elixirs (at high level/diff).
+        stock_key = (int(self.difficulty), int(self.plevel))
+        if getattr(self, "_adria_stock_key", None) == stock_key and self.store_stock:
+            return
+        self._adria_stock_key = stock_key
         self.store_stock.clear()
-        stock = (
-            ("Cap", ItemType.HELM, 2, 15, 0, 0, 30),
-            ("Rags", ItemType.LIGHT_ARMOR, 4, 18, 0, 0, 35),
-            ("Cloak", ItemType.LIGHT_ARMOR, 6, 20, 0, 0, 65),
-            ("Buckler", ItemType.SHIELD, 4, 16, 0, 0, 55),
-            ("Skull Cap", ItemType.HELM, 4, 20, 0, 0, 95),
-            ("Quilted Armor", ItemType.LIGHT_ARMOR, 8, 24, 0, 0, 150),
-            ("Club", ItemType.MACE, 0, 20, 1, 6, 40),
-            ("Short Bow", ItemType.BOW, 0, 30, 1, 4, 100),
-        )
-        for name, itype, ac, dur, min_d, max_d, val in stock:
+        s_lvl = self._store_level()
+        unlimited: list[tuple[str, int, int, int]] = [
+            ("Potion of Mana", ItemMiscId.IMISC_MANA, SpellID.NULL, 50),
+            ("Potion of Full Mana", ItemMiscId.IMISC_FULLMANA, SpellID.NULL, 150),
+            ("Scroll of Town Portal", ItemMiscId.IMISC_SCROLL, SpellID.TOWN_PORTAL, 200),
+        ]
+        for name, misc_id, spell, val in unlimited:
+            it = self._alloc_item(name=name, itype=ItemType.MISC, misc_id=misc_id, spell=spell, value=val)
+            self.store_stock.append(it.id)
+
+        scroll_pool: list[tuple[str, int, int]] = [
+            ("Scroll of Identify", SpellID.IDENTIFY, 100),
+            ("Scroll of Healing", SpellID.HEALING, 50),
+            ("Scroll of Town Portal", SpellID.TOWN_PORTAL, 200),
+            ("Scroll of Infravision", SpellID.INFRAVISION, 150),
+            ("Scroll of Firebolt", SpellID.FIREBOLT, 50),
+            ("Scroll of Lightning", SpellID.LIGHTNING, 150),
+        ]
+        book_pool: list[tuple[str, int, int, int]] = [
+            ("Book of Firebolt", SpellID.FIREBOLT, 500, 1),
+            ("Book of Healing", SpellID.HEALING, 500, 1),
+            ("Book of Holy Bolt", SpellID.HOLY_BOLT, 500, 1),
+            ("Book of Charged Bolt", SpellID.CHARGED_BOLT, 1000, 1),
+            ("Book of Town Portal", SpellID.TOWN_PORTAL, 500, 4),
+            ("Book of Firewall", SpellID.FIREWALL, 1500, 4),
+            ("Book of Lightning", SpellID.LIGHTNING, 2000, 6),
+            ("Book of Fireball", SpellID.FIREBALL, 2000, 8),
+            ("Book of Stone Curse", SpellID.STONE_CURSE, 2000, 6),
+            ("Book of Teleport", SpellID.TELEPORT, 4000, 12),
+            ("Book of Mana Shield", SpellID.MANA_SHIELD, 4000, 8),
+            ("Book of Chain Lightning", SpellID.CHAIN_LIGHTNING, 3000, 10),
+        ]
+        eligible_books = [(n, sp, v) for n, sp, v, ql in book_pool if ql <= s_lvl]
+        staff_pool: list[tuple[str, int, int, int, int, int]] = [
+            ("Staff of Firebolt", SpellID.FIREBOLT, 24, 40, 400, 1),
+            ("Staff of Charged Bolt", SpellID.CHARGED_BOLT, 28, 40, 500, 1),
+            ("Staff of Holy Bolt", SpellID.HOLY_BOLT, 24, 40, 600, 1),
+            ("Staff of Healing", SpellID.HEALING, 20, 40, 800, 1),
+            ("Staff of Identify", SpellID.IDENTIFY, 10, 20, 1000, 6),
+            ("Staff of Town Portal", SpellID.TOWN_PORTAL, 12, 24, 900, 4),
+            ("Staff of Fireball", SpellID.FIREBALL, 20, 36, 1200, 8),
+            ("Staff of Lightning", SpellID.LIGHTNING, 20, 36, 1200, 6),
+        ]
+        eligible_staves = [(n, sp, mn, mx, v) for n, sp, mn, mx, v, ql in staff_pool if ql <= s_lvl]
+        pot_pool: list[tuple[str, int, int]] = [
+            ("Potion of Mana", ItemMiscId.IMISC_MANA, 50),
+            ("Potion of Full Mana", ItemMiscId.IMISC_FULLMANA, 150),
+            ("Potion of Rejuvenation", ItemMiscId.IMISC_REJUV, 120),
+            ("Potion of Full Rejuvenation", ItemMiscId.IMISC_FULLREJUV, 600),
+        ]
+        elix_pool: list[tuple[str, int, int]] = [
+            ("Elixir of Strength", ItemMiscId.IMISC_ELIXSTR, 5000),
+            ("Elixir of Dexterity", ItemMiscId.IMISC_ELIXDEX, 5000),
+            ("Elixir of Magic", ItemMiscId.IMISC_ELIXMAG, 5000),
+        ]
+        allow_elix = (int(self.difficulty) >= 1 and int(self.plevel) >= 15) or int(self.plevel) >= 26
+        extra_count = self.rng.randint(7, 14)
+        for _ in range(extra_count):
+            roll = self.rng.random()
+            if roll < 0.25:
+                sname, sspell, sval = self.rng.choice(scroll_pool)
+                it = self._alloc_item(name=sname, itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_SCROLL, spell=sspell, value=sval)
+            elif roll < 0.50 and eligible_books:
+                bname, bspell, bval = self.rng.choice(eligible_books)
+                it = self._alloc_item(name=bname, itype=ItemType.MISC, misc_id=ItemMiscId.IMISC_BOOK, spell=bspell, value=bval)
+            elif roll < 0.78 and eligible_staves:
+                sname, sspell, min_chg, max_chg, sval = self.rng.choice(eligible_staves)
+                chg = self.rng.randint(min_chg, max_chg)
+                it = self._alloc_item(
+                    name="Short Staff",
+                    iname=sname,
+                    itype=ItemType.STAFF,
+                    misc_id=ItemMiscId.IMISC_STAFF,
+                    spell=sspell,
+                    magical=ItemQuality.MAGIC,
+                    identified=True,
+                    durability=25,
+                    max_dur=25,
+                    charges=chg,
+                    max_charges=chg,
+                    min_dam=2,
+                    max_dam=4,
+                    value=sval,
+                )
+            elif roll < 0.94 or not allow_elix:
+                pname, pmisc, pval = self.rng.choice(pot_pool)
+                it = self._alloc_item(name=pname, itype=ItemType.MISC, misc_id=pmisc, value=pval)
+            else:
+                ename, emisc, eval_ = self.rng.choice(elix_pool)
+                it = self._alloc_item(name=ename, itype=ItemType.MISC, misc_id=emisc, value=eval_)
+            self.store_stock.append(it.id)
+
+    def _refresh_griswold_stock(self) -> None:
+        # DevilutionX SpawnSmith: 10-19 random non-magical base items (no staves in Diablo 1)
+        # + 6 magical/premium items. Scale basic qlvl from 6 (clvl 1) up to 30 so high-level
+        # heroes can see Splint/Plate/Gothic/Full Plate Mail (qlvl 17-25 in item_drops.py).
+        stock_key = (int(self.difficulty), int(self.plevel))
+        if getattr(self, "_griswold_stock_key", None) == stock_key and self.store_stock:
+            return
+        self._griswold_stock_key = stock_key
+        self.store_stock.clear()
+        shop_cats = {"armor", "helm", "shield", "sword", "mace", "axe", "bow"}
+        max_qlvl = max(6, min(30, int(self.plevel) + 4))
+        eligible = [spec for spec in BASE_ITEMS if spec.category in shop_cats and spec.qlvl <= max_qlvl]
+        if not eligible:
+            return
+        weights = [spec.weight for spec in eligible]
+        stock_count = self.rng.randint(10, 19)
+        chosen = self.rng.choices(eligible, weights=weights, k=stock_count)
+        for spec in chosen:
+            ac = self.rng.randint(spec.min_ac, spec.max_ac) if spec.max_ac > 0 else 0
             it = self._alloc_item(
-                name=name,
-                itype=itype,
+                name=spec.name,
+                itype=spec.itype,
                 ac=ac,
-                durability=dur,
-                max_dur=dur,
-                min_dam=min_d,
-                max_dam=max_d,
-                value=val,
+                durability=spec.dur,
+                max_dur=spec.dur,
+                min_dam=spec.min_dam,
+                max_dam=spec.max_dam,
+                min_str=spec.min_str,
+                min_dex=spec.min_dex,
+                min_mag=spec.min_mag,
+                value=spec.value,
             )
             self.store_stock.append(it.id)
+
+        # DevilutionX SpawnPremium: 6 magical items scaling with character level (clvl - 2 to clvl + 3, cap 30)
+        for slot_idx in range(6):
+            prem_ilvl = max(1, min(30, int(self.plevel) - 2 + slot_idx))
+            pool_kind = "weapon" if slot_idx % 2 == 0 else "armor"
+            kw = generate_equipment_kwargs(
+                self.rng,
+                ilvl=prem_ilvl,
+                x=0,
+                y=0,
+                onlygood=True,
+                allow_unique=False,
+                pool_kind=pool_kind,
+            )
+            # Griswold doesn't sell staves in Diablo 1
+            if kw.get("itype") == ItemType.STAFF:
+                continue
+            kw["identified"] = True
+            prem_it = self._alloc_item(**kw)
+            self.store_stock.append(prem_it.id)
 
     def _find_identify_scroll(self) -> tuple[str, int] | None:
         for i, iid in enumerate(self.inv_list):
@@ -2795,33 +2991,26 @@ class InteractiveDAPIServer:
         if it is None:
             return
         if it.misc_id == ItemMiscId.IMISC_HEAL:
-            if self.realistic:
-                if self.hero_class == HeroClass.WARRIOR:
-                    heal_amt = max(10, int(self.max_hp * self.rng.uniform(0.375, 0.625)))
-                elif self.hero_class == HeroClass.ROGUE:
-                    heal_amt = max(8, int(self.max_hp * self.rng.uniform(0.25, 0.50)))
-                else:
-                    heal_amt = max(6, int(self.max_hp * self.rng.uniform(0.125, 0.375)))
-                self.hp = min(self.max_hp, self.hp + heal_amt)
+            if self.hero_class == HeroClass.WARRIOR:
+                heal_amt = max(10, int(self._effective_max_hp() * self.rng.uniform(0.375, 0.625)))
+            elif self.hero_class == HeroClass.ROGUE:
+                heal_amt = max(8, int(self._effective_max_hp() * self.rng.uniform(0.25, 0.50)))
             else:
-                self.hp = min(self.max_hp, self.hp + max(18, int(self.max_hp * 0.42)))
+                heal_amt = max(6, int(self._effective_max_hp() * self.rng.uniform(0.125, 0.375)))
+            self.hp = min(self._effective_max_hp(), self.hp + heal_amt)
         elif it.misc_id == ItemMiscId.IMISC_FULLHEAL:
-            self.hp = self.max_hp
+            self.hp = self._effective_max_hp()
         elif it.misc_id == ItemMiscId.IMISC_MANA:
-            self.mana = min(self.max_mana, self.mana + max(15, int(self.max_mana * 0.45)))
+            self.mana = min(self._effective_max_mana(), self.mana + max(15, int(self._effective_max_mana() * 0.45)))
         elif it.misc_id == ItemMiscId.IMISC_REJUV:
-            if self.realistic:
-                self.hp = min(self.max_hp, self.hp + max(8, int(self.max_hp * self.rng.uniform(0.35, 0.55))))
-                self.mana = min(self.max_mana, self.mana + max(8, int(self.max_mana * self.rng.uniform(0.35, 0.55))))
-            else:
-                self.hp = self.max_hp
-                self.mana = self.max_mana
+            self.hp = min(self._effective_max_hp(), self.hp + max(8, int(self._effective_max_hp() * self.rng.uniform(0.35, 0.55))))
+            self.mana = min(self._effective_max_mana(), self.mana + max(8, int(self._effective_max_mana() * self.rng.uniform(0.35, 0.55))))
         elif it.misc_id == ItemMiscId.IMISC_FULLREJUV:
-            self.hp = self.max_hp
-            self.mana = self.max_mana
+            self.hp = self._effective_max_hp()
+            self.mana = self._effective_max_mana()
         elif it.misc_id == ItemMiscId.IMISC_BOOK and it.spell > 0:
             # Authentic Diablo 1: reading a Spell Book learns the spell and raises its slvl (up to 15) if MAG >= min_mag
-            if self.realistic and self._total_mag() < it.min_mag:
+            if self._total_mag() < it.min_mag:
                 return
             sp = int(it.spell)
             self.mem_spells |= 1 << (sp - 1)
@@ -2868,9 +3057,9 @@ class InteractiveDAPIServer:
             hp_gain = 2 if self.hero_class in {HeroClass.WARRIOR, HeroClass.ROGUE} else 1
             mana_gain = 1 if self.hero_class == HeroClass.WARRIOR else 2
             self.max_hp += hp_gain
-            self.hp = self.max_hp
+            self.hp = self._effective_max_hp()
             self.max_mana += mana_gain
-            self.mana = self.max_mana
+            self.mana = self._effective_max_mana()
         if (
             self.nightmare_remakes > 0
             and self.difficulty == Difficulty.NIGHTMARE
@@ -2915,6 +3104,9 @@ class InteractiveDAPIServer:
     def _apply_nightmare_remake(self) -> None:
         self._nightmare_remake_pending = False
         self.nightmare_remakes += 1
+        self._griswold_stock_key = None
+        self._pepin_stock_key = None
+        self._adria_stock_key = None
         for lvl in range(1, LEVELS_PER_DIFFICULTY + 1):
             self.floors.pop((Difficulty.NIGHTMARE, lvl), None)
         self._descend_to(9)
@@ -2972,7 +3164,7 @@ class InteractiveDAPIServer:
     def _resolve_scroll_cast(self, scroll_id: int, spell_id: int) -> None:
         if spell_id == int(SpellID.HEALING):
             heal_amt = max(15, int(self.max_hp * 0.45))
-            self.hp = min(self.max_hp, self.hp + heal_amt)
+            self.hp = min(self._effective_max_hp(), self.hp + heal_amt)
         elif spell_id == int(SpellID.TOWN_PORTAL) and self.currlevel > 0:
             self.currlevel = 0
             fmap0 = self._ensure_floor(self.difficulty, 0)
@@ -3026,7 +3218,7 @@ class InteractiveDAPIServer:
             if self._pending_operate_idx is not None:
                 oidx = self._pending_operate_idx
                 self._pending_operate_idx = None
-                op_range = 1 if self.realistic else 2
+                op_range = 1
                 for obj in fmap.objects:
                     if obj.index == oidx and max(abs(obj.x - self.px), abs(obj.y - self.py)) <= op_range:
                         if obj.otype in {ObjectId.OBJ_L1LDOOR, ObjectId.OBJ_L1RDOOR}:
@@ -3046,8 +3238,7 @@ class InteractiveDAPIServer:
                             obj.solid = False
                             obj.selectable = False
                             if (
-                                self.realistic
-                                and not obj.disarmed
+                                not obj.disarmed
                                 and obj.otype in {ObjectId.OBJ_TCHEST1, ObjectId.OBJ_TCHEST2, ObjectId.OBJ_TCHEST3}
                             ):
                                 self._apply_damage(10 + self.currlevel * 2)
@@ -3104,11 +3295,11 @@ class InteractiveDAPIServer:
                     st_c = self.items.get(sc_val)
                     if st_c is not None and st_c.charges > 0:
                         st_c.charges -= 1
-                        self.hp = min(self.max_hp, self.hp + 12 + self.plevel * 2)
+                        self.hp = min(self._effective_max_hp(), self.hp + 12 + self.plevel * 2)
                 elif sc_kind == "heal_spell":
                     if self.mana >= sc_val:
                         self.mana -= sc_val
-                        self.hp = min(self.max_hp, self.hp + 12 + self.plevel * 2)
+                        self.hp = min(self._effective_max_hp(), self.hp + 12 + self.plevel * 2)
                 elif sc_kind == "mana_shield":
                     if self.mana >= sc_val:
                         self.mana -= sc_val
@@ -3627,7 +3818,7 @@ class InteractiveDAPIServer:
         f.gnDifficulty = self.difficulty
         f.currlevel = self.currlevel
         f.fps = 20
-        f.cursor = self.cursor if self.realistic else 1
+        f.cursor = self.cursor
         f.chrflag = self.chrflag
         f.invflag = self.invflag
         f.qtextflag = self.qtextflag
@@ -3643,25 +3834,27 @@ class InteractiveDAPIServer:
         p.plrlevel = self.currlevel
         p._px = self.px
         p._py = self.py
-        p._pfutx = self.futx if self.realistic else self.px
-        p._pfuty = self.futy if self.realistic else self.py
+        p._pfutx = self.futx
+        p._pfuty = self.futy
         p._pRSpell = self.rspell
         p._pRsplType = self.rspl_type
         p._pMemSpells = self.mem_spells
         p._pAblSpells = self.abl_spells
-        p._pStrength = self.base_str
+        p._pStrength = self._total_str()
         p._pBaseStr = self.base_str
         p._pMagic = self._total_mag()
         p._pBaseMag = self.base_mag
-        p._pDexterity = self.base_dex
+        p._pDexterity = self._total_dex()
         p._pBaseDex = self.base_dex
-        p._pVitality = self.base_vit
+        p._pVitality = self._total_vit()
         p._pBaseVit = self.base_vit
         p._pStatPts = self.stat_pts
-        p._pHitPoints = display_to_raw_hp(self.hp)
-        p._pMaxHP = display_to_raw_hp(self.max_hp)
-        p._pMana = display_to_raw_hp(self.mana)
-        p._pMaxMana = display_to_raw_hp(self.max_mana)
+        eff_max_hp = self._effective_max_hp()
+        eff_max_mana = self._effective_max_mana()
+        p._pHitPoints = display_to_raw_hp(min(self.hp, eff_max_hp))
+        p._pMaxHP = display_to_raw_hp(eff_max_hp)
+        p._pMana = display_to_raw_hp(min(self.mana, eff_max_mana))
+        p._pMaxMana = display_to_raw_hp(eff_max_mana)
         p.pManaShield = self.mana_shield
         p._pGold = self.gold
         p.HoldItem = self.hold_item
@@ -3762,19 +3955,12 @@ class InteractiveDAPIServer:
 
         # Towners & Store UI
         if self.currlevel == 0:
-            towners = (
-                [
-                    (0, 1, 62, 63, "Griswold"),
-                    (1, 4, 55, 79, "Pepin"),
-                    (2, 3, 55, 42, "Cain"),
-                ]
-                if self.realistic
-                else [
-                    (0, 1, 22, 22, "Griswold"),
-                    (1, 4, 28, 22, "Pepin"),
-                    (2, 3, 25, 28, "Cain"),
-                ]
-            )
+            towners = [
+                (0, 1, 62, 63, "Griswold"),
+                (1, 4, 55, 79, "Pepin"),
+                (2, 3, 55, 42, "Cain"),
+                (3, 5, 74, 48, "Adria"),
+            ]
             for tid, ttype, tx, ty, tname in towners:
                 tw = f.townerData.add()
                 tw.ID = tid
@@ -3789,15 +3975,12 @@ class InteractiveDAPIServer:
                     tw._ty = -1
                     tw._tName = ""
 
-            gris_opts = (
-                [StoreOption.REPAIR, StoreOption.BUYBASIC, StoreOption.SELL, StoreOption.EXIT]
-                if self.realistic
-                else [StoreOption.REPAIR, StoreOption.SELL, StoreOption.EXIT]
-            )
+            gris_opts = [StoreOption.REPAIR, StoreOption.BUYBASIC, StoreOption.SELL, StoreOption.EXIT]
             store_map = {
                 "griswold_root": (1, gris_opts, []),
                 "pepin_root": (3, [StoreOption.HEAL, StoreOption.BUYITEMS, StoreOption.EXIT], []),
                 "cain_root": (5, [StoreOption.IDENTIFYANITEM, StoreOption.EXIT], []),
+                "adria_root": (10, [StoreOption.BUYITEMS, StoreOption.SELL, StoreOption.EXIT], []),
             }
             if self.active_store in store_map:
                 stflag, opts, _ = store_map[self.active_store]
@@ -3809,8 +3992,39 @@ class InteractiveDAPIServer:
                 for iid in list(self.inv_body) + list(self.inv_list):
                     if iid >= 0 and self.items[iid].durability < self.items[iid].max_dur:
                         f.storeItems.append(iid)
-            elif self.active_store in {"pepin_buy", "griswold_buy"}:
-                f.stextflag = 4 if self.active_store == "pepin_buy" else 7
+            elif self.active_store in {"griswold_sell", "adria_sell"}:
+                f.stextflag = 8 if self.active_store == "griswold_sell" else 12
+                f.storeOption.append(StoreOption.BACK)
+                for iid in self.inv_list:
+                    if iid < 0 or iid not in self.items:
+                        continue
+                    it = self.items[iid]
+                    if it.itype == ItemType.GOLD:
+                        continue
+                    is_adria_type = (
+                        it.itype in {ItemType.STAFF, ItemType.MISC}
+                        or it.misc_id in {
+                            ItemMiscId.IMISC_BOOK,
+                            ItemMiscId.IMISC_SCROLL,
+                            ItemMiscId.IMISC_STAFF,
+                            ItemMiscId.IMISC_HEAL,
+                            ItemMiscId.IMISC_FULLHEAL,
+                            ItemMiscId.IMISC_MANA,
+                            ItemMiscId.IMISC_FULLMANA,
+                            ItemMiscId.IMISC_REJUV,
+                            ItemMiscId.IMISC_FULLREJUV,
+                            ItemMiscId.IMISC_ELIXSTR,
+                            ItemMiscId.IMISC_ELIXDEX,
+                            ItemMiscId.IMISC_ELIXMAG,
+                            ItemMiscId.IMISC_ELIXVIT,
+                        }
+                    )
+                    if (self.active_store == "adria_sell" and is_adria_type) or (
+                        self.active_store == "griswold_sell" and not is_adria_type
+                    ):
+                        f.storeItems.append(iid)
+            elif self.active_store in {"pepin_buy", "griswold_buy", "adria_buy"}:
+                f.stextflag = 4 if self.active_store == "pepin_buy" else (7 if self.active_store == "griswold_buy" else 11)
                 f.storeOption.append(StoreOption.BACK)
                 for sid in self.store_stock:
                     f.storeItems.append(sid)
@@ -3898,10 +4112,7 @@ class InteractiveDAPIServer:
                     self.tick += 1
                     continue
 
-                if self.realistic:
-                    self._advance_realistic_tick()
-                else:
-                    self.pmode = PlayerMode.PM_STAND
+                self._advance_realistic_tick()
                 issued_command = False
                 for m in batch:
                     if m.WhichOneof("msg") != "command":
@@ -3959,10 +4170,7 @@ class InteractiveDAPIServer:
             self.tick += 1
             return self.build_frame()
 
-        if self.realistic:
-            self._advance_realistic_tick()
-        else:
-            self.pmode = PlayerMode.PM_STAND
+        self._advance_realistic_tick()
 
         issued_command = False
         for cmd in commands:

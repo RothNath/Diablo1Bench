@@ -292,6 +292,10 @@ AFFIXES: tuple[AffixSpec, ...] = (
     AffixSpec("of the Heavens", False, 21, _ALL_CATS, pl_all_stats=(12, 15), val_add=3000),
     AffixSpec("of the Zodiac", False, 30, _JEWEL_CATS, pl_all_stats=(16, 20), val_add=5000),
     AffixSpec("of Blocking", False, 5, frozenset({"shield"}), flags=FAST_BLOCK_FLAG, val_add=800),
+    AffixSpec("of Readiness", False, 1, _ALL_WEP_CATS, val_add=300),
+    AffixSpec("of Swiftness", False, 5, _ALL_WEP_CATS, val_add=900),
+    AffixSpec("of Speed", False, 11, _ALL_WEP_CATS, val_add=1800),
+    AffixSpec("of Haste", False, 21, _ALL_WEP_CATS, val_add=3500),
     AffixSpec("of Balance", False, 1, _ARM_CATS, dmg_red=(1, 1), val_add=250),
     AffixSpec("of Stability", False, 10, _ARM_CATS, dmg_red=(1, 2), val_add=600),
     AffixSpec("of Harmony", False, 20, _ARM_CATS, dmg_red=(2, 3), val_add=1200),
@@ -768,7 +772,7 @@ def generate_consumable_kwargs(
         return {"name": "Potion of Mana", "itype": ItemType.MISC, "misc_id": ItemMiscId.IMISC_MANA, "value": 50, "x": x, "y": y}
     if roll < 0.74:
         if rng.random() < full_rejuv_prob:
-            return {"name": "Potion of Full Rejuvenation", "itype": ItemType.MISC, "misc_id": ItemMiscId.IMISC_FULLREJUV, "value": 250, "x": x, "y": y}
+            return {"name": "Potion of Full Rejuvenation", "itype": ItemType.MISC, "misc_id": ItemMiscId.IMISC_FULLREJUV, "value": 600, "x": x, "y": y}
         return {"name": "Potion of Rejuvenation", "itype": ItemType.MISC, "misc_id": ItemMiscId.IMISC_REJUV, "value": 120, "x": x, "y": y}
     if roll < 0.90:
         sc_items, sc_cum = _SCROLLS_BY_ILVL[clamped]
@@ -829,7 +833,7 @@ def generate_container_drops(
         if r < 0.75:
             return [], 0
         if r < 0.875:
-            return [], rng.randint(5 * dlvl, 15 * dlvl + 10)
+            return [], rng.randint(5 * ilvl_1x, max(5 * ilvl_1x, 15 * ilvl_1x - 1))
         if rng.random() < 0.70:
             return [generate_consumable_kwargs(rng, ilvl=ilvl_1x, x=x, y=y)], 0
         return [
@@ -851,7 +855,7 @@ def generate_container_drops(
     for _ in range(rolls):
         r = rng.random()
         if r < 0.25:
-            gold_out += rng.randint(8 * dlvl, 25 * dlvl + 15)
+            gold_out += rng.randint(5 * ilvl_2x, max(5 * ilvl_2x, 15 * ilvl_2x - 1))
         elif r < 0.65:
             items_out.append(generate_consumable_kwargs(rng, ilvl=ilvl_1x, x=x, y=y))
         else:
