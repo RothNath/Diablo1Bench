@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import json
 from pathlib import Path
-from typing import Any
 
 from dait.constants import (
     BLACK_DEATH_SUBSTR,
@@ -26,8 +25,6 @@ from dait.constants import (
 from dait.proto import game_pb2
 from dait.replay.models import (
     MIN_PLAUSIBLE_DIABLO_CLEAR_LEVEL,
-    ReplayFooter,
-    ReplayHeader,
     ReplayKeyMoment,
     ReplayVerificationReport,
 )

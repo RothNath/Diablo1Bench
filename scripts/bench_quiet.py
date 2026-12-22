@@ -111,7 +111,7 @@ async def _run_one(
                 its = {it.ID: it for it in frame.itemData}
                 hpots = sum(
                     1
-                    for iid in list(p.SpdList) + list(p.InvList)
+                    for iid in list(p.SpdList) + list(p.InvList) + ([p.HoldItem] if p.HoldItem >= 0 else [])
                     if iid >= 0 and iid in its and its[iid]._iMiscId in HEALING_POTION_MISC_IDS
                 )
                 lh_id = p.InvBody[EquipSlot.LEFTHAND] if len(p.InvBody) > EquipSlot.LEFTHAND else -1

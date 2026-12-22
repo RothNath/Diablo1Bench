@@ -9,7 +9,6 @@ from dait.constants import (
     HeroClass,
     ItemType,
     MonsterMode,
-    PlayerMode,
     SpellID,
     SpellType,
     raw_to_display_hp,
@@ -152,6 +151,13 @@ class TacticalCombatController:
         self._bd_adj_kite_pos: tuple[int, int] | None = None
         self._retreat_dest_counts: dict[tuple[int, int], int] = {}
         self._retreat_dest_floor: tuple[int, int] | None = None
+        self._rogue_door_ambush: tuple[tuple[int, int], tuple[int, int], int] | None = None
+        self._rogue_door_blind_shots: int = 0
+        self._rogue_door_shot_cd: int = 0
+        self._rogue_door_cooldown: int = 0
+        self._shaman_stall_pos: tuple[int, int] | None = None
+        self._shaman_stall_ticks: int = 0
+        self._shaman_stall_retreat_ticks: int = 0
 
     def _local_player(self, frame: game_pb2.FrameUpdate):
         for p in frame.playerData:
@@ -342,6 +348,92 @@ class TacticalCombatController:
         self._moves_since_attack = 0
         self._bd_adj_kite_fails = 0
         self._bd_adj_kite_pos = None
+        self._rogue_door_ambush = None
+        self._rogue_door_blind_shots = 0
+        self._rogue_door_shot_cd = 0
+        self._rogue_door_cooldown = 0
+
+    def _find_rogue_door_pullback(
+        self,
+        mapper: FogOfWarMapper,
+        mem: FloorMemory,
+        px: int,
+        py: int,
+        door_tile: tuple[int, int],
+        enemy_pos: tuple[int, int],
+        monster_positions: set[tuple[int, int]],
+    ) -> tuple[int, int] | None:
+        """Pick a visited walkable tile 2-4 steps behind `door_tile` with LoS through it."""
+        dx_d, dy_d = door_tile
+        # Determine doorway axis: wall on left/right => vertical doorway (0, +-1); wall on up/down => horizontal (+-1, 0)
+        if (dx_d - 1, dy_d) in mem.solid and (dx_d + 1, dy_d) in mem.solid:
+            axis = (0, 1)
+        elif (dx_d, dy_d - 1) in mem.solid and (dx_d, dy_d + 1) in mem.solid:
+            axis = (1, 0)
+        else:
+            return None
+        # Choose the side away from the enemy
+        ex, ey = enemy_pos
+        proj_e = (ex - dx_d) * axis[0] + (ey - dy_d) * axis[1]
+        if proj_e == 0:
+            # Fallback to player's current side if enemy is aligned with wall
+            proj_p = (px - dx_d) * axis[0] + (py - dy_d) * axis[1]
+            sign = 1 if proj_p >= 0 else -1
+        else:
+            sign = -1 if proj_e > 0 else 1
+        sdx, sdy = axis[0] * sign, axis[1] * sign
+
+        best: tuple[int, int] | None = None
+        best_score: tuple[int, int, int] = (999, 999, 999)
+        for dist in (2, 3, 4):
+            cx, cy = dx_d + sdx * dist, dy_d + sdy * dist
+            # Prefer straight along the axis, then slight 1-tile lateral offset if straight is blocked
+            for lat in (0, 1, -1):
+                tx = cx + axis[1] * lat
+                ty = cy + axis[0] * lat
+                cand = (tx, ty)
+                if cand in monster_positions or not mem_is_walkable_step(mem, cand):
+                    continue
+                if cand not in mem.visited_tiles and cand != (px, py):
+                    continue
+                if not mapper.has_missile_los(mem, cand, door_tile):
+                    continue
+                if any(max(abs(mx - tx), abs(my - ty)) <= 1 for mx, my in monster_positions):
+                    continue
+                score = (abs(lat), abs(dist - 3), max(abs(tx - px), abs(ty - py)))
+                if score < best_score:
+                    best_score = score
+                    best = cand
+        return best
+
+    def _find_rogue_door_blind_target(
+        self,
+        mapper: FogOfWarMapper,
+        mem: FloorMemory,
+        px: int,
+        py: int,
+        door_tile: tuple[int, int],
+    ) -> tuple[int, int] | None:
+        """Compute a tile 2-3 steps beyond `door_tile` along the doorway axis to shoot into the dark and wake enemies."""
+        dx_d, dy_d = door_tile
+        if (dx_d - 1, dy_d) in mem.solid and (dx_d + 1, dy_d) in mem.solid:
+            axis = (0, 1)
+        elif (dx_d, dy_d - 1) in mem.solid and (dx_d, dy_d + 1) in mem.solid:
+            axis = (1, 0)
+        else:
+            return None
+        proj_p = (px - dx_d) * axis[0] + (py - dy_d) * axis[1]
+        if proj_p == 0:
+            return None
+        # Shoot opposite the player's side, through the doorway
+        sign = -1 if proj_p > 0 else 1
+        sdx, sdy = axis[0] * sign, axis[1] * sign
+        for dist in (3, 2, 1):
+            tx, ty = dx_d + sdx * dist, dy_d + sdy * dist
+            if max(abs(tx - px), abs(ty - py)) <= 7 and (tx, ty) not in mem.solid:
+                if mapper.has_missile_los(mem, (px, py), (tx, ty)):
+                    return (tx, ty)
+        return None
 
     def decide_combat(
         self,
@@ -373,6 +465,9 @@ class TacticalCombatController:
         self._stone_curse_cooldown = max(0, self._stone_curse_cooldown - 1)
         self._fire_wall_cooldown = max(0, self._fire_wall_cooldown - 1)
         self._escape_cooldown = max(0, self._escape_cooldown - 1)
+        self._rogue_door_cooldown = max(0, self._rogue_door_cooldown - 1)
+        self._rogue_door_shot_cd = max(0, self._rogue_door_shot_cd - 1)
+        self._shaman_stall_retreat_ticks = max(0, self._shaman_stall_retreat_ticks - 1)
 
         p = self._local_player(frame)
         if p is None:
@@ -452,16 +547,83 @@ class TacticalCombatController:
             self._moves_since_attack = 0
             return cmd_cast_xy(px, py)
 
+        # Break Fallen Shaman resurrection loops in 1-tile chokes: XP resets
+        # _swings_on_target each kill, and the fast-path below bypasses later
+        # checks, so detect standing on the same tile near a living Shaman here
+        # and back off to pull Fallen Ones out of resurrect range.
+        shaman_nearby = any(
+            "shaman" in (m.name or "").lower()
+            and max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 8
+            for m in active_monsters
+        )
+        if not has_ranged and shaman_nearby:
+            if self._shaman_stall_pos == (px, py):
+                self._shaman_stall_ticks += 1
+            else:
+                self._shaman_stall_pos = (px, py)
+                self._shaman_stall_ticks = 0
+            if self._shaman_stall_ticks >= 15:
+                self._shaman_stall_retreat_ticks = 45
+                self._shaman_stall_ticks = 0
+        else:
+            self._shaman_stall_pos = None
+            self._shaman_stall_ticks = 0
+
+        monster_positions = {(int(m.x), int(m.y)) for m in active_monsters}
+        if self._shaman_stall_retreat_ticks > 0 and not has_ranged:
+            shaman_threats = (
+                [(int(m.x), int(m.y)) for m in adjacent_monsters]
+                if adjacent_monsters
+                else [
+                    (int(m.x), int(m.y))
+                    for m in active_monsters
+                    if max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 8
+                ]
+            )
+            if shaman_threats:
+                retreat_step = self._find_kite_step(
+                    mem,
+                    px,
+                    py,
+                    monster_positions,
+                    shaman_threats,
+                    min_threat_dist=2,
+                    require_cleared=True,
+                    max_steps=min(4, max(2, config.move_step_stride)),
+                    mapper=mapper,
+                    avoid_chokes=False,
+                )
+                if retreat_step is None:
+                    retreat_step = self._find_kite_step(
+                        mem,
+                        px,
+                        py,
+                        monster_positions,
+                        shaman_threats,
+                        min_threat_dist=2,
+                        require_cleared=False,
+                        max_steps=min(4, max(2, config.move_step_stride)),
+                        mapper=mapper,
+                        avoid_chokes=False,
+                    )
+                if retreat_step is not None:
+                    self.is_retreating = True
+                    self._moves_since_attack += 1
+                    return cmd_move(retreat_step[0], retreat_step[1])
+
         # Fast-path single adjacent melee engagement when holding choke or isolated 1v1
-        if not has_ranged and len(adjacent_monsters) == 1 and (in_choke or len(aggro_monsters) == 1):
+        if (
+            not has_ranged
+            and self._shaman_stall_retreat_ticks == 0
+            and len(adjacent_monsters) == 1
+            and (in_choke or len(aggro_monsters) == 1)
+        ):
             m_only = adjacent_monsters[0]
             prev_t = self._last_target_index
             self._reset_combat_timers()
             self._last_target_index = m_only.index
             self._swings_on_target = (self._swings_on_target + 1) if prev_t == m_only.index else 1
             return cmd_attack_monster(m_only.index)
-
-        monster_positions = {(int(m.x), int(m.y)) for m in active_monsters}
         hp_pct = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
 
         # Path-aware reachability filtering via single bounded BFS ('Dijkstra map')
@@ -857,9 +1019,139 @@ class TacticalCombatController:
         self._retreat_stall_ticks = 0
         self._last_retreat_pos = None
 
+        # Rogue doorway pullback & firing-through-doorway ambush (with timeout + blind wake-up shots into the dark)
+        if p._pClass == HeroClass.ROGUE and has_bow and config.use_doorway_kiting:
+            # Cancel ambush if an enemy gets adjacent or cooldown is active
+            if adjacent_monsters:
+                if self._rogue_door_ambush is not None:
+                    self._rogue_door_ambush = None
+            elif self._rogue_door_ambush is not None:
+                d_tile, e_pos, ticks_left = self._rogue_door_ambush
+                if ticks_left <= 0:
+                    # Timeout: enemy didn't walk forward -> move forward and grab another
+                    self._rogue_door_ambush = None
+                    self._rogue_door_cooldown = 35
+                elif not los_ranged_targets:
+                    # No enemy currently in LoS: either finish backing up through the doorway or fire wake-up shots into the dark
+                    pull_tile = self._find_rogue_door_pullback(
+                        mapper, mem, px, py, d_tile, e_pos, monster_positions
+                    )
+                    d_to_door = max(abs(px - d_tile[0]), abs(py - d_tile[1]))
+                    self._rogue_door_ambush = (d_tile, e_pos, ticks_left - 1)
+                    if pull_tile is not None and (px, py) != pull_tile and d_to_door < 2:
+                        p_back = mapper.astar_path(mem, (px, py), pull_tile, monster_positions=monster_positions)
+                        if p_back is not None and 2 <= len(p_back) <= 6:
+                            self._moves_since_attack += 1
+                            self.is_retreating = True
+                            return cmd_move(p_back[1][0], p_back[1][1])
+                    if (
+                        self._rogue_door_blind_shots < 2
+                        and self._rogue_door_shot_cd == 0
+                        and d_to_door >= 2
+                        and mapper.has_missile_los(mem, (px, py), d_tile)
+                    ):
+                        blind_tile = self._find_rogue_door_blind_target(mapper, mem, px, py, d_tile)
+                        if blind_tile is not None:
+                            self._rogue_door_blind_shots += 1
+                            self._rogue_door_shot_cd = 14
+                            self._moves_since_attack = 0
+                            return cmd_attack_xy(blind_tile[0], blind_tile[1])
+                    if d_to_door >= 2 and mapper.has_missile_los(mem, (px, py), d_tile):
+                        # Hold behind the doorway waiting for enemies to walk into arrows
+                        if self._rogue_door_blind_shots >= 2 and ticks_left <= 10:
+                            self._rogue_door_ambush = None
+                            self._rogue_door_cooldown = 35
+                        else:
+                            self.holding_choke = True
+                            return None
+                    else:
+                        self._rogue_door_ambush = None
+                        self._rogue_door_cooldown = 20
+                else:
+                    # Enemy IS in LoS! If we're still standing inside or past the doorway, back up through it first.
+                    d_to_door = max(abs(px - d_tile[0]), abs(py - d_tile[1]))
+                    pull_tile = self._find_rogue_door_pullback(
+                        mapper, mem, px, py, d_tile, e_pos, monster_positions
+                    )
+                    if pull_tile is not None and (px, py) != pull_tile and d_to_door < 2:
+                        p_back = mapper.astar_path(mem, (px, py), pull_tile, monster_positions=monster_positions)
+                        if p_back is not None and 2 <= len(p_back) <= 6:
+                            self._rogue_door_ambush = (d_tile, e_pos, ticks_left - 1)
+                            self._moves_since_attack += 1
+                            self.is_retreating = True
+                            return cmd_move(p_back[1][0], p_back[1][1])
+                    # Positioned behind the doorway with LoS: keep ticking timeout down & let normal bow firing shoot!
+                    self._rogue_door_ambush = (d_tile, e_pos, ticks_left - 1)
+            elif (
+                self._rogue_door_cooldown == 0
+                and not adjacent_monsters
+                and los_ranged_targets
+                and not in_tight_choke
+            ):
+                # Rogue stepped through a doorway and spotted an enemy: check for a doorway behind her to back through
+                nearest_m = min(
+                    los_ranged_targets,
+                    key=lambda mm: max(abs(int(mm.x) - px), abs(int(mm.y) - py)),
+                )
+                e_pos = (int(nearest_m.x), int(nearest_m.y))
+                found_door: tuple[int, int] | None = None
+                best_dd = 999
+                for ddx in range(-3, 4):
+                    for ddy in range(-3, 4):
+                        cand_d = (px + ddx, py + ddy)
+                        if cand_d == (px, py) or not mapper.is_true_doorway(mem, cand_d[0], cand_d[1]):
+                            continue
+                        dd = max(abs(ddx), abs(ddy))
+                        if dd < best_dd and mapper.has_missile_los(mem, (px, py), cand_d):
+                            # Ensure player is on the same side as or inside the doorway relative to enemy
+                            pull_c = self._find_rogue_door_pullback(
+                                mapper, mem, px, py, cand_d, e_pos, monster_positions
+                            )
+                            if pull_c is not None and pull_c != (px, py):
+                                best_dd = dd
+                                found_door = cand_d
+                if found_door is not None:
+                    pull_t = self._find_rogue_door_pullback(
+                        mapper, mem, px, py, found_door, e_pos, monster_positions
+                    )
+                    if pull_t is not None and max(abs(px - found_door[0]), abs(py - found_door[1])) <= 3:
+                        p_back = mapper.astar_path(mem, (px, py), pull_t, monster_positions=monster_positions)
+                        if p_back is not None and 2 <= len(p_back) <= 7:
+                            self._rogue_door_ambush = (found_door, e_pos, 45)
+                            self._rogue_door_blind_shots = 0
+                            self._rogue_door_shot_cd = 6
+                            self._moves_since_attack += 1
+                            self.is_retreating = True
+                            return cmd_move(p_back[1][0], p_back[1][1])
+            elif (
+                self._rogue_door_cooldown == 0
+                and not adjacent_monsters
+                and mapper.is_true_doorway(mem, px, py)
+                and (los_ranged_targets or reachable_aggro)
+            ):
+                # Standing right in the doorway and sees an enemy: back up through it and fire through!
+                m_ref = min(
+                    (los_ranged_targets or reachable_aggro),
+                    key=lambda mm: max(abs(int(mm.x) - px), abs(int(mm.y) - py)),
+                )
+                e_pos = (int(m_ref.x), int(m_ref.y))
+                pull_t = self._find_rogue_door_pullback(
+                    mapper, mem, px, py, (px, py), e_pos, monster_positions
+                )
+                if pull_t is not None and pull_t != (px, py):
+                    p_back = mapper.astar_path(mem, (px, py), pull_t, monster_positions=monster_positions)
+                    if p_back is not None and 2 <= len(p_back) <= 6:
+                        self._rogue_door_ambush = ((px, py), e_pos, 45)
+                        self._rogue_door_blind_shots = 0
+                        self._rogue_door_shot_cd = 6
+                        self._moves_since_attack += 1
+                        self.is_retreating = True
+                        return cmd_move(p_back[1][0], p_back[1][1])
+
         # Hold an already-occupied doorway choke while monsters visibly close in
         if (
             config.hold_doorway_choke
+            and not (p._pClass == HeroClass.ROGUE and has_bow)
             and ((not has_ranged) or ((has_bow or p._pClass == HeroClass.SORCERER) and not los_ranged_targets))
             and in_choke
             and not adjacent_monsters
@@ -916,19 +1208,50 @@ class TacticalCombatController:
             self._preswing_streak = 0
             self._corner_ambush_ticks = 0
 
-        # Doorway pull-and-close reset: if hurt with 3+ aggro mobs behind an adjacent open door, shut it to split/recover
-        if (
+        # Doorway pull-and-close reset: shut an adjacent open door to split/recover from packs or under-geared Unique fights
+        _lh_id_cb = p.InvBody[EquipSlot.LEFTHAND] if len(p.InvBody) > EquipSlot.LEFTHAND else -1
+        _lh_item_cb = items_by_id.get(_lh_id_cb) if (_lh_id_cb >= 0 and items_by_id is not None) else None
+        _lh_max_dam_cb = int(_lh_item_cb._iMaxDam) if _lh_item_cb is not None else 0
+        heal_pots_left = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0 and items_by_id is not None and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
+        )
+        rogue_undergeared_l1 = (
+            p._pClass == HeroClass.ROGUE
+            and has_bow
+            and int(frame.currlevel) == 1
+            and _lh_max_dam_cb <= 4
+            and int(p._pLevel) <= 2
+            and heal_pots_left <= 3
+        )
+        should_close_door_reset = (
             (not has_ranged or has_bow)
             and not adjacent_monsters
-            and hp_pct < 0.42
-            and len(reachable_aggro) >= 3
-        ):
+            and (
+                (hp_pct < 0.42 and len(reachable_aggro) >= 3)
+                or (
+                    p._pClass == HeroClass.ROGUE
+                    and has_bow
+                    and (
+                        (hp_pct < 0.62 and (len(reachable_aggro) >= 2 or any(m.unique for m in reachable_aggro)))
+                        or (rogue_undergeared_l1 and any(m.unique for m in reachable_aggro))
+                    )
+                )
+            )
+        )
+        if should_close_door_reset:
             for (dx_d, dy_d), (oidx_d, dstate_d) in mem.doors.items():
                 if dstate_d == 1 and max(abs(dx_d - px), abs(dy_d - py)) == 1 and (dx_d, dy_d) not in monster_positions:
                     if all(
                         ((m.x - px) * (dx_d - px) + (m.y - py) * (dy_d - py)) >= 0
                         for m in reachable_aggro[:3]
                     ):
+                        if rogue_undergeared_l1:
+                            for m_u in reachable_aggro:
+                                if m_u.unique:
+                                    self._ignored_monsters[m_u.index] = 120
+                        self._rogue_door_ambush = None
                         return cmd_operate_object(oidx_d)
 
         # Corner-ambush hold: once tucked behind a corner with 0 LoS to ranged kiters,
@@ -1155,7 +1478,7 @@ class TacticalCombatController:
         boss_kite = (major_boss_adj and not hold_leoric_doorway) or (
             (not in_tight_choke)
             and any(m.unique for m in adjacent_monsters)
-            and (hp_pct < 0.65 or len(adjacent_monsters) >= 2)
+            and (hp_pct < 0.70 or len(adjacent_monsters) >= 2)
         )
         holding_safe_choke = (
             in_tight_choke
@@ -1164,6 +1487,7 @@ class TacticalCombatController:
             and not (config.avoid_black_death_melee and close_bd)
             and (not major_boss_adj or hold_leoric_doorway)
             and ranged_visible <= 1
+            and self._shaman_stall_retreat_ticks == 0
         )
         early_rogue_kite = (
             p._pClass == HeroClass.ROGUE
@@ -1179,6 +1503,26 @@ class TacticalCombatController:
             if max(abs(int(m.x) - px), abs(int(m.y) - py)) <= kite_scan_radius
             and not any(sub in m.name.lower() for sub in HIGH_PRIORITY_MOB_SUBSTRS)
         ]
+        # Jarulf Ch. 5 monster speed/AI tiers (observable via name):
+        # - slow (16 ticks/tile vs player 8): zombies/ghouls/rotting/black death -> trivially kitable 1v1
+        # - fast (6-8 ticks/tile <= player 8): scavengers/horned/butcher/diablo -> backpedaling loses DPS race
+        _slow_melee_substrs = ("zombie", "ghoul", "rotting", BLACK_DEATH_SUBSTR, "flesh eater")
+        _fast_melee_substrs = (
+            "scavenger", "plague eater", "shadow beast", "bone gasher",
+            "horned", "mud runner", "frost charger", "butcher", "diablo",
+        )
+        def _is_slow_melee(m) -> bool:
+            return (not m.unique) and any(sub in (m.name or "").lower() for sub in _slow_melee_substrs)
+        def _is_fast_melee(m) -> bool:
+            return any(sub in (m.name or "").lower() for sub in _fast_melee_substrs)
+        has_slow_close = any(_is_slow_melee(m) for m in close_melee_threats)
+        has_boss_close = any(
+            any(sub in (m.name or "").lower() for sub in _major_boss_substrs)
+            for m in close_melee_threats
+        )
+        non_fast_close = [m for m in close_melee_threats if not _is_fast_melee(m)]
+        only_fast_close = bool(close_melee_threats) and not non_fast_close
+        open_space_now = mapper.open_neighbor_count(mem, px, py) >= 4
         proactive_ranged_kite = (
             has_ranged
             and not adjacent_monsters
@@ -1187,24 +1531,27 @@ class TacticalCombatController:
             and self._moves_since_attack == 0
             and bool(close_melee_threats)
             and (
-                any(
-                    any(sub in (m.name or "").lower() for sub in _major_boss_substrs)
-                    for m in close_melee_threats
-                )
-                or (hp_pct < 0.55 and len(close_melee_threats) >= 1)
-                or (heal_pots_left == 0 and hp_pct < 0.78 and len(close_melee_threats) >= 1)
-                or (not config.wait_while_busy and len(close_melee_threats) >= 2)
+                has_boss_close
+                or (open_space_now and has_slow_close)
                 or (
-                    p._pClass == HeroClass.ROGUE
-                    and mapper.open_neighbor_count(mem, px, py) >= 4
+                    not (only_fast_close and len(close_melee_threats) == 1 and hp_pct >= 0.45 and heal_pots_left > 0)
                     and (
-                        (1 <= frame.currlevel <= 2 and len(close_melee_threats) >= 2)
-                        or sum(
-                            1
-                            for m in close_melee_threats
-                            if max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 2
+                        (hp_pct < 0.55 and len(close_melee_threats) >= 1)
+                        or (heal_pots_left == 0 and hp_pct < 0.78 and len(close_melee_threats) >= 1)
+                        or (not config.wait_while_busy and len(close_melee_threats) >= 2)
+                        or (
+                            p._pClass == HeroClass.ROGUE
+                            and open_space_now
+                            and (
+                                (1 <= frame.currlevel <= 2 and len(close_melee_threats) >= 2)
+                                or sum(
+                                    1
+                                    for m in close_melee_threats
+                                    if max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 2
+                                )
+                                >= 2
+                            )
                         )
-                        >= 2
                     )
                 )
             )
@@ -1707,9 +2054,15 @@ class TacticalCombatController:
         else:
             cx_e, cy_e = float(px), float(py)
         cur_c_dist = max(abs(px - cx_e), abs(py - cy_e))
+        if mem.up_stairs is not None:
+            ux, uy = mem.up_stairs
+            cur_up_dist = max(abs(px - ux), abs(py - uy))
+        else:
+            ux, uy = 0, 0
+            cur_up_dist = 0
 
         best_step: tuple[int, int] | None = None
-        best_key: tuple[int, int, int, int, int] | None = None
+        best_key: tuple[int, int, int, int, int, int] | None = None
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
             cand = (px + dx, py + dy)
             if cand in monster_positions or not mem_is_walkable_step(mem, cand):
@@ -1723,9 +2076,14 @@ class TacticalCombatController:
                 continue
             near_fog = mapper.is_near_fog(mem, cand, radius=2)
             visited_rank = 0 if cand in mem.visited_tiles else (2 if near_fog else 1)
+            stairs_rank = (
+                0
+                if (mem.up_stairs is not None and max(abs(cand[0] - ux), abs(cand[1] - uy)) < cur_up_dist)
+                else 1
+            )
             away_rank = 0 if max(abs(cand[0] - cx_e), abs(cand[1] - cy_e)) > cur_c_dist else 1
             open8 = mapper.open_neighbor_count(mem, cand[0], cand[1])
-            key = (adj_cand, visited_rank, away_rank, open8, 0 if dx == 0 or dy == 0 else 1)
+            key = (adj_cand, visited_rank, stairs_rank, away_rank, open8, 0 if dx == 0 or dy == 0 else 1)
             if best_key is None or key < best_key:
                 best_key = key
                 best_step = cand
@@ -1754,6 +2112,12 @@ class TacticalCombatController:
             return None
 
         def _pick_one(cx: int, cy: int, min_d: int, req_clear: bool) -> tuple[int, int] | None:
+            if mem.up_stairs is not None:
+                ux_k, uy_k = mem.up_stairs
+                cur_up_k = max(abs(cx - ux_k), abs(cy - uy_k))
+            else:
+                ux_k, uy_k = 0, 0
+                cur_up_k = 0
             best_tile: tuple[int, int] | None = None
             best_score = -1e9
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
@@ -1793,24 +2157,29 @@ class TacticalCombatController:
                     and (cand[0] + ox, cand[1] + oy) not in monster_positions
                     and (cand[0] + ox, cand[1] + oy) not in mem.forbidden_adjacent
                 )
-                visited_bonus = 18.0 if cand in mem.visited_tiles else -10.0
-                fog_pen = 25.0 if near_fog else 0.0
+                visited_bonus = 22.0 if cand in mem.visited_tiles else -22.0
+                fog_pen = 45.0 if near_fog else 0.0
+                stairs_bonus = 0.0
+                if mem.up_stairs is not None:
+                    cand_up_k = max(abs(cand[0] - ux_k), abs(cand[1] - uy_k))
+                    stairs_bonus = max(-4.0, min(8.0, (cur_up_k - cand_up_k) * 5.0))
                 choke_bonus = 0.0
                 if avoid_chokes:
-                    choke_bonus = -16.0 if open_neighbors <= 3 else (-7.0 if open_neighbors <= 5 else 0.0)
+                    choke_bonus = -24.0 if open_neighbors <= 3 else (-9.0 if open_neighbors <= 5 else 0.0)
                     room_bonus = open_r2 * 1.35
                 else:
                     is_td = mapper is not None and mapper.is_true_doorway(mem, cand[0], cand[1])
                     if is_td:
                         choke_bonus = 14.0
                     elif open_neighbors <= 2:
-                        choke_bonus = -16.0
+                        choke_bonus = -28.0
                     room_bonus = 0.0 if is_td else open_r2 * 0.45
                 score = (
                     min_dist * 4.0
                     + avg_dist * 1.5
                     + open_neighbors * 0.8
                     + visited_bonus
+                    + stairs_bonus
                     + choke_bonus
                     + room_bonus
                     - fog_pen

@@ -15,13 +15,10 @@ from dait.replay import format_replay_ascii, render_replay_html, verify_replay
 from dait.rules.models import EnforcementMode
 from dait.constants import (
     DEFAULT_DEATH_CLIP_POST_SECONDS,
-    DEFAULT_MAX_RUN_WALL_SECONDS,
-    DEFAULT_MAX_THINK_TIME_SECONDS,
     DEFAULT_MAX_TOWN_WINDOW_TICKS,
     DEFAULT_RING_SEGMENT_SECONDS,
     DEFAULT_RING_SEGMENT_WRAP,
     DEFAULT_SHM_RING_ROOT,
-    DEFAULT_STALL_MAX_SECONDS,
     DEFAULT_STALL_MAX_TICKS,
     EXPECTED_ENGINE_NAME,
     CompetitionTrack,

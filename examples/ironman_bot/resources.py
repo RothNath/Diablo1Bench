@@ -2107,6 +2107,31 @@ class EpsilonResourceManager:
                     self._queue_drop_inv_item(frame, spare.ID)
                     return self.pending_actions.popleft()
 
+        # Careful gold-pile drop when inventory is genuinely cramped (free_cells <= 2)
+        if len(p.InvGrid) == 40:
+            free_cells = sum(1 for v in p.InvGrid if v == -1)
+        else:
+            free_cells = sum(1 for v in p.InvList if v == -1)
+        if free_cells <= 2:
+            gold_piles = [
+                items_by_id[iid]
+                for iid in p.InvList
+                if iid >= 0 and iid in items_by_id and items_by_id[iid]._itype == ItemType.GOLD
+            ]
+            if gold_piles:
+                gold_piles.sort(key=lambda it: int(it._iValue))
+                smallest = gold_piles[0]
+                smallest_val = int(smallest._iValue)
+                total_gold = sum(int(it._iValue) for it in gold_piles)
+                # Case A: multiple piles with >= 5000g already banked -> shed tiny stray pile (<= 500g)
+                if len(gold_piles) >= 2 and total_gold >= 5000 and smallest_val <= 500:
+                    self._queue_drop_inv_item(frame, smallest.ID)
+                    return self.pending_actions.popleft()
+                # Case B: zero free cells in dungeon -> shed trivial stray pile (<= 50g, less than 1 potion)
+                if free_cells == 0 and int(frame.currlevel) >= 3 and smallest_val <= 50:
+                    self._queue_drop_inv_item(frame, smallest.ID)
+                    return self.pending_actions.popleft()
+
         return None
 
     def _queue_equip_swap(

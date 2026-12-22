@@ -13,7 +13,6 @@ from dait.constants import (
     CursorId,
     EquipSlot,
     HeroClass,
-    ItemMiscId,
     ItemType,
     MonsterMode,
     ObjectId,
@@ -859,8 +858,6 @@ class IronmanExampleBot:
                 self._door_peek_stepback = None
             elif door_info is not None and door_info[1] == 0:
                 self._door_peek_stepback = (dpos_p, ticks_p - 1)
-            elif p._pClass == HeroClass.ROGUE and self.mapper.is_true_doorway(mem, cur_pos[0], cur_pos[1]) and active_monsters:
-                self._door_peek_stepback = None
             else:
                 self._door_peek_stepback = (dpos_p, ticks_p - 1)
                 best_back: tuple[int, int] | None = None
@@ -1429,12 +1426,14 @@ class IronmanExampleBot:
                 if near_fog_now
                 else self.config.move_step_stride
             )
+            use_wide_corners = p._pClass in {HeroClass.ROGUE, HeroClass.SORCERER}
             nxt = self.mapper.next_step_cached(
                 mem,
                 cur_pos,
                 frontier,
                 monster_positions=nav_monster_positions,
                 max_stride=explore_stride,
+                wide_corners=use_wide_corners,
             )
             if nxt is None and leoric_avoid:
                 nxt = self.mapper.next_step_cached(
@@ -1443,6 +1442,7 @@ class IronmanExampleBot:
                     frontier,
                     monster_positions=monster_positions,
                     max_stride=explore_stride,
+                    wide_corners=use_wide_corners,
                 )
             if nxt is not None:
                 self._last_goal = frontier

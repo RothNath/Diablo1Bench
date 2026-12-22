@@ -31,7 +31,6 @@ from dait.constants import (
     Difficulty,
     EquipSlot,
     ItemMiscId,
-    ItemQuality,
     ItemType,
     MonsterMode,
     PlayerMode,

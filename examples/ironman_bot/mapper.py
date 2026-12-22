@@ -52,6 +52,7 @@ class FloorMemory:
     levers: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)  # (x,y)->(index, otype)
     pulled_levers: set[tuple[int, int]] = field(default_factory=set)
     down_stairs: tuple[int, int] | None = None
+    up_stairs: tuple[int, int] | None = None
     forbidden_tiles: set[tuple[int, int]] = field(default_factory=set)
     forbidden_adjacent: set[tuple[int, int]] = field(default_factory=set)
     frontier_candidates: set[tuple[int, int]] = field(default_factory=set)
@@ -114,7 +115,10 @@ class FogOfWarMapper:
 
         lp = next((p for p in frame.playerData if p.pnum == frame.player), None)
         if lp is not None:
-            mem.visited_tiles.add((int(lp._px), int(lp._py)))
+            lpos = (int(lp._px), int(lp._py))
+            mem.visited_tiles.add(lpos)
+            if frame.currlevel > 0 and mem.up_stairs is None:
+                mem.up_stairs = lpos
         door_sig = tuple(
             (int(o.x), int(o.y), int(o.doorState), bool(o.selectable))
             for o in frame.objectData
@@ -436,11 +440,13 @@ class FogOfWarMapper:
         monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
         allow_closed_doors: bool = False,
         max_expansions: int = 2400,
+        wide_corners: bool = False,
     ) -> list[tuple[int, int]] | None:
         if start == goal:
             return [start]
 
         walkable = mem.walkable
+        solid = mem.solid
         forbidden = mem.forbidden_tiles
         forbidden_adj = mem.forbidden_adjacent
         solid_objects = mem.solid_objects
@@ -511,7 +517,21 @@ class FogOfWarMapper:
                         and (c2 not in walkable or c2 in solid_objects or (closed_doors and c2 in closed_doors))
                     ):
                         continue
-                ng = g + (25 if (nxt != goal and nxt in forbidden_adj) else 1)
+                step_cost = 25 if (nxt != goal and nxt in forbidden_adj) else 1
+                if wide_corners and nxt != goal and step_cost == 1:
+                    if (
+                        (nx + 1, ny) in solid
+                        or (nx - 1, ny) in solid
+                        or (nx, ny + 1) in solid
+                        or (nx, ny - 1) in solid
+                    ):
+                        open8 = self.open_neighbor_count(mem, nx, ny)
+                        if open8 >= 4:
+                            if self.is_near_fog(mem, nxt, radius=2):
+                                step_cost = 4
+                            elif open8 >= 5:
+                                step_cost = 2
+                ng = g + step_cost
                 prev_g = best_g.get(nxt)
                 if prev_g is None or ng < prev_g:
                     best_g[nxt] = ng
@@ -534,6 +554,7 @@ class FogOfWarMapper:
         *,
         monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
         allow_closed_doors: bool = False,
+        wide_corners: bool = False,
     ) -> list[tuple[int, int]] | None:
         if start == goal:
             return [start]
@@ -575,6 +596,7 @@ class FogOfWarMapper:
             goal,
             monster_positions=monster_positions,
             allow_closed_doors=allow_closed_doors,
+            wide_corners=wide_corners,
         )
         if path is not None and len(path) >= 2:
             mem.cached_path_goal = goal
@@ -646,6 +668,7 @@ class FogOfWarMapper:
         monster_positions: set[tuple[int, int]] = frozenset(),  # type: ignore[assignment]
         allow_closed_doors: bool = False,
         max_stride: int = 1,
+        wide_corners: bool = False,
     ) -> tuple[int, int] | None:
         if start == goal:
             return None
@@ -655,6 +678,7 @@ class FogOfWarMapper:
             goal,
             monster_positions=monster_positions,
             allow_closed_doors=allow_closed_doors,
+            wide_corners=wide_corners,
         )
         return self.pick_move_target(
             mem,
@@ -679,6 +703,13 @@ class FogOfWarMapper:
         else:
             cx_e, cy_e = float(px), float(py)
         cur_centroid_dist = max(abs(px - cx_e), abs(py - cy_e))
+
+        if mem.up_stairs is not None:
+            ux, uy = mem.up_stairs
+            cur_up_dist = max(abs(px - ux), abs(py - uy))
+        else:
+            ux, uy = 0, 0
+            cur_up_dist = 0
 
         best_score = -1e9
         best_tile: tuple[int, int] | None = None
@@ -718,11 +749,16 @@ class FogOfWarMapper:
             if step1_adj > max(1, cur_adj):
                 continue
             doorway_bonus = 22.0 if (self.is_true_doorway(mem, cx, cy) or cand_open8 <= 2) else 0.0
+            near_fog_cand = self.is_near_fog(mem, pos, radius=2)
             visited_bonus = (
-                12.0
+                18.0
                 if pos in mem.visited_tiles
-                else (-10.0 if self.is_near_fog(mem, pos, radius=2) else 0.0)
+                else (-28.0 if near_fog_cand else -14.0)
             )
+            stairs_bonus = 0.0
+            if mem.up_stairs is not None:
+                cand_up_dist = max(abs(cx - ux), abs(cy - uy))
+                stairs_bonus = max(-8.0, min(14.0, (cur_up_dist - cand_up_dist) * 2.5))
             away_bonus = min(
                 4.0,
                 (max(abs(cx - cx_e), abs(cy - cy_e)) - cur_centroid_dist) * 1.5,
@@ -731,6 +767,7 @@ class FogOfWarMapper:
                 25.0
                 + doorway_bonus
                 + visited_bonus
+                + stairs_bonus
                 + away_bonus
                 - (20.0 if unvisited_closed_alcove else 0.0)
                 - cand_open8 * 6.0
