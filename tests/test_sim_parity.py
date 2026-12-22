@@ -123,22 +123,24 @@ def test_sim_gold_pickup_merges_into_existing_stack() -> None:
     g2 = sim._alloc_item(name="Gold", itype=ItemType.GOLD, value=75, x=sim.px, y=sim.py)
     fmap.ground_items.extend([g1.id, g2.id])
 
-    # Pick up first gold pile (2-tick latency)
+    # Pick up first gold pile (2-tick latency) -> merges into existing starting gold pile
     sim.step_sync([cmd_get_item(g1.id)])
     sim.step_sync([])
     sim.step_sync([])
     assert g1.id not in fmap.ground_items
-    assert g1.id in sim.inv_list
     assert sim.gold == start_gold + 50
+    gold_slots = [iid for iid in sim.inv_list if iid >= 0 and sim.items[iid].itype == ItemType.GOLD]
+    assert len(gold_slots) == 1
+    assert sim.items[gold_slots[0]].value == start_gold + 50
 
-    # Pick up second gold pile -> merges into g1 without adding g2.id to inv_list
+    # Pick up second gold pile -> merges into same stack without adding another slot
     sim.step_sync([cmd_get_item(g2.id)])
     sim.step_sync([])
     sim.step_sync([])
     assert g2.id not in fmap.ground_items
     assert g2.id not in sim.inv_list
     assert sim.gold == start_gold + 125
-    assert sim.items[g1.id].value == 125
+    assert sim.items[gold_slots[0]].value == start_gold + 125
 
 
 def test_sim_pack_chain_aggro_flanking_and_pillars() -> None:
@@ -278,12 +280,14 @@ def test_jarulf_item_drops_qlvl_racks_cursed_and_uniques() -> None:
     item_drops = 0
     trials = 1000
     for _ in range(trials):
-        g0, i0 = sim.gold, len(fmap.ground_items)
+        i0 = len(fmap.ground_items)
         sim._spawn_mob_loot(fmap, mob)
         if len(fmap.ground_items) > i0:
-            item_drops += 1
-        elif sim.gold > g0:
-            gold_drops += 1
+            dropped = sim.items[fmap.ground_items[-1]]
+            if dropped.itype == ItemType.GOLD:
+                gold_drops += 1
+            else:
+                item_drops += 1
     assert 0.075 <= item_drops / trials <= 0.145
     assert 0.25 <= gold_drops / trials <= 0.36
 
