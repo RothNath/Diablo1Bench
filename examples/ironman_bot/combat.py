@@ -549,67 +549,63 @@ class TacticalCombatController:
 
         # Break Fallen Shaman resurrection loops in 1-tile chokes: XP resets
         # _swings_on_target each kill, and the fast-path below bypasses later
-        # checks, so detect standing on the same tile near a living Shaman here
-        # and back off to pull Fallen Ones out of resurrect range.
+        # checks, so detect standing on the same choke tile near a living Shaman
+        # and step back ONE tile along the choke/corridor to pull Fallen Ones
+        # outside the Shaman's 5-tile resurrect range while staying 1:1.
         shaman_nearby = any(
             "shaman" in (m.name or "").lower()
             and max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 8
             for m in active_monsters
         )
-        if not has_ranged and shaman_nearby:
+        monster_positions = {(int(m.x), int(m.y)) for m in active_monsters}
+        if not has_ranged and shaman_nearby and in_choke and len(adjacent_monsters) <= 1:
             if self._shaman_stall_pos == (px, py):
                 self._shaman_stall_ticks += 1
             else:
                 self._shaman_stall_pos = (px, py)
                 self._shaman_stall_ticks = 0
-            if self._shaman_stall_ticks >= 15:
-                self._shaman_stall_retreat_ticks = 45
-                self._shaman_stall_ticks = 0
+            if self._shaman_stall_ticks >= 18:
+                shaman_mobs = [
+                    m for m in active_monsters
+                    if "shaman" in (m.name or "").lower()
+                    and max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 8
+                ]
+                if shaman_mobs:
+                    sx_avg = sum(int(m.x) for m in shaman_mobs) / float(len(shaman_mobs))
+                    sy_avg = sum(int(m.y) for m in shaman_mobs) / float(len(shaman_mobs))
+                    cur_sdist = max(abs(px - sx_avg), abs(py - sy_avg))
+                    best_pull: tuple[int, int] | None = None
+                    best_key = (-1, -1, -1, -1.0, -1)
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                        nx, ny = px + dx, py + dy
+                        cand = (nx, ny)
+                        if cand in monster_positions or not mem_is_walkable_step(mem, cand):
+                            continue
+                        if not mapper.is_diag_clear(mem, px, py, dx, dy, monster_positions):
+                            continue
+                        cand_sdist = max(abs(nx - sx_avg), abs(ny - sy_avg))
+                        if cand_sdist <= cur_sdist:
+                            continue
+                        adj_c = sum(1 for mx, my in monster_positions if max(abs(mx - nx), abs(my - ny)) <= 1)
+                        if adj_c >= 2:
+                            continue
+                        is_chk_c = 1 if mapper.is_doorway_choke(mem, nx, ny) else 0
+                        open_c = mapper.open_neighbor_count(mem, nx, ny)
+                        vis_c = 1 if cand in mem.visited_tiles else 0
+                        key = (is_chk_c, -adj_c, -open_c, cand_sdist, vis_c)
+                        if key > best_key:
+                            best_key = key
+                            best_pull = cand
+                    self._shaman_stall_ticks = 0
+                    self._shaman_stall_retreat_ticks = 0
+                    if best_pull is not None:
+                        self.is_retreating = True
+                        self._moves_since_attack += 1
+                        return cmd_move(best_pull[0], best_pull[1])
         else:
             self._shaman_stall_pos = None
             self._shaman_stall_ticks = 0
-
-        monster_positions = {(int(m.x), int(m.y)) for m in active_monsters}
-        if self._shaman_stall_retreat_ticks > 0 and not has_ranged:
-            shaman_threats = (
-                [(int(m.x), int(m.y)) for m in adjacent_monsters]
-                if adjacent_monsters
-                else [
-                    (int(m.x), int(m.y))
-                    for m in active_monsters
-                    if max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 8
-                ]
-            )
-            if shaman_threats:
-                retreat_step = self._find_kite_step(
-                    mem,
-                    px,
-                    py,
-                    monster_positions,
-                    shaman_threats,
-                    min_threat_dist=2,
-                    require_cleared=True,
-                    max_steps=min(4, max(2, config.move_step_stride)),
-                    mapper=mapper,
-                    avoid_chokes=False,
-                )
-                if retreat_step is None:
-                    retreat_step = self._find_kite_step(
-                        mem,
-                        px,
-                        py,
-                        monster_positions,
-                        shaman_threats,
-                        min_threat_dist=2,
-                        require_cleared=False,
-                        max_steps=min(4, max(2, config.move_step_stride)),
-                        mapper=mapper,
-                        avoid_chokes=False,
-                    )
-                if retreat_step is not None:
-                    self.is_retreating = True
-                    self._moves_since_attack += 1
-                    return cmd_move(retreat_step[0], retreat_step[1])
+            self._shaman_stall_retreat_ticks = 0
 
         # Fast-path single adjacent melee engagement when holding choke or isolated 1v1
         if (
