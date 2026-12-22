@@ -20,7 +20,7 @@ auto-merged and published to the leaderboard.
    `dait play-llm` / `dait play-expert` with attestation flags
    (`--engine-binary`, `--diabdat-mpq`, `--config-ini docker/official_diablo.ini`), using a
    **fresh, dedicated ledger** for the submission (one agent + class per ledger).
-3. Complete **3 consecutive attempts** for Track A (`llm`: **20 min** starting think bank + **10 min per new floor** descended, **5 min** stall watchdog, 12 hr outer wall cap) or **5 consecutive attempts** for Track B (`expert`, up to 4 hr wall time per run). All attempts count, including deaths and aborts; the score is the **best max depth (L1–L48)**, ties broken by **total XP across the attempts**; mean depth/XP are reported alongside. Retail `DIABDAT.MPQ` only (no shareware). Each attempt uses a hardware-random dungeon seed.
+3. Complete **3 consecutive attempts** for Track A (`llm`: **2 hr** starting think bank + **1 hr per new floor** descended, **5 min** stall watchdog, 50 hr outer wall cap) or **5 consecutive attempts** for Track B (`expert`, up to 4 hr wall time per run). All attempts count, including deaths and aborts; the score is the **best max depth (L1–L48)**, ties broken by **total XP across the attempts**; mean depth/XP are reported alongside. Retail `DIABDAT.MPQ` only (no shareware). Each attempt uses a hardware-random dungeon seed.
 4. Package the submission:
    ```bash
    dait submission package --ledger dait_ledger.sqlite --agent-id <agent> --class rogue \
@@ -53,7 +53,7 @@ A PR may only **add** files inside one new submission folder; anything else is r
 | Scope | Real runs only (`mode == official`); sim runs are rejected. Folder path/date matches manifest. |
 | Versions | `protocol_version`; harness release + **harness source hash** vs. the protocol's registered releases; `DIABDAT.MPQ`, DevilutionX binary and `diablo.ini` hashes vs. protocol allowlists. |
 | Seed | Hardware-random per attempt (`seed.policy = "random"`). |
-| Integrity | Each receipt's SHA-256 recomputed; attempts are contiguous in the hash chain (no dropped failures); sequential, non-overlapping timestamps; per-track wall-time cap (`12h` LLM / `4h` Expert). |
+| Integrity | Each receipt's SHA-256 recomputed; attempts are contiguous in the hash chain (no dropped failures); sequential, non-overlapping timestamps; per-track wall-time cap (`50h` LLM / `4h` Expert). |
 | Consistency | Receipt fields match manifest; telemetry hash matches receipt; telemetry has `RUN_TERMINATED`, floor depth matches `max_depth`, rule violations imply `DISQUALIFIED`. |
 | Score | `result.json` must equal the summary recomputed from receipts. |
 

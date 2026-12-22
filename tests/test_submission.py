@@ -195,7 +195,7 @@ def test_per_track_attempts_and_wall_time_limits() -> None:
     spec = load_protocol("v1")
     assert spec.required_attempts_for("llm") == 3
     assert spec.required_attempts_for("expert") == 5
-    assert spec.max_run_wall_seconds_for("llm") == 43200.0
+    assert spec.max_run_wall_seconds_for("llm") == 180000.0
     assert spec.max_run_wall_seconds_for("expert") == 14400.0
     assert "0.1.0" in spec.allowed_harness_releases
     assert dait.__version__ in spec.allowed_harness_releases

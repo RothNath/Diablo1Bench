@@ -29,7 +29,7 @@ Diablo1Bench enforces the exact same **11-Rule Ironman Evaluator Proxy** (`Ironm
 ```
 
 - **Separate Leaderboards:** `track` (`llm` vs. `expert`) is recorded in the SQLite ledger and sealed inside each run's SHA-256 receipt hash (reclassifying a run breaks `verify_chain()`).
-- **Track-Appropriate Timeouts:** Track A (`--track llm`) uses a **chess-clock think bank** (`20 min` starting bank on L1 + `10 min` earned per new floor descended, `5 min` wall stall watchdog, `12h` outer wall cap) while enforcing all 11 Ironman rules identically.
+- **Track-Appropriate Timeouts:** Track A (`--track llm`) uses a **chess-clock think bank** (`2 hr` starting bank on L1 + `1 hr` earned per new floor descended, `5 min` wall stall watchdog, `50h` outer wall cap) while enforcing all 11 Ironman rules identically.
 
 ---
 

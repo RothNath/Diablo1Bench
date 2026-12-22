@@ -72,7 +72,7 @@
     "max_submission_bytes": 52428800,
     "max_run_wall_seconds": 14400.0,
     "max_run_wall_seconds_by_track": {
-      "llm": 43200.0,
+      "llm": 180000.0,
       "expert": 14400.0
     },
     "require_telemetry": true
