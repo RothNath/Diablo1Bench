@@ -765,41 +765,51 @@ class IronmanExampleBot:
                         return self._emit_cmd(cmd_operate_object(door_lb[0]), pmode=pmode_now)
                     leoric_bolt_move = nxt
             elif mem.down_stairs is None and ldist <= 2:
-                # Step away from blocking Leoric (prefer bypassing east, else pull back 2-3 tiles to draw him out of a doorway)
-                east_cands: list[tuple[tuple[int, int, int], tuple[int, int]]] = []
-                back_cands: list[tuple[tuple[int, int], tuple[int, int]]] = []
+                # Step away from blocking Leoric strictly into visited cleared tiles;
+                # never abandon a 1:1 choke to flee into unexplored/open rooms.
+                cur_open = self.mapper.open_neighbor_count(mem, cur_pos[0], cur_pos[1])
+                in_choke_now = self.mapper.is_doorway_choke(mem, cur_pos[0], cur_pos[1])
+                ux_l, uy_l = mem.up_stairs if mem.up_stairs is not None else cur_pos
+                evade_cands: list[tuple[tuple[int, int, int, int, int], tuple[int, int]]] = []
                 for ox_b in range(-3, 4):
                     for oy_b in range(-3, 4):
                         cand_l = (cur_pos[0] + ox_b, cur_pos[1] + oy_b)
-                        if cand_l == cur_pos or cand_l in monster_positions or not self.mapper.is_safe_walkable(mem, cand_l):
+                        if (
+                            cand_l == cur_pos
+                            or cand_l not in mem.visited_tiles
+                            or cand_l in monster_positions
+                            or not self.mapper.is_safe_walkable(mem, cand_l)
+                        ):
                             continue
                         d_lpos = max(abs(cand_l[0] - lpos[0]), abs(cand_l[1] - lpos[1]))
-                        if d_lpos < 2:
+                        if d_lpos < 2 or d_lpos <= ldist:
+                            continue
+                        cand_open = self.mapper.open_neighbor_count(mem, cand_l[0], cand_l[1])
+                        if in_choke_now and cur_open <= 3 and cand_open >= 5:
+                            continue
+                        cand_adj = sum(
+                            1 for mx_l, my_l in monster_positions
+                            if max(abs(mx_l - cand_l[0]), abs(my_l - cand_l[1])) <= 1
+                        )
+                        if cand_adj >= 1:
                             continue
                         p_evade = self.mapper.astar_path(
                             mem, cur_pos, cand_l, monster_positions=monster_positions | {lpos}
                         )
                         if p_evade is None or len(p_evade) < 2:
                             continue
-                        d_cur = max(abs(cand_l[0] - cur_pos[0]), abs(cand_l[1] - cur_pos[1]))
-                        if cand_l[0] > cur_pos[0]:
-                            east_cands.append(((-d_lpos, len(p_evade), -cand_l[0]), cand_l))
-                        elif d_lpos > ldist and cand_l in mem.visited_tiles:
-                            back_cands.append(((d_lpos, -d_cur), cand_l))
-                evade_goal = None
-                if east_cands:
-                    east_cands.sort()
-                    evade_goal = east_cands[0][1]
-                elif back_cands:
-                    back_cands.sort(reverse=True)
-                    evade_goal = back_cands[0][1]
-                if evade_goal is not None:
+                        is_chk_c = 1 if self.mapper.is_doorway_choke(mem, cand_l[0], cand_l[1]) else 0
+                        d_up_c = max(abs(cand_l[0] - ux_l), abs(cand_l[1] - uy_l))
+                        evade_cands.append(((is_chk_c, -cand_open, -d_up_c, d_lpos, -len(p_evade)), cand_l))
+                if evade_cands:
+                    evade_cands.sort(reverse=True)
+                    evade_goal = evade_cands[0][1]
                     nxt_ev = self.mapper.next_step_cached(
                         mem,
                         cur_pos,
                         evade_goal,
                         monster_positions=monster_positions | {lpos},
-                        max_stride=min(3, self.config.move_step_stride),
+                        max_stride=1 if in_choke_now else min(3, self.config.move_step_stride),
                     )
                     if nxt_ev is not None:
                         self._last_goal = evade_goal

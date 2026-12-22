@@ -593,16 +593,25 @@ class EpsilonResourceManager:
             and (p._pClass != HeroClass.SORCERER or (total_heals == 0 and adj_enemies == 0))
         )
         if has_heal_spell_mem:
+            is_warrior = p._pClass == HeroClass.WARRIOR
             safe_cast_hp = hp > est_max_hit * max(1, min(2, adj_enemies)) + 4
-            want_spell_heal = (
-                (adj_enemies == 0 and hp > est_max_hit + 4 and hp_pct <= max(effective_thresh, 0.58))
-                or (
-                    adj_enemies >= 1
-                    and total_heals <= 3
-                    and safe_cast_hp
-                    and hp_pct <= max(effective_thresh, 0.55)
+            if is_warrior:
+                # Out of combat: heal proactively up to 85% HP to conserve potions.
+                # In combat: NEVER drop shield blocking (PM_SPELL) when >= 2 mobs are adjacent.
+                want_spell_heal = (
+                    (adj_enemies == 0 and hp_pct <= 0.85)
+                    or (adj_enemies == 1 and total_heals <= 2 and safe_cast_hp and hp_pct <= 0.48)
                 )
-            )
+            else:
+                want_spell_heal = (
+                    (adj_enemies == 0 and hp > est_max_hit + 4 and hp_pct <= max(effective_thresh, 0.58))
+                    or (
+                        adj_enemies >= 1
+                        and total_heals <= 3
+                        and safe_cast_hp
+                        and hp_pct <= max(effective_thresh, 0.55)
+                    )
+                )
             if p._pmode == PlayerMode.PM_STAND and self._heal_cast_cooldown == 0 and want_spell_heal:
                 if mana >= 12:
                     if p._pRSpell != SpellID.HEALING or p._pRsplType != SpellType.SPELL:

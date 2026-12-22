@@ -310,7 +310,11 @@ class TacticalCombatController:
         )
         max_hp = raw_to_display_hp(p._pMaxHP)
         total_ac = sum(
-            max(0, int(items_by_id[p.InvBody[sl]]._iAC)) + max(0, int(items_by_id[p.InvBody[sl]]._iPLAC))
+            max(
+                0,
+                int(items_by_id[p.InvBody[sl]]._iAC)
+                + (int(items_by_id[p.InvBody[sl]]._iAC) * int(items_by_id[p.InvBody[sl]]._iPLAC)) // 100,
+            )
             for sl in (EquipSlot.HEAD, EquipSlot.BODY, EquipSlot.RIGHTHAND)
             if sl < len(p.InvBody) and p.InvBody[sl] >= 0 and p.InvBody[sl] in items_by_id
         )
@@ -326,7 +330,10 @@ class TacticalCombatController:
             return can_cast_ranged and (mana >= 24 or staff_charges >= 16) and heal_pots >= 2
         if p._pClass == HeroClass.ROGUE:
             return has_bow and weap is not None and int(weap._iMaxDam) >= 8 and p._pLevel >= 5 and heal_pots >= 4
-        return p._pLevel >= 4 or (total_ac >= 22 and weap_avg >= 6.0 and heal_pots >= 3 and max_hp >= 75)
+        return (
+            (p._pLevel >= 5 and heal_pots >= 4 and (max_hp >= 80 or total_ac >= 25))
+            or (total_ac >= 28 and weap_avg >= 7.0 and heal_pots >= 3 and max_hp >= 85)
+        )
 
     def _reset_combat_timers(self) -> None:
         self._choke_hold_ticks = 0
@@ -871,9 +878,10 @@ class TacticalCombatController:
             not has_ranged
             and has_nearby_shaman
             and hp_pct >= 0.45
+            and len(reachable_aggro) <= 3
             and (
                 len(adjacent_monsters) == 0
-                or (len(adjacent_monsters) == 1 and len(reachable_nearby) <= 3)
+                or (len(adjacent_monsters) == 1 and len(reachable_nearby) <= 2)
             )
         )
         ranged_visible = sum(
@@ -1711,6 +1719,7 @@ class TacticalCombatController:
                 key=lambda m: (
                     0 if (config.avoid_black_death_melee and BLACK_DEATH_SUBSTR in m.name.lower()) else 1,
                     1 if m.index in self._stalemate_avoid else 0,
+                    0 if (len(adjacent_monsters) >= 3 and hp_pct < 0.75 and _is_squishy_fast_kill(m)) else 1,
                     0 if _is_summoner(m) else 1,
                     0 if _is_high_priority_caster(m) else 1,
                     0 if (len(adjacent_monsters) >= 2 and _is_squishy_fast_kill(m)) else 1,
@@ -1894,7 +1903,7 @@ class TacticalCombatController:
             return cmd_attack_monster(target.index)
 
         # Shift pre-swing vs approaching melee mob at dist == 2 (lands first-strike hit-recovery stunlock)
-        if not has_ranged and tdist == 2 and self._preswing_streak < 2:
+        if not has_ranged and tdist == 2 and self._preswing_streak < 3:
             tname_l = (target.name or "").lower()
             is_ranged_kiter = any(
                 sub in tname_l

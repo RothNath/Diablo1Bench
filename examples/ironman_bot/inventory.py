@@ -326,16 +326,22 @@ class KnapsackManager:
                     stat = StatCommand.ADDSTR
                 else:
                     stat = StatCommand.ADDDEX if can_dex else None
-            # Warrior L3+: DEX 28 -> STR 50 -> VIT 40 -> DEX 45 -> VIT 65 -> STR 75 -> DEX 60 -> VIT 85 (survive Hell Advocates)
-            elif p._pBaseDex < 28 and can_dex:
+            # Warrior L3+: DEX 30 -> STR 40 -> VIT 35 -> DEX 38 -> STR 55 -> VIT 50 -> DEX 50 -> VIT 70 -> STR 75 -> DEX 60 -> VIT 85
+            elif p._pBaseDex < 30 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pBaseStr < 50 and can_str:
+            elif p._pBaseStr < 40 and can_str:
                 stat = StatCommand.ADDSTR
-            elif p._pBaseVit < 40 and can_vit:
+            elif p._pBaseVit < 35 and can_vit:
                 stat = StatCommand.ADDVIT
-            elif p._pBaseDex < 45 and can_dex:
+            elif p._pBaseDex < 38 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pBaseVit < 65 and can_vit:
+            elif p._pBaseStr < 55 and can_str:
+                stat = StatCommand.ADDSTR
+            elif p._pBaseVit < 50 and can_vit:
+                stat = StatCommand.ADDVIT
+            elif p._pBaseDex < 50 and can_dex:
+                stat = StatCommand.ADDDEX
+            elif p._pBaseVit < 70 and can_vit:
                 stat = StatCommand.ADDVIT
             elif p._pBaseStr < 75 and can_str:
                 stat = StatCommand.ADDSTR
