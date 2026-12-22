@@ -24,7 +24,7 @@ from dait.proto import command_pb2, game_pb2
 from dait.sdk import cmd_get_item, cmd_increase_stat, cmd_move, cmd_operate_object
 from examples.ironman_bot.config import BotConfig
 from examples.ironman_bot.mapper import FloorMemory, FogOfWarMapper
-from examples.ironman_bot.resources import find_free_grid_rect, item_grid_size
+from examples.ironman_bot.resources import find_free_grid_rect, is_two_handed_weapon, item_grid_size
 
 BASE_ARMOR_AC: dict[str, int] = {
     "rags": 2,
@@ -202,7 +202,17 @@ class KnapsackManager:
                 int(it._iMagical) != ItemQuality.NORMAL
                 and it._iIdentified
                 and int(it._iMagical) != ItemQuality.UNIQUE
-                and (it._iPLToHit < 0 or it._iPLAC < 0 or it._iPLDam < 0)
+                and (
+                    it._iPLToHit < 0
+                    or it._iPLAC < 0
+                    or it._iPLDam < 0
+                    or it._iPLStr < 0
+                    or it._iPLDex < 0
+                    or it._iPLVit < 0
+                    or it._iPLMag < 0
+                    or it._iPLHP < 0
+                    or it._iPLMana < 0
+                )
             ):
                 continue
             str_gap = it._iMinStr - p._pStrength
@@ -239,9 +249,13 @@ class KnapsackManager:
 
         # Cap-aware 48-floor Ironman stat allocation scaling survival & class damage
         if p._pClass == HeroClass.SORCERER:
-            if p._pBaseMag < 55 and can_mag:
+            if p._pBaseMag < 40 and can_mag:
                 stat: int | None = StatCommand.ADDMAG
-            elif p._pBaseVit < int(p._pBaseMag * 0.35) and can_vit:
+            elif p._pBaseVit < 28 and can_vit and p._pBaseMag >= 40:
+                stat = StatCommand.ADDVIT
+            elif p._pBaseMag < 55 and can_mag:
+                stat = StatCommand.ADDMAG
+            elif p._pBaseVit < int(p._pBaseMag * 0.45) and can_vit:
                 stat = StatCommand.ADDVIT
             elif can_mag:
                 stat = StatCommand.ADDMAG
@@ -406,17 +420,17 @@ class KnapsackManager:
             return int(eq._iAC) + max(0, int(eq._iPLAC))
 
         def _slot_low_dur_needs_backup(slot: int) -> bool:
-            if p._pClass == HeroClass.WARRIOR:
-                return False
             if slot >= len(p.InvBody) or p.InvBody[slot] < 0:
                 return False
             eq = items_by_id.get(p.InvBody[slot])
             if eq is None or eq._iMaxDur == DUR_INDESTRUCTIBLE or eq._iMaxDur <= 0:
                 return False
+            if p._pClass == HeroClass.WARRIOR:
+                return eq._iMaxDur <= 8
             return eq._iDurability <= 5 or (eq._iDurability / float(eq._iMaxDur)) <= 0.25
 
         weapon = items_by_id.get(p.InvBody[EquipSlot.LEFTHAND]) if len(p.InvBody) > EquipSlot.LEFTHAND else None
-        is_two_handed = weapon is not None and weapon._itype in {ItemType.AXE, ItemType.BOW, ItemType.STAFF}
+        is_two_handed = is_two_handed_weapon(weapon)
         has_inv_armor_backup = any(
             iid >= 0
             and iid in items_by_id
@@ -584,7 +598,17 @@ class KnapsackManager:
                 int(it._iMagical) != ItemQuality.NORMAL
                 and it._iIdentified
                 and int(it._iMagical) != ItemQuality.UNIQUE
-                and (it._iPLToHit < 0 or it._iPLAC < 0 or it._iPLDam < 0)
+                and (
+                    it._iPLToHit < 0
+                    or it._iPLAC < 0
+                    or it._iPLDam < 0
+                    or it._iPLStr < 0
+                    or it._iPLDex < 0
+                    or it._iPLVit < 0
+                    or it._iPLMag < 0
+                    or it._iPLHP < 0
+                    or it._iPLMana < 0
+                )
             ):
                 continue
             pos = (int(it._ix), int(it._iy))
@@ -660,9 +684,13 @@ class KnapsackManager:
                 if p._pClass == HeroClass.WARRIOR and it._itype not in {ItemType.SWORD, ItemType.MACE, ItemType.AXE}:
                     if not (
                         it._itype == ItemType.STAFF
-                        and (int(it._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER} or "healing" in lname)
+                        and (
+                            int(it._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER, SpellID.IDENTIFY}
+                            or "healing" in lname
+                            or "identify" in lname
+                        )
                         and (it._iCharges > 0 or it._iMaxCharges == 0 or (int(it._iMagical) > 0 and not it._iIdentified))
-                        and not any(int(st._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER} for st in held_staff_items)
+                        and not any(int(st._iSpell) == int(it._iSpell) for st in held_staff_items if int(it._iSpell) > 0)
                     ):
                         continue
                 if p._pClass == HeroClass.ROGUE and it._itype != ItemType.BOW and not (
@@ -670,9 +698,13 @@ class KnapsackManager:
                 ):
                     if not (
                         it._itype == ItemType.STAFF
-                        and (int(it._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER} or "healing" in lname)
+                        and (
+                            int(it._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER, SpellID.IDENTIFY}
+                            or "healing" in lname
+                            or "identify" in lname
+                        )
                         and (it._iCharges > 0 or it._iMaxCharges == 0 or (int(it._iMagical) > 0 and not it._iIdentified))
-                        and not any(int(st._iSpell) in {SpellID.HEALING, SpellID.HEAL_OTHER} for st in held_staff_items)
+                        and not any(int(st._iSpell) == int(it._iSpell) for st in held_staff_items if int(it._iSpell) > 0)
                     ):
                         continue
                 if p._pClass != HeroClass.SORCERER and it._itype == ItemType.STAFF:
@@ -683,13 +715,16 @@ class KnapsackManager:
                     sp = int(it._iSpell)
                     is_unid_mag = int(it._iMagical) > 0 and not it._iIdentified
                     is_heal_staff = sp in {int(SpellID.HEALING), int(SpellID.HEAL_OTHER)} or "healing" in lname
+                    is_id_staff = sp == int(SpellID.IDENTIFY) or "identify" in lname
                     is_dmg_staff = sp in _sorc_combat_staff_spells
                     has_charges = it._iCharges > 0 or it._iMaxCharges == 0
                     if not has_charges and not is_unid_mag:
                         continue
-                    if held_staff_count < 4 and (is_heal_staff or is_dmg_staff or is_unid_mag):
+                    if held_staff_count < 4 and (is_heal_staff or is_id_staff or is_dmg_staff or is_unid_mag):
                         if is_heal_staff and (sp not in held_staff_spells or held_staff_count < 3):
                             score = 94.0
+                        elif is_id_staff and sp not in held_staff_spells:
+                            score = 88.0
                         elif is_dmg_staff and sp not in held_staff_spells:
                             score = 90.0
                         elif is_unid_mag and fill_ratio < 0.78:

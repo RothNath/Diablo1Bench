@@ -545,8 +545,9 @@ class IronmanExampleBot:
                 (sl < len(p.InvBody) and p.InvBody[sl] >= 0 and p.InvBody[sl] in items_by_id
                  and items_by_id[p.InvBody[sl]]._iMaxDur not in {0, DUR_INDESTRUCTIBLE}
                  and items_by_id[p.InvBody[sl]]._iMaxDur > 2
+                 and not (sl == EquipSlot.HEAD and int(items_by_id[p.InvBody[sl]]._iAC) <= 2)
                  and (items_by_id[p.InvBody[sl]]._iMaxDur - items_by_id[p.InvBody[sl]]._iDurability) >= 3
-                 and 0 < items_by_id[p.InvBody[sl]]._iDurability <= min(4, max(1, items_by_id[p.InvBody[sl]]._iMaxDur // 3)))
+                 and 0 < items_by_id[p.InvBody[sl]]._iDurability <= min(5, max(1, items_by_id[p.InvBody[sl]]._iMaxDur // 2)))
                 for sl in (EquipSlot.LEFTHAND, EquipSlot.RIGHTHAND, EquipSlot.BODY, EquipSlot.HEAD)
             )
         )

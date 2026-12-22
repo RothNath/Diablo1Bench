@@ -1453,3 +1453,592 @@ def test_rogue_corner_ambush_holds_behind_wall_after_breaking_archer_los() -> No
     cmd2 = combat.decide_combat(f, mapper, mem, cfg)
     assert cmd2 is None
     assert combat.holding_choke is True
+
+
+def test_sorcerer_holds_choke_without_los_guards_melee_and_scales_vit() -> None:
+    """Sorcerer holds doorway chokes without missile LoS, skips Fallen melee conservation when hurt, and adds early VIT after MAG 40."""
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    # 1. Hold doorway choke when monster is nearby with no missile LoS yet
+    mapper = FogOfWarMapper()
+    combat = TacticalCombatController()
+    cfg = BotConfig.for_devilutionx()
+    f_choke = _make_bot_frame(currlevel=2, px=12, py=10, hp=45, max_hp=52, hero_class=HeroClass.SORCERER)
+    walls = {(12, 9), (12, 11), (13, 9), (13, 11), (13, 12), (14, 10), (14, 11)}
+    for x in range(10, 17):
+        for y in range(8, 14):
+            is_w = (x, y) in walls
+            f_choke.dPiece.add(x=x, y=y, solid=is_w, stopMissile=is_w, type=10 if is_w else 1)
+    f_choke.playerData[0]._pMemSpells = 1 << (SpellID.FIREBOLT - 1)
+    f_choke.playerData[0]._pMana = display_to_raw_hp(40)
+    f_choke.playerData[0]._pMaxMana = display_to_raw_hp(60)
+    f_choke.monsterData.add(index=1, name="Skeleton", x=15, y=11)
+    f_choke.monsterData.add(index=2, name="Skeleton", x=15, y=12)
+    mem_choke = mapper.update(f_choke)
+    cmd_choke = combat.decide_combat(f_choke, mapper, mem_choke, cfg)
+    assert cmd_choke is None
+    assert combat.holding_choke is True
+
+    # 2. Hurt Sorcerer (70.8% HP < 0.72, low mana, 2 pots) casts Firebolt instead of meleeing an isolated Fallen One
+    mapper2 = FogOfWarMapper()
+    combat2 = TacticalCombatController()
+    f_melee = _make_bot_frame(currlevel=1, px=10, py=10, hp=34, max_hp=48, hero_class=HeroClass.SORCERER)
+    for x in range(8, 13):
+        for y in range(8, 13):
+            f_melee.dPiece.add(x=x, y=y, solid=False, type=1)
+    for pid in (50, 51):
+        f_melee.itemData.append(data_pb2.ItemData(ID=pid, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL))
+    f_melee.playerData[0].SpdList[0] = 50
+    f_melee.playerData[0].SpdList[1] = 51
+    f_melee.playerData[0]._pMemSpells = 1 << (SpellID.FIREBOLT - 1)
+    f_melee.playerData[0]._pMana = display_to_raw_hp(12)
+    f_melee.playerData[0]._pMaxMana = display_to_raw_hp(60)
+    f_melee.playerData[0]._pRSpell = SpellID.FIREBOLT
+    f_melee.playerData[0]._pRsplType = SpellType.SPELL
+    f_melee.monsterData.add(index=7, name="Fallen One", x=11, y=10)
+    mem_melee = mapper2.update(f_melee)
+    cmd_cast = combat2.decide_combat(f_melee, mapper2, mem_melee, cfg)
+    assert cmd_cast is not None and cmd_cast.WhichOneof("command") == "castMonster"
+
+    # 3. Early VIT scaling after MAG reaches 40 (avoids staying at 20 VIT / ~50 HP through clvl 6)
+    km = KnapsackManager()
+    f_stat = _make_bot_frame(currlevel=2, px=10, py=10, hp=50, max_hp=50, hero_class=HeroClass.SORCERER)
+    f_stat.playerData[0]._pBaseMag = 40
+    f_stat.playerData[0]._pBaseVit = 20
+    f_stat.playerData[0]._pStatPts = 5
+    from dait.constants import StatCommand
+
+    cmd_stat = km.maybe_allocate_stat(f_stat)
+    assert cmd_stat is not None and cmd_stat.WhichOneof("command") == "increaseStat"
+    assert cmd_stat.increaseStat.stat == StatCommand.ADDVIT
+
+
+def test_sorcerer_spell_range_firewall_exclusion_and_los_guard() -> None:
+    """Sorcerer favors Firebolt at range>=4, excludes Fire Wall from direct-target pool, and skips blocked castMonster."""
+    mapper = FogOfWarMapper()
+    combat = TacticalCombatController()
+    cfg = BotConfig.for_devilutionx()
+    f = _make_bot_frame(currlevel=2, px=10, py=10, hp=50, max_hp=52, hero_class=HeroClass.SORCERER)
+    p = f.playerData[0]
+    p._pMemSpells = (1 << (SpellID.FIREBOLT - 1)) | (1 << (SpellID.FIREWALL - 1))
+    p._pMana = display_to_raw_hp(60)
+    p._pMaxMana = display_to_raw_hp(60)
+    p._pRSpell = SpellID.FIREWALL
+    p._pRsplType = SpellType.SPELL
+    st = data_pb2.ItemData(
+        ID=1,
+        _itype=ItemType.STAFF,
+        _iSpell=SpellID.CHARGED_BOLT,
+        _iCharges=20,
+        _iMaxCharges=30,
+        _iDurability=25,
+        _iMaxDur=25,
+        _iIdentified=True,
+    )
+    p.InvBody[EquipSlot.LEFTHAND] = 1
+    f.itemData.append(st)
+    mob = f.monsterData.add(index=5, name="Skeleton", x=15, y=10)
+    items_by_id = {1: st}
+
+    # At distance 5, Firebolt (100% dmg) beats Charged Bolt (1 bolt) and Fire Wall is never picked directly
+    far_sp = combat._ranged_spell_choice(p, items_by_id=items_by_id, target=mob, nearby_pack=3, target_dist=5)
+    assert far_sp == (int(SpellID.FIREBOLT), int(SpellType.SPELL))
+
+    # At distance 2, Charged Bolt staff (2 bolts, free mana) beats Firebolt
+    mob.x = 12
+    close_sp = combat._ranged_spell_choice(p, items_by_id=items_by_id, target=mob, nearby_pack=1, target_dist=2)
+    assert close_sp == (int(SpellID.CHARGED_BOLT), int(SpellType.CHARGES))
+
+    # With a solid pillar blocking LoS to target at dist 4, castMonster is NOT fired into the wall
+    for x in range(8, 17):
+        for y in range(8, 13):
+            is_wall = (x == 12 and y == 10)
+            f.dPiece.add(x=x, y=y, solid=is_wall, stopMissile=is_wall, type=2 if is_wall else 1)
+    mob.x = 14
+    mem = mapper.update(f)
+    cmd_blocked = combat.decide_combat(f, mapper, mem, cfg)
+    assert cmd_blocked is None or cmd_blocked.WhichOneof("command") != "castMonster"
+
+
+def test_sorcerer_keeps_charged_staff_and_recharges_inventory_staff() -> None:
+    """Sorcerer never drops a charged Holy Bolt staff for a Dagger, and recharges/keeps 0-charge staves out of combat."""
+    rm = EpsilonResourceManager()
+    cfg = BotConfig.for_devilutionx()
+    f = _make_bot_frame(currlevel=2, px=10, py=10, hp=50, max_hp=52, hero_class=HeroClass.SORCERER)
+    p = f.playerData[0]
+    p._pAblSpells = 1 << (SpellID.STAFF_RECHARGE - 1)
+    p._pMana = display_to_raw_hp(2)
+    p._pMaxMana = display_to_raw_hp(60)
+    p.InvGrid[:] = [-1] * 40
+    holy_staff = data_pb2.ItemData(
+        ID=10,
+        _itype=ItemType.STAFF,
+        _iName="Short Staff",
+        _iSpell=SpellID.HOLY_BOLT,
+        _iCharges=20,
+        _iMaxCharges=28,
+        _iDurability=25,
+        _iMaxDur=25,
+        _iIdentified=True,
+    )
+    dagger = data_pb2.ItemData(
+        ID=11,
+        _itype=ItemType.SWORD,
+        _iName="Dagger",
+        _iMinDam=1,
+        _iMaxDam=4,
+        _iDurability=16,
+        _iMaxDur=16,
+        _iIdentified=True,
+    )
+    f.itemData.extend([holy_staff, dagger])
+    p.InvBody[EquipSlot.LEFTHAND] = 10
+    p.InvList[0] = 11
+    f.monsterData.add(index=3, name="Scavenger", x=12, y=10)
+    # Non-undead target makes Holy Bolt staff score < 0, but Sorcerer must NOT swap to Dagger!
+    assert rm.maybe_maintain_equipment(f, cfg, in_combat=True) is None
+
+    # Out of combat holding a Mace with a known-safe 0-charge Charged Bolt staff in inventory -> swap it in to recharge
+    rm2 = EpsilonResourceManager()
+    f2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=50, max_hp=52, hero_class=HeroClass.SORCERER)
+    p2 = f2.playerData[0]
+    p2._pAblSpells = 1 << (SpellID.STAFF_RECHARGE - 1)
+    p2.InvGrid[:] = [20] + [-1] * 39
+    mace = data_pb2.ItemData(
+        ID=19,
+        _itype=ItemType.MACE,
+        _iName="Mace",
+        _iMinDam=1,
+        _iMaxDam=8,
+        _iDurability=30,
+        _iMaxDur=32,
+        _iIdentified=True,
+    )
+    empty_cb = data_pb2.ItemData(
+        ID=20,
+        _itype=ItemType.STAFF,
+        _iName="Short Staff",
+        _iSpell=SpellID.CHARGED_BOLT,
+        _iCharges=0,
+        _iMaxCharges=28,
+        _iDurability=24,
+        _iMaxDur=24,
+        _iIdentified=True,
+        _iMagical=ItemQuality.MAGIC,
+    )
+    f2.itemData.extend([mace, empty_cb])
+    p2.InvBody[EquipSlot.LEFTHAND] = 19
+    p2.InvList[0] = 20
+    cmd_rech = rm2.maybe_maintain_equipment(f2, cfg, in_combat=False)
+    assert cmd_rech is not None and any(
+        c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 20
+        for c in [cmd_rech, *rm2.pending_actions]
+    )
+
+    # Trimming excess weapons preserves a 0-charge rechargeable staff (ID=20)
+    rm3 = EpsilonResourceManager()
+    f3 = _make_bot_frame(currlevel=2, px=10, py=10, hp=50, max_hp=52, hero_class=HeroClass.SORCERER)
+    p3 = f3.playerData[0]
+    p3._pAblSpells = 1 << (SpellID.STAFF_RECHARGE - 1)
+    p3.InvGrid[:] = [0] * 10 + [-1] * 30
+    f3.itemData.extend([
+        mace,
+        empty_cb,
+        data_pb2.ItemData(ID=21, _itype=ItemType.SWORD, _iName="Falchion", _iMinDam=4, _iMaxDam=8, _iDurability=20, _iMaxDur=20, _iIdentified=True),
+        data_pb2.ItemData(ID=22, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=4, _iMaxDam=7, _iDurability=28, _iMaxDur=30, _iIdentified=True),
+        data_pb2.ItemData(ID=23, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=20, _iMaxDur=24, _iIdentified=True),
+    ])
+    p3.InvBody[EquipSlot.LEFTHAND] = 19
+    p3.InvList[0] = 21
+    p3.InvList[1] = 22
+    p3.InvList[2] = 20
+    p3.InvList[3] = 23
+    rm3._repair_cast_cooldown = 5  # reach inv_weapons trimming directly instead of recharge swap
+    cmd_trim = rm3.maybe_maintain_equipment(f3, cfg, in_combat=False)
+    trim_seq = [cmd_trim, *rm3.pending_actions] if cmd_trim is not None else []
+    assert 20 not in rm3.dropped_item_ids
+    assert not any(c.WhichOneof("command") == "dropCursorItem" for c in trim_seq) or not any(
+        c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 20 for c in trim_seq
+    )
+
+
+def test_sorcerer_casts_healing_spell_when_out_of_potions_and_safe() -> None:
+    """Sorcerer uses memorized Healing spell in combat sight when out of healing potions and no enemy is adjacent."""
+    rm = EpsilonResourceManager()
+    cfg = BotConfig.for_devilutionx()
+    f = _make_bot_frame(currlevel=2, px=10, py=10, hp=20, max_hp=52, hero_class=HeroClass.SORCERER)
+    p = f.playerData[0]
+    p._pMemSpells = 1 << (SpellID.HEALING - 1)
+    p._pMana = display_to_raw_hp(30)
+    p._pMaxMana = display_to_raw_hp(60)
+    f.monsterData.add(index=4, name="Skeleton", x=15, y=10)
+    cmd = rm.maybe_drink_potion(f, cfg)
+    assert cmd is not None and cmd.WhichOneof("command") == "setSpell"
+    assert cmd.setSpell.spellID == SpellID.HEALING
+
+
+def test_warrior_two_handed_livelock_fix_shield_penalty_and_repair_dur_health() -> None:
+    """Warrior recognizes 2H swords/mauls (no Claymore<->Buckler livelock), values inventory shields, and keeps dur>3 weapons over Daggers."""
+    from examples.ironman_bot.resources import is_two_handed_weapon
+
+    assert is_two_handed_weapon(data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iName="Claymore")) is True
+    assert is_two_handed_weapon(data_pb2.ItemData(ID=2, _itype=ItemType.SWORD, _iName="Short Sword")) is False
+    assert is_two_handed_weapon(data_pb2.ItemData(ID=3, _itype=ItemType.MACE, _iName="Maul")) is True
+    assert is_two_handed_weapon(data_pb2.ItemData(ID=4, _itype=ItemType.MACE, _iName="Mace")) is False
+    assert is_two_handed_weapon(data_pb2.ItemData(ID=5, _itype=ItemType.AXE, _iName="Small Axe")) is True
+
+    # 1. Holding a Claymore (2H sword) with a Buckler in inventory must NOT try to equip the Buckler (which would unequip the Claymore)
+    rm = EpsilonResourceManager()
+    cfg = BotConfig.for_devilutionx()
+    f = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p = f.playerData[0]
+    p._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    p.InvGrid[:] = [0] * 10 + [-1] * 30
+    claymore = data_pb2.ItemData(ID=10, _itype=ItemType.SWORD, _iName="Claymore", _iMinDam=1, _iMaxDam=12, _iDurability=36, _iMaxDur=36, _iIdentified=True)
+    buckler = data_pb2.ItemData(ID=11, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f.itemData.extend([claymore, buckler])
+    p.InvBody[EquipSlot.LEFTHAND] = 10
+    p.InvList[0] = 11
+    assert rm.maybe_maintain_equipment(f, cfg, in_combat=False) is None
+
+    # 2. Holding a 2H Small Axe with Short Sword + Buckler in inventory swaps back to Short Sword (inventory shield penalty)
+    rm2 = EpsilonResourceManager()
+    f2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p2 = f2.playerData[0]
+    p2._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    p2.InvGrid[:] = [0] * 10 + [-1] * 30
+    small_axe = data_pb2.ItemData(ID=20, _itype=ItemType.AXE, _iName="Small Axe", _iMinDam=2, _iMaxDam=10, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    short_sword = data_pb2.ItemData(ID=21, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=22, _iMaxDur=24, _iIdentified=True)
+    f2.itemData.extend([small_axe, short_sword, buckler])
+    p2.InvBody[EquipSlot.LEFTHAND] = 20
+    p2.InvList[0] = 21
+    p2.InvList[1] = 11
+    cmd_sw = rm2.maybe_maintain_equipment(f2, cfg, in_combat=False)
+    assert cmd_sw is not None and any(
+        c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 21
+        for c in [cmd_sw, *rm2.pending_actions]
+    )
+
+    # 3. Repair-aware durability health: Warrior does NOT swap off Short Sword (6/23) onto Dagger (10/16)
+    rm3 = EpsilonResourceManager()
+    f3 = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p3 = f3.playerData[0]
+    p3._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    p3.InvGrid[:] = [0] * 10 + [-1] * 30
+    ss_low = data_pb2.ItemData(ID=30, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=6, _iMaxDur=23, _iIdentified=True)
+    dagger = data_pb2.ItemData(ID=31, _itype=ItemType.SWORD, _iName="Dagger", _iMinDam=1, _iMaxDam=4, _iDurability=10, _iMaxDur=16, _iIdentified=True)
+    f3.itemData.extend([ss_low, dagger])
+    p3.InvBody[EquipSlot.LEFTHAND] = 30
+    p3.InvList[0] = 31
+    assert rm3.maybe_maintain_equipment(f3, cfg, in_combat=False) is None
+
+    # 4. Floor-stable out-of-combat upgrade scoring: Warrior on Cathedral L2 holding Club does NOT swap to Short Sword for a single distant Scavenger
+    rm4 = EpsilonResourceManager()
+    f4 = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p4 = f4.playerData[0]
+    p4._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    p4.InvGrid[:] = [0] * 10 + [-1] * 30
+    club = data_pb2.ItemData(ID=40, _itype=ItemType.MACE, _iName="Club", _iMinDam=1, _iMaxDam=6, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    ss = data_pb2.ItemData(ID=41, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    f4.itemData.extend([club, ss])
+    p4.InvBody[EquipSlot.LEFTHAND] = 40
+    p4.InvList[0] = 41
+    scav = f4.monsterData.add(index=5, name="Scavenger", x=15, y=10)
+    # Use _weapon_score(use_target_mult=False) for regular out-of-combat upgrades -> ratio below 1.85x mismatch bar
+    assert rm4.maybe_maintain_equipment(f4, cfg, in_combat=False, active_monsters=[scav]) is None
+
+
+def test_warrior_cursed_stats_repair_thresholds_and_urgent_identify() -> None:
+    """Warrior rejects cursed -STR weapons, repairs Bucklers earlier/in-combat at dur<=1, and IDs urgent 1H upgrades & empty-slot rings."""
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Cursed stat affix (_iPLStr < 0, e.g. Falchion of Weakness) is never equipped
+    rm = EpsilonResourceManager()
+    f_c = _make_bot_frame(currlevel=3, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p_c = f_c.playerData[0]
+    p_c.InvGrid[:] = [0] * 10 + [-1] * 30
+    club = data_pb2.ItemData(ID=1, _itype=ItemType.MACE, _iName="Club", _iMinDam=1, _iMaxDam=6, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    weak_falchion = data_pb2.ItemData(
+        ID=2,
+        _itype=ItemType.SWORD,
+        _iName="Falchion of Weakness",
+        _iMagical=ItemQuality.MAGIC,
+        _iIdentified=True,
+        _iMinDam=4,
+        _iMaxDam=8,
+        _iPLStr=-5,
+        _iDurability=20,
+        _iMaxDur=20,
+    )
+    f_c.itemData.extend([club, weak_falchion])
+    p_c.InvBody[EquipSlot.LEFTHAND] = 1
+    p_c.InvList[0] = 2
+    assert rm.maybe_maintain_equipment(f_c, cfg, in_combat=False) is None
+
+    # 2. Buckler at 5/10 gets proactive out-of-combat repair; at 1/10 gets critical in-combat repair even at low HP (<32%)
+    rm_rep = EpsilonResourceManager()
+    f_r = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p_r = f_r.playerData[0]
+    p_r._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    buckler = data_pb2.ItemData(ID=10, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=5, _iMaxDur=10, _iIdentified=True)
+    f_r.itemData.extend([club, buckler])
+    p_r.InvBody[EquipSlot.LEFTHAND] = 1
+    p_r.InvBody[EquipSlot.RIGHTHAND] = 10
+    cmd_pro = rm_rep.maybe_maintain_equipment(f_r, cfg, in_combat=False)
+    assert cmd_pro is not None and cmd_pro.WhichOneof("command") == "setSpell"
+    assert cmd_pro.setSpell.spellID == SpellID.ITEM_REPAIR
+
+    rm_rep2 = EpsilonResourceManager()
+    f_r.itemData[1]._iDurability = 1
+    p_r._pHitPoints = display_to_raw_hp(20)  # 27% < 32%
+    cmd_crit = rm_rep2.maybe_maintain_equipment(f_r, cfg, in_combat=True)
+    assert cmd_crit is not None and cmd_crit.WhichOneof("command") == "setSpell"
+    assert cmd_crit.setSpell.spellID == SpellID.ITEM_REPAIR
+
+    # 3. Last Identify scroll (count==1) is spent on a 1H War Hammer upgrade (not a 2H Broad Axe) and on a high-value Ring with empty slot
+    rm_id = EpsilonResourceManager()
+    f_id = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p_id = f_id.playerData[0]
+    p_id._pStrength = 40
+    ss = data_pb2.ItemData(ID=20, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    scr = data_pb2.ItemData(ID=21, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify")
+    b_axe = data_pb2.ItemData(ID=22, _itype=ItemType.AXE, _iName="Broad Axe", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iMinDam=8, _iMaxDam=16, _iValue=1400, _iMinStr=30)
+    wh = data_pb2.ItemData(ID=23, _itype=ItemType.MACE, _iName="War Hammer", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iMinDam=5, _iMaxDam=9, _iValue=1250, _iMinStr=35)
+    f_id.itemData.extend([ss, scr, b_axe, wh])
+    p_id.InvBody[EquipSlot.LEFTHAND] = 20
+    p_id.InvList[0] = 21
+    p_id.InvList[1] = 22
+    p_id.InvList[2] = 23
+    cmd_id = rm_id.maybe_use_identify_scroll(f_id, cfg)
+    assert cmd_id is not None and cmd_id.WhichOneof("command") == "useItem"
+    assert rm_id._active_identify_item_id == 23
+
+    rm_id2 = EpsilonResourceManager()
+    f_id2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p_id2 = f_id2.playerData[0]
+    m_star = data_pb2.ItemData(ID=30, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=4, _iMaxDam=10, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    ring = data_pb2.ItemData(ID=31, _itype=ItemType.RING, _iName="Ring", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=1200)
+    f_id2.itemData.extend([m_star, scr, ring])
+    p_id2.InvBody[EquipSlot.LEFTHAND] = 30
+    p_id2.InvList[0] = 21
+    p_id2.InvList[1] = 31
+    cmd_id2 = rm_id2.maybe_use_identify_scroll(f_id2, cfg)
+    assert cmd_id2 is not None and cmd_id2.WhichOneof("command") == "useItem"
+    assert rm_id2._active_identify_item_id == 31
+
+
+def test_warrior_shield_breakage_and_repair_preservation() -> None:
+    """Warrior defers proactive repair at max_dur<=8, loots backup shields, and spends last ID scroll on a shield when broken."""
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+    club = data_pb2.ItemData(ID=1, _itype=ItemType.MACE, _iName="Club", _iMinDam=1, _iMaxDam=6, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    scr = data_pb2.ItemData(ID=2, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify")
+
+    # 1. Out-of-combat Buckler at 3/8 is NOT proactively repaired (waits until dur <= 2 to preserve max_dur)
+    rm_rep = EpsilonResourceManager()
+    f_r = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p_r = f_r.playerData[0]
+    p_r._pAblSpells = 1 << (SpellID.ITEM_REPAIR - 1)
+    buckler_8 = data_pb2.ItemData(ID=10, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=3, _iMaxDur=8, _iIdentified=True)
+    f_r.itemData.extend([club, buckler_8])
+    p_r.InvBody[EquipSlot.LEFTHAND] = 1
+    p_r.InvBody[EquipSlot.RIGHTHAND] = 10
+    assert rm_rep.maybe_maintain_equipment(f_r, cfg, in_combat=False) is None
+
+    # At 2/8 it does repair
+    f_r.itemData[1]._iDurability = 2
+    cmd_rep = rm_rep.maybe_maintain_equipment(f_r, cfg, in_combat=False)
+    assert cmd_rep is not None and cmd_rep.WhichOneof("command") == "setSpell"
+    assert cmd_rep.setSpell.spellID == SpellID.ITEM_REPAIR
+
+    # 2. Warrior picks up a ground replacement shield when equipped Buckler has max_dur <= 8
+    km = KnapsackManager()
+    mapper = FogOfWarMapper()
+    f_loot = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 13):
+        for y in range(8, 13):
+            f_loot.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_loot.playerData[0].InvGrid[:] = [-1] * 40
+    ground_buckler = data_pb2.ItemData(ID=11, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=16, _iMaxDur=16, _ix=11, _iy=10)
+    f_loot.itemData.extend([club, buckler_8, ground_buckler])
+    f_loot.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_loot.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 10
+    f_loot.groundItemID.append(11)
+    mem_loot = mapper.update(f_loot)
+    cmd_loot = km.maybe_pickup_loot(f_loot, mapper, mem_loot, cfg)
+    assert cmd_loot is not None and cmd_loot.WhichOneof("command") == "getItem" and cmd_loot.getItem.ID == 11
+
+    # 3. Last Identify scroll (count==1) is spent on an unID'd Small Shield when Buckler is broken/unrepairable (0/2)
+    rm_id = EpsilonResourceManager()
+    f_id = _make_bot_frame(currlevel=3, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p_id = f_id.playerData[0]
+    p_id._pStrength = 35
+    broken_buckler = data_pb2.ItemData(ID=20, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=0, _iMaxDur=2, _iIdentified=True)
+    small_shield = data_pb2.ItemData(
+        ID=21, _itype=ItemType.SHIELD, _iName="Small Shield", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iAC=8, _iDurability=24, _iMaxDur=24, _iMinStr=25, _iValue=440
+    )
+    f_id.itemData.extend([club, scr, broken_buckler, small_shield])
+    p_id.InvBody[EquipSlot.LEFTHAND] = 1
+    p_id.InvBody[EquipSlot.RIGHTHAND] = 20
+    p_id.InvList[0] = 2
+    p_id.InvList[1] = 21
+    cmd_id = rm_id.maybe_use_identify_scroll(f_id, cfg)
+    assert cmd_id is not None and cmd_id.WhichOneof("command") == "useItem"
+    assert rm_id._active_identify_item_id == 21
+
+
+def test_warrior_stuck_loop_fixes() -> None:
+    """Verify fixes for s58 (unreadable book spam), s19 (doorway choke vs ranged), and s40/s30 (retreat ping-pong)."""
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Book of Holy Bolt that fails to disappear is blacklisted after 3 useItem attempts (s58)
+    rm = EpsilonResourceManager()
+    f_b = _make_bot_frame(currlevel=2, px=40, py=34, hp=73, max_hp=73, hero_class=HeroClass.WARRIOR)
+    p_b = f_b.playerData[0]
+    p_b._pMagic = 17
+    book = data_pb2.ItemData(
+        ID=114, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.HOLY_BOLT, _iName="Book of Holy Bolt", _iMinMag=15
+    )
+    f_b.itemData.append(book)
+    p_b.InvList[0] = 114
+    for _ in range(3):
+        c_b = rm.maybe_maintain_equipment(f_b, cfg, in_combat=False)
+        assert c_b is not None and c_b.WhichOneof("command") == "useItem" and c_b.useItem.ID == 114
+    assert rm.maybe_maintain_equipment(f_b, cfg, in_combat=False) is None
+    assert 114 in rm._unreadable_item_ids
+
+    # 2. Melee Warrior does NOT freeze in doorway choke hold when all visible aggro mobs are ranged shooters with LoS (s19)
+    mapper = FogOfWarMapper()
+    combat = TacticalCombatController()
+    f_ch = _make_bot_frame(currlevel=3, px=37, py=13, hp=54, max_hp=80, hero_class=HeroClass.WARRIOR)
+    for x in range(34, 44):
+        for y in range(10, 17):
+            solid = x == 37 and y != 13
+            f_ch.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_ch.itemData.append(
+        data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iDurability=20, _iMaxDur=24, _iMinDam=6, _iMaxDam=12, _iIdentified=True)
+    )
+    f_ch.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_ch.monsterData.add(index=6, name="Corpse Bow", x=39, y=13)
+    f_ch.monsterData.add(index=7, name="Corpse Bow", x=42, y=13)
+    mem_ch = mapper.update(f_ch)
+    cmd_ch = combat.decide_combat(f_ch, mapper, mem_ch, cfg)
+    assert combat.holding_choke is False
+    assert cmd_ch is not None and cmd_ch.WhichOneof("command") != "attackXY"
+
+    # 3. Repeated retreats to the exact same choke tile without fighting suppress retreat on the 3rd attempt (s40/s30)
+    mapper_r = FogOfWarMapper()
+    combat_r = TacticalCombatController()
+    f_r = _make_bot_frame(currlevel=1, px=61, py=37, hp=52, max_hp=72, hero_class=HeroClass.WARRIOR)
+    for x in range(55, 67):
+        for y in range(32, 46):
+            solid = (x in (57, 58, 59) and y != 34) or x in (55, 66) or y in (32, 45)
+            f_r.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_r.itemData.append(
+        data_pb2.ItemData(ID=1, _itype=ItemType.MACE, _iDurability=20, _iMaxDur=24, _iMinDam=4, _iMaxDam=8, _iIdentified=True)
+    )
+    f_r.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_r.monsterData.add(index=70, name="Skeleton", x=60, y=42)
+    f_r.monsterData.add(index=71, name="Scavenger", x=64, y=42)
+    f_r.monsterData.add(index=74, name="Scavenger", x=65, y=41)
+    # Seed the choke doorway as visited
+    f_vis = _make_bot_frame(currlevel=1, px=58, py=34, hp=52, max_hp=72, hero_class=HeroClass.WARRIOR)
+    for x in range(55, 67):
+        for y in range(32, 46):
+            solid = (x in (57, 58, 59) and y != 34) or x in (55, 66) or y in (32, 45)
+            f_vis.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    mapper_r.update(f_vis)
+    mem_r = mapper_r.update(f_r)
+    combat_r._retreat_dest_floor = (int(f_r.gnDifficulty), int(f_r.currlevel))
+    combat_r._retreat_dest_counts[(58, 34)] = 2
+    cmd_r = combat_r.decide_combat(f_r, mapper_r, mem_r, cfg)
+    assert combat_r._retreat_cooldown == 40
+    assert combat_r.is_retreating is False
+    assert cmd_r is not None
+
+
+def test_staff_of_identify_pickup_and_charges() -> None:
+    """Warrior loots Staff of Identify with charges and casts IDENTIFY via CHARGES before spending scrolls."""
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+    km = KnapsackManager()
+    mapper = FogOfWarMapper()
+    f_loot = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 13):
+        for y in range(8, 13):
+            f_loot.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_loot.playerData[0].InvGrid[:] = [-1] * 40
+    id_staff = data_pb2.ItemData(
+        ID=50,
+        _itype=ItemType.STAFF,
+        _iName="Staff of Identify",
+        _iSpell=SpellID.IDENTIFY,
+        _iCharges=6,
+        _iMaxCharges=6,
+        _iDurability=20,
+        _iMaxDur=20,
+        _ix=11,
+        _iy=10,
+    )
+    f_loot.itemData.append(id_staff)
+    f_loot.groundItemID.append(50)
+    mem = mapper.update(f_loot)
+    c_loot = km.maybe_pickup_loot(f_loot, mapper, mem, cfg)
+    assert c_loot is not None and c_loot.WhichOneof("command") == "getItem" and c_loot.getItem.ID == 50
+
+    # Equipped Staff of Identify casts IDENTIFY via SpellType.CHARGES with 0 scrolls
+    rm = EpsilonResourceManager()
+    f_id = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    unid_ring = data_pb2.ItemData(ID=51, _itype=ItemType.RING, _iName="Ring", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=900)
+    f_id.itemData.extend([id_staff, unid_ring])
+    f_id.playerData[0].InvBody[EquipSlot.LEFTHAND] = 50
+    f_id.playerData[0].InvList[0] = 51
+    c_set = rm.maybe_use_identify_scroll(f_id, cfg)
+    assert c_set is not None and c_set.WhichOneof("command") == "setSpell"
+    assert c_set.setSpell.spellID == SpellID.IDENTIFY and c_set.setSpell.spellType == SpellType.CHARGES
+    f_id.playerData[0]._pRSpell = SpellID.IDENTIFY
+    f_id.playerData[0]._pRsplType = SpellType.CHARGES
+    c_cast = rm.maybe_use_identify_scroll(f_id, cfg)
+    assert c_cast is not None and c_cast.WhichOneof("command") == "castXY"
+
+
+def test_bot_scores_fhr_and_weapon_speed() -> None:
+    """Bot rewards weapon speed suffixes (Haste/Swiftness) and non-stacking FHR suffixes (Harmony/Stability/Balance)."""
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Short Sword of Haste beats plain Short Sword
+    rm_w = EpsilonResourceManager()
+    f_w = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    ss = data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    ss_haste = data_pb2.ItemData(
+        ID=2, _itype=ItemType.SWORD, _iName="Short Sword of Haste", _iIName="Short Sword of Haste", _iMagical=ItemQuality.MAGIC, _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24, _iIdentified=True
+    )
+    f_w.itemData.extend([ss, ss_haste])
+    f_w.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_w.playerData[0].InvList[0] = 2
+    cmd_w = rm_w.maybe_maintain_equipment(f_w, cfg, in_combat=False)
+    assert cmd_w is not None and any(c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 2 for c in rm_w.pending_actions)
+
+    # 2. Leather Armor of Harmony beats plain Leather Armor when no FHR is worn
+    rm_a = EpsilonResourceManager()
+    f_a = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    arm_plain = data_pb2.ItemData(ID=10, _itype=ItemType.LIGHT_ARMOR, _iName="Leather Armor", _iAC=10, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    arm_harm = data_pb2.ItemData(
+        ID=11, _itype=ItemType.LIGHT_ARMOR, _iName="Leather Armor of Harmony", _iIName="Leather Armor of Harmony", _iMagical=ItemQuality.MAGIC, _iAC=10, _iDurability=30, _iMaxDur=30, _iIdentified=True
+    )
+    f_a.itemData.extend([arm_plain, arm_harm])
+    f_a.playerData[0].InvBody[EquipSlot.BODY] = 10
+    f_a.playerData[0].InvList[0] = 11
+    cmd_a = rm_a.maybe_maintain_equipment(f_a, cfg, in_combat=False)
+    assert cmd_a is not None and any(c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 11 for c in rm_a.pending_actions)
+
+    # When already wearing a Helm of Harmony, Leather Armor of Harmony does NOT get a duplicate FHR bonus
+    rm_a2 = EpsilonResourceManager()
+    helm_harm = data_pb2.ItemData(
+        ID=12, _itype=ItemType.HELM, _iName="Cap of Harmony", _iIName="Cap of Harmony", _iMagical=ItemQuality.MAGIC, _iAC=2, _iDurability=15, _iMaxDur=15, _iIdentified=True
+    )
+    f_a.itemData.append(helm_harm)
+    f_a.playerData[0].InvBody[EquipSlot.HEAD] = 12
+    assert rm_a2.maybe_maintain_equipment(f_a, cfg, in_combat=False) is None

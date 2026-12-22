@@ -102,7 +102,6 @@ _SPELL_MANA_COSTS: dict[int, int] = {
     int(SpellID.HOLY_BOLT): 7,
     int(SpellID.LIGHTNING): 10,
     int(SpellID.FIREBALL): 16,
-    int(SpellID.FIREWALL): 16,
     int(SpellID.FLAME_WAVE): 22,
     int(SpellID.BONE_SPIRIT): 24,
     int(SpellID.BLOOD_STAR): 25,
@@ -151,6 +150,8 @@ class TacticalCombatController:
         self._moves_since_attack: int = 0
         self._bd_adj_kite_fails: int = 0
         self._bd_adj_kite_pos: tuple[int, int] | None = None
+        self._retreat_dest_counts: dict[tuple[int, int], int] = {}
+        self._retreat_dest_floor: tuple[int, int] | None = None
 
     def _local_player(self, frame: game_pb2.FrameUpdate):
         for p in frame.playerData:
@@ -165,8 +166,9 @@ class TacticalCombatController:
         items_by_id: dict[int, data_pb2.ItemData],
         target=None,
         nearby_pack: int = 1,
+        target_dist: int | None = None,
     ) -> tuple[int, int] | None:
-        """Return `(spell_id, spell_type)` matched to target immunities, pack size, and mana/charges."""
+        """Return `(spell_id, spell_type)` matched to target immunities, pack size, range, and mana/charges."""
         mana = raw_to_display_hp(p._pMana)
         mem_mask = int(p._pMemSpells)
         tname = (target.name or "").lower() if target is not None else ""
@@ -175,6 +177,8 @@ class TacticalCombatController:
         light_res = any(sub in tname for sub in LIGHTNING_IMMUNE_SUBSTRS)
         magic_res = any(sub in tname for sub in MAGIC_IMMUNE_SUBSTRS)
         is_boss = bool(target is not None and getattr(target, "unique", False))
+        cur_rspell = int(getattr(p, "_pRSpell", -1))
+        cur_rspl_type = int(getattr(p, "_pRsplType", -1))
 
         def _spell_score(sp_id: int, is_charge: bool) -> float | None:
             if sp_id == SpellID.HOLY_BOLT:
@@ -188,7 +192,7 @@ class TacticalCombatController:
                     return 10.5 if (nearby_pack >= 2 or is_boss) else 7.5
                 if sp_id in {SpellID.FIREWALL, SpellID.FLAME_WAVE}:
                     return 9.0 if (nearby_pack >= 2 or is_boss) else 5.0
-                return 6.0 if not is_charge else 6.5
+                return 6.2 if not is_charge else 6.6
             if sp_id in _LIGHTNING_SPELLS:
                 if light_res:
                     return 0.5
@@ -198,6 +202,11 @@ class TacticalCombatController:
                     return 9.5 if nearby_pack >= 3 else 4.5
                 if sp_id == SpellID.LIGHTNING:
                     return 8.5 if (fire_res or is_boss) else 7.2
+                # Charged Bolt hits with 2 bolts at close range (<=3), only 1 bolt further out
+                if target_dist is not None and target_dist <= 3:
+                    return 6.4
+                if target_dist is not None and target_dist >= 4:
+                    return 4.5
                 return 5.5
             if sp_id in _MAGIC_SPELLS:
                 if magic_res:
@@ -209,11 +218,14 @@ class TacticalCombatController:
         if len(p.InvBody) > EquipSlot.LEFTHAND and p.InvBody[EquipSlot.LEFTHAND] >= 0:
             st = items_by_id.get(p.InvBody[EquipSlot.LEFTHAND])
             if st is not None and st._itype == ItemType.STAFF and st._iCharges > 0 and st._iSpell > 0:
-                sc = _spell_score(int(st._iSpell), is_charge=True)
+                sp_st = int(st._iSpell)
+                sc = _spell_score(sp_st, is_charge=True)
                 if sc is not None:
                     # Prefer staff charges when mana is low/moderate so mana stays banked for Heal/emergencies
-                    bonus = 1.6 if mana < 24 else 0.3
-                    candidates.append((sc + bonus, int(st._iSpell), int(SpellType.CHARGES)))
+                    bonus = 1.8 if mana < 24 else 0.3
+                    if sp_st == cur_rspell and int(SpellType.CHARGES) == cur_rspl_type and sc > 1.0:
+                        bonus += 0.85
+                    candidates.append((sc + bonus, sp_st, int(SpellType.CHARGES)))
 
         mana_pct = mana / float(max(1, raw_to_display_hp(p._pMaxMana)))
         has_cheap_bolt = any(
@@ -245,6 +257,8 @@ class TacticalCombatController:
             if sc is not None:
                 if cost >= 16 and nearby_pack < 2 and not is_boss and has_cheap_bolt and mana_pct < 0.70:
                     sc -= 3.5
+                if sp_id == cur_rspell and int(SpellType.SPELL) == cur_rspl_type and sc > 1.0:
+                    sc += 0.85
                 candidates.append((sc, sp_id, int(SpellType.SPELL)))
 
         if not candidates:
@@ -341,6 +355,10 @@ class TacticalCombatController:
     ) -> command_pb2.Command | None:
         self.holding_choke = False
         self.is_retreating = False
+        floor_key = (int(frame.gnDifficulty), int(frame.currlevel))
+        if self._retreat_dest_floor != floor_key:
+            self._retreat_dest_floor = floor_key
+            self._retreat_dest_counts.clear()
         for mid in list(self._ignored_monsters):
             if self._ignored_monsters[mid] <= 1:
                 self._ignored_monsters.pop(mid, None)
@@ -774,15 +792,26 @@ class TacticalCombatController:
                                 self._retreat_stall_ticks = 1
                             retreat_stall_limit = 3 if config.wait_while_busy else 2
                             if self._retreat_stall_ticks <= retreat_stall_limit:
-                                self._active_choke_goal = choke_tile
-                                self._choke_commit_ticks = 24 if config.wait_while_busy else 14
-                                self._retreat_streak += 1
-                                self.is_retreating = True
-                                return cmd_move(step[0], step[1])
-                            self._retreat_cooldown = 20
-                            self._escape_cooldown = 20
-                            self._retreat_stall_ticks = 0
-                            self._last_retreat_pos = None
+                                dest_repeats = self._retreat_dest_counts.get(choke_tile, 0) + 1
+                                self._retreat_dest_counts[choke_tile] = dest_repeats
+                                if dest_repeats >= 3:
+                                    self._retreat_cooldown = 40
+                                    self._escape_cooldown = 20
+                                    self._active_choke_goal = None
+                                    self._choke_commit_ticks = 0
+                                    self._retreat_stall_ticks = 0
+                                    self._last_retreat_pos = None
+                                else:
+                                    self._active_choke_goal = choke_tile
+                                    self._choke_commit_ticks = 24 if config.wait_while_busy else 14
+                                    self._retreat_streak += 1
+                                    self.is_retreating = True
+                                    return cmd_move(step[0], step[1])
+                            else:
+                                self._retreat_cooldown = 20
+                                self._escape_cooldown = 20
+                                self._retreat_stall_ticks = 0
+                                self._last_retreat_pos = None
         self._retreat_streak = 0
 
         # Active surround escape when cornered in open space (never retreats blindly into fog)
@@ -831,12 +860,27 @@ class TacticalCombatController:
         # Hold an already-occupied doorway choke while monsters visibly close in
         if (
             config.hold_doorway_choke
-            and ((not has_ranged) or (has_bow and not los_ranged_targets))
+            and ((not has_ranged) or ((has_bow or p._pClass == HeroClass.SORCERER) and not los_ranged_targets))
             and in_choke
             and not adjacent_monsters
             and not can_rush_shaman
             and not (config.avoid_black_death_melee and close_bd)
             and not all(any(sub in m.name.lower() for sub in HIGH_PRIORITY_MOB_SUBSTRS) for m in reachable_aggro)
+            and not (
+                not has_ranged
+                and los_ranged_targets
+                and all(
+                    any(
+                        sub in m.name.lower()
+                        for sub in (
+                            "archer", "bow", "spitter", "acid", "succub", "witch",
+                            "advocate", "mage", "cabalist", "magistrate", "counsellor",
+                            "shaman", "lightning demon",
+                        )
+                    )
+                    for m in reachable_aggro
+                )
+            )
             and (
                 len(reachable_aggro) >= 2
                 or (
@@ -889,7 +933,7 @@ class TacticalCombatController:
 
         # Corner-ambush hold: once tucked behind a corner with 0 LoS to ranged kiters,
         # wait briefly so their chase AI pulls them around the corner 1-by-1.
-        if (not has_ranged or (has_bow and not los_ranged_targets)) and not adjacent_monsters and self._corner_ambush_ticks > 0:
+        if (not has_ranged or ((has_bow or p._pClass == HeroClass.SORCERER) and not los_ranged_targets)) and not adjacent_monsters and self._corner_ambush_ticks > 0:
             ranged_ambush = [
                 m for m in reachable_aggro
                 if any(
@@ -1332,7 +1376,7 @@ class TacticalCombatController:
                     m.index,
                 ),
             )
-        elif has_bow and not adjacent_monsters and los_ranged_targets:
+        elif (has_bow or p._pClass == HeroClass.SORCERER) and not adjacent_monsters and los_ranged_targets:
             target = min(
                 los_ranged_targets,
                 key=lambda m: (
@@ -1432,11 +1476,19 @@ class TacticalCombatController:
             if max(abs(int(m.x) - int(target.x)), abs(int(m.y) - int(target.y))) <= 3
         )
         spell_choice = (
-            self._ranged_spell_choice(p, items_by_id=items_by_id, target=target, nearby_pack=nearby_pack)
+            self._ranged_spell_choice(
+                p,
+                items_by_id=items_by_id,
+                target=target,
+                nearby_pack=nearby_pack,
+                target_dist=tdist,
+            )
             if can_cast_firebolt
             else None
         )
-        if spell_choice is not None and not has_bow and tdist <= 7:
+        if spell_choice is not None and not has_bow and tdist <= 7 and (
+            tdist <= 1 or mapper.has_missile_los(mem, (px, py), (int(target.x), int(target.y)))
+        ):
             sp_id, sp_type = spell_choice
             if p._pRSpell != sp_id or p._pRsplType != sp_type:
                 return cmd_set_spell(sp_id, sp_type)
@@ -1495,6 +1547,7 @@ class TacticalCombatController:
             self._last_target_index = target.index
             self._moves_since_attack = 0
             self._bd_adj_kite_fails = 0
+            self._retreat_dest_counts.clear()
             return cmd_attack_monster(target.index)
 
         # Shift pre-swing vs approaching melee mob at dist == 2 (lands first-strike hit-recovery stunlock)
@@ -1613,13 +1666,14 @@ class TacticalCombatController:
         self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
         self._last_target_index = target.index
         self._bd_adj_kite_fails = 0
-        # Early Sorcerer mana conservation: melee isolated Fallen Ones with staff when mana & charges are low
+        # Early Sorcerer mana conservation: melee isolated Fallen Ones with staff when healthy and mana & charges are low
         if (
             spell_choice is not None
             and not has_bow
             and p._pClass == HeroClass.SORCERER
             and 1 <= frame.currlevel <= 3
             and tdist <= 1
+            and hp_pct >= 0.72
             and len(reachable_aggro) == 1
             and "fallen" in (target.name or "").lower()
             and "shaman" not in (target.name or "").lower()
