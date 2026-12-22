@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from dait.constants import (
+    DUR_INDESTRUCTIBLE,
     ItemMiscId,
     ItemQuality,
     ItemType,
@@ -91,6 +92,8 @@ class UniqueItemSpec:
     dmg_red: int = 0
     flags: int = 0
     value: int = 1200
+    dur: int = 0  # 0 = inherit base item durability; DUR_INDESTRUCTIBLE = 255
+    mp_droppable: bool = True  # False for SP-only quest uniques
 
 
 # ---------------------------------------------------------------------------
@@ -328,34 +331,34 @@ UNIQUE_ITEMS: tuple[UniqueItemSpec, ...] = (
     UniqueItemSpec("Shadowhawk", "Broad Sword", 8, pl_to_hit=15, pl_dam=40, pl_fr=5, pl_lr=5, pl_mr=5, pl_light=-20, value=1800),
     UniqueItemSpec("Griswold's Edge", "Broad Sword", 10, pl_to_hit=25, pl_dam=60, pl_hp=20, value=2600),
     UniqueItemSpec("Lightsabre", "Sabre", 12, pl_to_hit=20, pl_dam=50, pl_lr=50, pl_light=20, value=3000),
-    UniqueItemSpec("The Grandfather", "Great Sword", 24, pl_to_hit=20, pl_dam=70, pl_str=5, pl_dex=5, pl_mag=5, pl_vit=5, pl_hp=20, value=15000),
+    UniqueItemSpec("The Grandfather", "Great Sword", 24, pl_to_hit=20, pl_dam=70, pl_str=5, pl_dex=5, pl_mag=5, pl_vit=5, pl_hp=20, value=15000, dur=DUR_INDESTRUCTIBLE),
     # Maces
     UniqueItemSpec("Crackrust", "Spiked Club", 1, pl_dam=25, pl_fr=15, pl_lr=15, pl_mr=15, value=500),
     UniqueItemSpec("Civerb's Cudgel", "Mace", 4, pl_dam=60, pl_dex=-5, value=950),
     UniqueItemSpec("Gnarled Root", "Club", 8, pl_to_hit=20, pl_dam=100, pl_dex=10, pl_mag=5, pl_fr=10, pl_lr=10, pl_mr=10, value=1800),
-    UniqueItemSpec("Cranium Basher", "Maul", 17, pl_dam=100, pl_str=15, pl_mana=-50, pl_fr=5, pl_lr=5, pl_mr=5, value=5500),
+    UniqueItemSpec("Cranium Basher", "Maul", 17, pl_dam=100, pl_str=15, pl_mana=-50, pl_fr=5, pl_lr=5, pl_mr=5, value=5500, dur=DUR_INDESTRUCTIBLE),
     UniqueItemSpec("Schaefer's Hammer", "War Hammer", 20, pl_to_hit=30, pl_dam=80, pl_lr=100, pl_hp=50, pl_light=10, value=7500),
     # Axes
     UniqueItemSpec("Aguinara's Hatchet", "Small Axe", 4, pl_dam=35, pl_mag=10, pl_mr=75, value=1200),
-    UniqueItemSpec("The Butcher's Cleaver", "Axe", 4, pl_dam=80, pl_str=10, value=1800),
-    UniqueItemSpec("Messerschmidt's Reaver", "Great Axe", 25, pl_dam=200, pl_str=5, pl_dex=5, pl_mag=5, pl_vit=5, pl_hp=-50, value=12000),
+    UniqueItemSpec("The Butcher's Cleaver", "Axe", 4, pl_dam=80, pl_str=10, value=1800, mp_droppable=False),
+    UniqueItemSpec("Messerschmidt's Reaver", "Great Axe", 25, pl_dam=200, pl_str=5, pl_dex=5, pl_mag=5, pl_vit=5, pl_hp=-50, value=12000, dur=DUR_INDESTRUCTIBLE),
     # Armor / Helms / Shields / Jewelry
     UniqueItemSpec("Leather of Aut", "Leather Armor", 4, pl_ac=30, pl_str=5, pl_dex=5, pl_mag=-5, value=900),
     UniqueItemSpec("Nightscape", "Cape", 11, pl_ac=60, pl_dex=3, pl_fr=20, pl_lr=20, pl_mr=20, pl_light=-40, value=2400),
     UniqueItemSpec("Sparking Mail", "Chain Mail", 14, pl_ac=50, pl_lr=40, value=3200),
     UniqueItemSpec("Scavenger Carapace", "Breast Plate", 15, pl_ac=40, pl_dex=5, pl_lr=40, dmg_red=2, value=3500),
-    UniqueItemSpec("Arkaine's Valor", "Splint Mail", 16, pl_ac=50, pl_vit=10, dmg_red=3, value=6000),
+    UniqueItemSpec("Arkaine's Valor", "Splint Mail", 16, pl_ac=50, pl_vit=10, dmg_red=3, value=6000, mp_droppable=False),
     UniqueItemSpec("Naj's Light Plate", "Plate Mail", 22, pl_ac=50, pl_mag=5, pl_mana=20, pl_fr=20, pl_lr=20, pl_mr=20, value=9500),
-    UniqueItemSpec("Harlequin Crest", "Cap", 2, pl_ac=20, pl_str=2, pl_dex=2, pl_mag=2, pl_vit=2, pl_hp=7, pl_mana=7, dmg_red=1, value=1200),
-    UniqueItemSpec("The Undead Crown", "Crown", 6, pl_ac=25, pl_hp=15, value=1600),
+    UniqueItemSpec("Harlequin Crest", "Cap", 2, pl_ac=20, pl_str=2, pl_dex=2, pl_mag=2, pl_vit=2, pl_hp=7, pl_mana=7, dmg_red=1, value=1200, mp_droppable=False),
+    UniqueItemSpec("The Undead Crown", "Crown", 6, pl_ac=25, pl_hp=15, value=1600, mp_droppable=False),
     UniqueItemSpec("Thinking Cap", "Skull Cap", 8, pl_mana=30, pl_fr=20, pl_lr=20, pl_mr=20, value=2400),
     UniqueItemSpec("Helm of Sprits", "Helm", 11, pl_ac=25, pl_hp=20, value=2500),
     UniqueItemSpec("Split Skull Shield", "Buckler", 3, pl_ac=25, pl_hp=10, pl_str=2, pl_light=-10, value=650),
     UniqueItemSpec("Dragon's Breach", "Kite Shield", 14, pl_ac=60, pl_fr=25, pl_str=5, pl_mag=-5, value=3800),
-    UniqueItemSpec("Stormshield", "Gothic Shield", 26, pl_ac=100, pl_str=10, flags=FAST_BLOCK_FLAG, dmg_red=4, value=14000),
+    UniqueItemSpec("Stormshield", "Gothic Shield", 26, pl_ac=100, pl_str=10, flags=FAST_BLOCK_FLAG, dmg_red=4, value=14000, dur=DUR_INDESTRUCTIBLE),
     UniqueItemSpec("Ring of Engagement", "Ring", 5, pl_ac=15, dmg_red=2, value=1400),
-    UniqueItemSpec("Empyrean Band", "Ring", 12, pl_str=2, pl_dex=2, pl_mag=2, pl_vit=2, pl_light=20, value=2800),
-    UniqueItemSpec("Optic Amulet", "Amulet", 10, pl_lr=20, dmg_red=1, pl_light=20, value=2600),
+    UniqueItemSpec("Empyrean Band", "Ring", 12, pl_str=2, pl_dex=2, pl_mag=2, pl_vit=2, pl_light=20, value=2800, mp_droppable=False),
+    UniqueItemSpec("Optic Amulet", "Amulet", 10, pl_lr=20, dmg_red=1, pl_light=20, value=2600, mp_droppable=False),
 )
 
 # ---------------------------------------------------------------------------
@@ -458,7 +461,7 @@ def _init_tables() -> None:
 
         by_base: dict[str, list[UniqueItemSpec]] = {}
         for u in UNIQUE_ITEMS:
-            if u.qlvl <= ilvl:
+            if u.mp_droppable and u.qlvl <= ilvl:
                 by_base.setdefault(u.base_name, []).append(u)
         for bname, ulist in by_base.items():
             # Highest qlvl first (Jarulf 3.8.2 unique selection prefers matching/highest eligible)
@@ -524,8 +527,8 @@ def generate_equipment_kwargs(
     if allow_unique and is_magic:
         u_pool = _UNIQUE_INDEX.get((base.name, clamped))
         if u_pool:
-            # ~18% chance when unique-eligible base rolls on a unique monster/boss
-            if rng.random() < (0.28 if onlygood else 0.10):
+            # Authentic D1 multiplayer unique scarcity (~2% normal magic, ~8% on onlygood/boss rolls)
+            if rng.random() < (0.08 if onlygood else 0.02):
                 chosen_u = None
                 for u in u_pool:
                     if dropped_uniques is None or u.name not in dropped_uniques:
@@ -534,12 +537,13 @@ def generate_equipment_kwargs(
                 if chosen_u is not None:
                     if dropped_uniques is not None:
                         dropped_uniques.add(chosen_u.name)
+                    u_dur = chosen_u.dur if chosen_u.dur > 0 else base.dur
                     return {
                         "name": base.name,
                         "iname": chosen_u.name,
                         "itype": base.itype,
-                        "durability": base.dur,
-                        "max_dur": base.dur,
+                        "durability": u_dur,
+                        "max_dur": u_dur,
                         "min_dam": base.min_dam,
                         "max_dam": base.max_dam,
                         "ac": base_ac,

@@ -441,6 +441,7 @@ class InteractiveDAPIServer:
         self._pending_talk_target: tuple[int, int] | None = None
         self._queued_action_cmd: tuple[int, command_pb2.Command] | None = None
         self._pending_scroll_cast: tuple[int, int] | None = None
+        self._pending_self_cast: tuple[str, int] | None = None
         self.plevel = 1
         self.xp = 0
         self.gold = 200
@@ -1413,7 +1414,7 @@ class InteractiveDAPIServer:
         if w_iid >= 0 and w_iid in self.items:
             w = self.items[w_iid]
             wname = ((w.iname or "") + " " + (w.name or "")).lower()
-            if any(k in wname for k in ("haste", "speed", "windforce")):
+            if any(k in wname for k in ("haste", "speed")):
                 base -= 2
             elif any(k in wname for k in ("swift", "quick", "fast", "readiness", "alacrity")):
                 base -= 1
@@ -1717,32 +1718,50 @@ class InteractiveDAPIServer:
                         self._pending_get_item_id = None
                         self._queued_action_cmd = None
                         self.pmode = PlayerMode.PM_SPELL
-                        self._action_ticks_left = 12
+                        self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
                         self._pending_scroll_cast = (scroll_id, int(self.rspell))
                         return
                     self._resolve_scroll_cast(scroll_id, int(self.rspell))
+                    return
+            if self.rspell == SpellID.IDENTIFY and self.rspl_type == SpellType.CHARGES and self.inv_body[EquipSlot.LEFTHAND] >= 0:
+                st = self.items.get(self.inv_body[EquipSlot.LEFTHAND])
+                if st is not None and st.itype == ItemType.STAFF and st.spell == SpellID.IDENTIFY and st.charges > 0:
+                    st.charges -= 1
+                    self.cursor = CursorId.CURSOR_IDENTIFY
                     return
             if self.rspell == SpellID.HEALING:
                 if self.rspl_type == SpellType.CHARGES and self.inv_body[EquipSlot.LEFTHAND] >= 0:
                     st = self.items[self.inv_body[EquipSlot.LEFTHAND]]
                     if st.itype == ItemType.STAFF and st.spell == SpellID.HEALING and st.charges > 0:
+                        if self.realistic:
+                            if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
+                                return
+                            self.pmode = PlayerMode.PM_SPELL
+                            self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
+                            self._pending_self_cast = ("heal_charge", st.id)
+                            return
                         st.charges -= 1
                         self.hp = min(self.max_hp, self.hp + 12 + self.plevel * 2)
-                        if self.realistic:
-                            self.pmode = PlayerMode.PM_SPELL
-                            self._action_ticks_left = 6
                 elif self.mana >= 12:
+                    if self.realistic:
+                        if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
+                            return
+                        self.pmode = PlayerMode.PM_SPELL
+                        self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
+                        self._pending_self_cast = ("heal_spell", 12)
+                        return
                     self.mana -= 12
                     self.hp = min(self.max_hp, self.hp + 12 + self.plevel * 2)
-                    if self.realistic:
-                        self.pmode = PlayerMode.PM_SPELL
-                        self._action_ticks_left = 6
             elif self.rspell == SpellID.MANA_SHIELD and self.rspl_type == SpellType.SPELL and self.mana >= 20:
+                if self.realistic:
+                    if self.pmode in {PlayerMode.PM_GOTHIT, PlayerMode.PM_BLOCK, PlayerMode.PM_SPELL}:
+                        return
+                    self.pmode = PlayerMode.PM_SPELL
+                    self._action_ticks_left = self._attack_action_ticks(is_bow=False, use_spell=True)
+                    self._pending_self_cast = ("mana_shield", 20)
+                    return
                 self.mana -= 20
                 self.mana_shield = True
-                if self.realistic:
-                    self.pmode = PlayerMode.PM_SPELL
-                    self._action_ticks_left = 6
             elif self.realistic:
                 if self.rspell == SpellID.ITEM_REPAIR and self.rspl_type == SpellType.SKILL:
                     self.cursor = CursorId.CURSOR_REPAIR
@@ -2553,7 +2572,7 @@ class InteractiveDAPIServer:
                     self.mana = min(self.max_mana, self.mana + max(1, int(dmg * min(0.15, mana_leech_pct))))
             self.pmode = PlayerMode.PM_RATTACK if is_bow else PlayerMode.PM_ATTACK
             self._swing_counter += 1
-            if not is_bow and self._swing_counter % 2 == 0:
+            if not is_bow and self.rng.random() < 0.10:
                 self._wear_slot(EquipSlot.LEFTHAND)
 
         target.stone_form = False
@@ -3078,6 +3097,22 @@ class InteractiveDAPIServer:
                 sc_id, sc_spell = self._pending_scroll_cast
                 self._pending_scroll_cast = None
                 self._resolve_scroll_cast(sc_id, sc_spell)
+            elif self._pending_self_cast is not None:
+                sc_kind, sc_val = self._pending_self_cast
+                self._pending_self_cast = None
+                if sc_kind == "heal_charge":
+                    st_c = self.items.get(sc_val)
+                    if st_c is not None and st_c.charges > 0:
+                        st_c.charges -= 1
+                        self.hp = min(self.max_hp, self.hp + 12 + self.plevel * 2)
+                elif sc_kind == "heal_spell":
+                    if self.mana >= sc_val:
+                        self.mana -= sc_val
+                        self.hp = min(self.max_hp, self.hp + 12 + self.plevel * 2)
+                elif sc_kind == "mana_shield":
+                    if self.mana >= sc_val:
+                        self.mana -= sc_val
+                        self.mana_shield = True
             elif self._pending_attack_target is not None or self._pending_attack_xy is not None:
                 self._fire_pending_attack(fmap)
             self.pmode = PlayerMode.PM_STAND
@@ -3203,7 +3238,7 @@ class InteractiveDAPIServer:
                 block_chance = max(0.0, min(1.0, (total_dex + cls_blk + (self.plevel - m.mlvl) * 2) / 100.0))
                 if self.rng.random() < block_chance:
                     blocked_hit = True
-                    if self.rng.random() < 0.50:
+                    if self.rng.random() < 0.05:
                         self._wear_slot(EquipSlot.RIGHTHAND)
                     continue
             raw_dmg = self.rng.randint(m.min_dam, m.max_dam)
@@ -3218,8 +3253,8 @@ class InteractiveDAPIServer:
                 max_single_hit = hp_lost
             if m.ai_kind == AIKind.LEORIC and mitigated > 0:
                 m.hp = min(m.max_hp, m.hp + mitigated)
-            if self.rng.random() < 0.55:
-                wear_candidates = [s for s in (EquipSlot.BODY, EquipSlot.HEAD, EquipSlot.RIGHTHAND) if self.inv_body[s] >= 0]
+            if self.rng.random() < 0.15:
+                wear_candidates = [s for s in (EquipSlot.BODY, EquipSlot.HEAD) if self.inv_body[s] >= 0]
                 if wear_candidates:
                     self._wear_slot(self.rng.choice(wear_candidates))
             if m.is_black_death:
@@ -3298,7 +3333,7 @@ class InteractiveDAPIServer:
                             blk_r = max(0.0, min(1.0, (total_dex + cls_blk_r + (self.plevel - ms.mlvl) * 2) / 100.0))
                             if self.rng.random() < blk_r:
                                 blocked_hit = True
-                                if self.rng.random() < 0.35:
+                                if self.rng.random() < 0.05:
                                     self._wear_slot(EquipSlot.RIGHTHAND)
                                 continue
                         if ms.is_spell:
@@ -3313,7 +3348,7 @@ class InteractiveDAPIServer:
                                 blk_s = max(0.0, min(1.0, (total_dex + cls_blk_s + (self.plevel - ms.mlvl) * 2) / 100.0))
                                 if self.rng.random() < blk_s:
                                     blocked_hit = True
-                                    if self.rng.random() < 0.35:
+                                    if self.rng.random() < 0.05:
                                         self._wear_slot(EquipSlot.RIGHTHAND)
                                     if not ms.is_splash:
                                         continue
@@ -3360,6 +3395,7 @@ class InteractiveDAPIServer:
             self._pending_get_item_id = None
             self._queued_action_cmd = None
             self._pending_scroll_cast = None
+            self._pending_self_cast = None
         elif blocked_hit:
             self.pmode = PlayerMode.PM_BLOCK
             self._pending_walk_target = None
@@ -3369,6 +3405,7 @@ class InteractiveDAPIServer:
             self._pending_get_item_id = None
             self._queued_action_cmd = None
             self._pending_scroll_cast = None
+            self._pending_self_cast = None
             sh_name = ((shield_it.iname or "") + " " + (shield_it.name or "")).lower() if shield_it is not None else ""
             has_fb = shield_it is not None and (bool(shield_it.flags & 0x00008000) or "blocking" in sh_name or "stormshield" in sh_name)
             if has_fb or self.hero_class == HeroClass.WARRIOR:
@@ -3614,7 +3651,7 @@ class InteractiveDAPIServer:
         p._pAblSpells = self.abl_spells
         p._pStrength = self.base_str
         p._pBaseStr = self.base_str
-        p._pMagic = self.base_mag
+        p._pMagic = self._total_mag()
         p._pBaseMag = self.base_mag
         p._pDexterity = self.base_dex
         p._pBaseDex = self.base_dex

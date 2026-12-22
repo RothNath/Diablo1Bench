@@ -99,14 +99,14 @@ def test_sim_belt_scroll_requires_castxy_not_usebeltitem() -> None:
     assert sim.spd_list[0] == sc.id
     assert raw_to_display_hp(f1.playerData[0]._pHitPoints) == 20
 
-    # Casting via setSpell(..., SCROLL) + castXY enters PM_SPELL and resolves after 12 ticks
+    # Casting via setSpell(..., SCROLL) + castXY enters PM_SPELL and resolves after 14 ticks (Warrior)
     sim.step_sync([cmd_set_spell(int(SpellID.HEALING), int(SpellType.SCROLL))])
     f_cast = sim.step_sync([cmd_cast_xy(sim.px, sim.py)])
     assert f_cast is not None
     assert f_cast.playerData[0]._pmode == PlayerMode.PM_SPELL
     assert sim.spd_list[0] == sc.id  # not yet consumed mid-cast
 
-    for _ in range(13):
+    for _ in range(15):
         sim.step_sync([])
     assert sim.spd_list[0] == -1
     assert sim.hp > 20
