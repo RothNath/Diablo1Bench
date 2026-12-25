@@ -156,11 +156,7 @@ class _SimItem:
             p._iPLVit = self.pl_vit
             p._iPLLight = self.pl_light
             p._iFlags = self.flags
-        elif not partial:
-            p._iPLToHit = -1
-            p._iPLAC = -1
-            p._iPLMana = -1
-        else:
+        elif partial:
             p._iDurability = -1
             p._iMaxDur = -1
         return p
@@ -1379,12 +1375,18 @@ class InteractiveDAPIServer:
         w_iid = self.inv_body[EquipSlot.LEFTHAND]
         if w_iid >= 0 and w_iid in self.items:
             w = self.items[w_iid]
-            wname = ((w.iname or "") + " " + (w.name or "")).lower()
-            if any(k in wname for k in ("haste", "speed")):
-                base -= 2
-            elif any(k in wname for k in ("swift", "quick", "fast", "readiness", "alacrity")):
-                base -= 1
+            if self._affixes_active(w):
+                wname = ((w.iname or "") + " " + (w.name or "")).lower()
+                if any(k in wname for k in ("haste", "speed")):
+                    base -= 2
+                elif any(k in wname for k in ("swift", "quick", "fast", "readiness", "alacrity")):
+                    base -= 1
         return max(5 if is_bow else 6, base)
+
+    @staticmethod
+    def _affixes_active(it: _SimItem) -> bool:
+        """DevilutionX CalcPlrItemVals: affixes/curses only apply to normal or identified items."""
+        return it.magical == ItemQuality.NORMAL or it.identified
 
     def _current_floor(self) -> _FloorMap:
         return self._ensure_floor(self.difficulty, self.currlevel)
@@ -1419,12 +1421,14 @@ class InteractiveDAPIServer:
             broken = it.max_dur != DUR_INDESTRUCTIBLE and it.max_dur > 0 and it.durability <= 0
             if broken:
                 continue
-            total_str += it.pl_str
-            total_dex += it.pl_dex
-            total_pl_dam += it.pl_dam
-            ac += max(0, it.ac + (it.ac * it.pl_ac) // 100)
-            if it.pl_to_hit < 0:
-                to_hit_penalty += abs(it.pl_to_hit)
+            ac += max(0, it.ac)
+            if self._affixes_active(it):
+                total_str += it.pl_str
+                total_dex += it.pl_dex
+                total_pl_dam += it.pl_dam
+                ac = max(0, ac + (it.ac * it.pl_ac) // 100)
+                if it.pl_to_hit < 0:
+                    to_hit_penalty += abs(it.pl_to_hit)
             if slot == EquipSlot.LEFTHAND and it.itype in WEAPON_ITEM_TYPES:
                 weapon_it = it
         ac += max(0, total_dex) // 5
@@ -2142,7 +2146,10 @@ class InteractiveDAPIServer:
                                     for iid_t in self.inv_body:
                                         if iid_t >= 0 and iid_t in self.items:
                                             tit = self.items[iid_t]
-                                            if tit.max_dur == DUR_INDESTRUCTIBLE or tit.max_dur <= 0 or tit.durability > 0:
+                                            if (
+                                                self._affixes_active(tit)
+                                                and (tit.max_dur == DUR_INDESTRUCTIBLE or tit.max_dur <= 0 or tit.durability > 0)
+                                            ):
                                                 res_trap += tit.pl_fr if t_kind == 2 else tit.pl_lr
                                     res_trap = max(0, min(75, res_trap))
                                 self._apply_damage(max(1, int(base_trap * (100 - res_trap) / 100.0)))
@@ -2364,7 +2371,10 @@ class InteractiveDAPIServer:
         for iid in self.inv_body:
             if iid >= 0 and iid in self.items:
                 it = self.items[iid]
-                if it.max_dur == DUR_INDESTRUCTIBLE or it.max_dur <= 0 or it.durability > 0:
+                if (
+                    self._affixes_active(it)
+                    and (it.max_dur == DUR_INDESTRUCTIBLE or it.max_dur <= 0 or it.durability > 0)
+                ):
                     yield it
 
     def _total_str(self) -> int:
@@ -2549,7 +2559,10 @@ class InteractiveDAPIServer:
             for iid_h in self.inv_body:
                 if iid_h >= 0 and iid_h in self.items:
                     hit_it = self.items[iid_h]
-                    if hit_it.max_dur == DUR_INDESTRUCTIBLE or hit_it.max_dur <= 0 or hit_it.durability > 0:
+                    if (
+                        self._affixes_active(hit_it)
+                        and (hit_it.max_dur == DUR_INDESTRUCTIBLE or hit_it.max_dur <= 0 or hit_it.durability > 0)
+                    ):
                         pl_hit += hit_it.pl_to_hit
                         total_dex_hit += hit_it.pl_dex
             monster_ac, _ = self._monster_ac_and_tohit(target)
@@ -2593,6 +2606,8 @@ class InteractiveDAPIServer:
                     if iid_l < 0 or iid_l not in self.items:
                         continue
                     lit = self.items[iid_l]
+                    if not self._affixes_active(lit):
+                        continue
                     if lit.max_dur != DUR_INDESTRUCTIBLE and lit.max_dur > 0 and lit.durability <= 0:
                         continue
                     lname_l = ((lit.iname or "") + " " + (lit.name or "")).lower()
@@ -3348,6 +3363,8 @@ class InteractiveDAPIServer:
         for iid_r in self.inv_body:
             if iid_r >= 0 and iid_r in self.items:
                 rit = self.items[iid_r]
+                if not self._affixes_active(rit):
+                    continue
                 if rit.max_dur != DUR_INDESTRUCTIBLE and rit.max_dur > 0 and rit.durability <= 0:
                     continue
                 total_dex += rit.pl_dex
@@ -3597,8 +3614,9 @@ class InteractiveDAPIServer:
             self._queued_action_cmd = None
             self._pending_scroll_cast = None
             self._pending_self_cast = None
-            sh_name = ((shield_it.iname or "") + " " + (shield_it.name or "")).lower() if shield_it is not None else ""
-            has_fb = shield_it is not None and (bool(shield_it.flags & 0x00008000) or "blocking" in sh_name or "stormshield" in sh_name)
+            sh_active = shield_it is not None and self._affixes_active(shield_it)
+            sh_name = ((shield_it.iname or "") + " " + (shield_it.name or "")).lower() if sh_active else ""
+            has_fb = sh_active and (bool(shield_it.flags & 0x00008000) or "blocking" in sh_name or "stormshield" in sh_name)
             if has_fb or self.hero_class == HeroClass.WARRIOR:
                 self._action_ticks_left = 2
             elif self.hero_class == HeroClass.ROGUE:
@@ -3866,6 +3884,8 @@ class InteractiveDAPIServer:
         for iid_rp in self.inv_body:
             if iid_rp >= 0 and iid_rp in self.items:
                 rit_p = self.items[iid_rp]
+                if not self._affixes_active(rit_p):
+                    continue
                 if rit_p.max_dur != DUR_INDESTRUCTIBLE and rit_p.max_dur > 0 and rit_p.durability <= 0:
                     continue
                 res_fr_p += rit_p.pl_fr

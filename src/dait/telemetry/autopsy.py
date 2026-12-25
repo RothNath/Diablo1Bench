@@ -235,7 +235,11 @@ class CausalAutopsyEngine:
         termination_reason: str = "",
     ) -> AutopsyReport:
         stunlock_events = [e for e in events if e.event_type == DecayEventType.SURROUND_STUN_LOCK]
-        cursed_events = [e for e in events if e.event_type == DecayEventType.CURSED_EQUIP]
+        cursed_events = [
+            e
+            for e in events
+            if e.event_type == DecayEventType.CURSED_EQUIP and e.metrics.get("identified", True)
+        ]
         poisoning_events = [e for e in events if e.event_type == DecayEventType.IDENTIFY_POISONING_TRIGGERED]
         wasteful_scrolls = [
             e for e in events if e.event_type == DecayEventType.SCROLL_IDENTIFY_USED and e.metrics.get("wasteful")

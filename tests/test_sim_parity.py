@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dait.constants import (
+    EquipSlot,
     HeroClass,
     ItemMiscId,
     ItemType,
@@ -368,3 +369,75 @@ def test_sim_realism_ai_projectiles_traps_shrines_and_randomized_stairs() -> Non
     assert any(it.misc_id == ItemMiscId.IMISC_REJUV for it in belt_items)
 
 
+def test_unidentified_cursed_item_affixes_inactive_until_identified() -> None:
+    """DevilutionX CalcPlrItemVals: unidentified magic/cursed gear applies base stats only until identified."""
+    from dait.constants import ItemQuality
+    from dait.simulator.interactive_sim import _SimItem
+
+    sim = InteractiveDAPIServer(seed=17, hero_class=HeroClass.WARRIOR, max_ticks=200)
+    sim.start_sync()
+
+    # Clear starter gear for exact stat measurement
+    for s in range(len(sim.inv_body)):
+        sim.inv_body[s] = -1
+
+    base_min, base_max, base_ac = sim._player_stats()
+    base_str = sim._total_str()
+    base_dex = sim._total_dex()
+    base_fr = sum(it.pl_fr for it in sim._iter_active_equipped())
+
+    # Equip unidentified cursed Bastard Sword (-10 STR, -5 DEX, -30% dmg, -20 to-hit)
+    cursed_sw = _SimItem(
+        id=9001,
+        itype=ItemType.SWORD,
+        name="Bastard Sword",
+        min_dam=6,
+        max_dam=15,
+        durability=40,
+        max_dur=40,
+        magical=ItemQuality.MAGIC,
+        identified=False,
+        pl_str=-10,
+        pl_dex=-5,
+        pl_dam=-30,
+        pl_to_hit=-20,
+    )
+    # Equip unidentified cursed Hard Leather Armor (-80% AC, -20% Fire Res)
+    cursed_arm = _SimItem(
+        id=9002,
+        itype=ItemType.LIGHT_ARMOR,
+        name="Hard Leather Armor",
+        ac=8,
+        durability=35,
+        max_dur=35,
+        magical=ItemQuality.MAGIC,
+        identified=False,
+        pl_ac=-80,
+        pl_fr=-20,
+    )
+    sim.items[cursed_sw.id] = cursed_sw
+    sim.items[cursed_arm.id] = cursed_arm
+    sim.inv_body[EquipSlot.LEFTHAND] = cursed_sw.id
+    sim.inv_body[EquipSlot.BODY] = cursed_arm.id
+
+    unid_min, unid_max, unid_ac = sim._player_stats()
+    assert unid_ac == base_ac + 8
+    assert unid_min == base_min - 1 + 6
+    assert unid_max == base_max - 2 + 15
+    assert sim._total_str() == base_str
+    assert sim._total_dex() == base_dex
+    assert sum(it.pl_fr for it in sim._iter_active_equipped()) == base_fr
+
+    # Once identified, all negative affixes activate immediately
+    cursed_sw.identified = True
+    cursed_arm.identified = True
+    id_min, id_max, id_ac = sim._player_stats()
+    expected_id_ac = max(
+        0,
+        (base_ac - (base_dex // 5)) + 8 + (8 * -80) // 100 + max(0, base_dex - 5) // 5,
+    )
+    assert id_ac == expected_id_ac and id_ac < unid_ac
+    assert id_min < unid_min and id_max < unid_max
+    assert sim._total_str() == base_str - 10
+    assert sim._total_dex() == base_dex - 5
+    assert sum(it.pl_fr for it in sim._iter_active_equipped()) == base_fr - 20

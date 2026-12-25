@@ -27,7 +27,7 @@ from dait.sdk import (
 )
 from examples.ironman_bot.config import BotConfig
 from examples.ironman_bot.mapper import FloorMemory, FogOfWarMapper
-from examples.ironman_bot.resources import find_free_grid_rect, item_grid_size
+from examples.ironman_bot.resources import effective_item_ac, find_free_grid_rect, item_grid_size
 
 
 class TownWindowController:
@@ -265,9 +265,9 @@ class TownWindowController:
             eq_armor = items_by_id.get(p.InvBody[6]) if len(p.InvBody) > 6 else None
             eq_helm = items_by_id.get(p.InvBody[0]) if len(p.InvBody) > 0 else None
             eq_shield = items_by_id.get(p.InvBody[5]) if len(p.InvBody) > 5 else None
-            eq_armor_ac = int(eq_armor._iAC) + max(0, int(eq_armor._iPLAC)) if eq_armor else 0
-            eq_helm_ac = int(eq_helm._iAC) + max(0, int(eq_helm._iPLAC)) if eq_helm else 0
-            eq_shield_ac = int(eq_shield._iAC) + max(0, int(eq_shield._iPLAC)) if eq_shield else 0
+            eq_armor_ac = effective_item_ac(eq_armor)
+            eq_helm_ac = effective_item_ac(eq_helm)
+            eq_shield_ac = effective_item_ac(eq_shield)
             has_armor = eq_armor is not None
             has_helm = eq_helm is not None
             has_shield = eq_shield is not None
@@ -275,7 +275,7 @@ class TownWindowController:
                 inv_it = items_by_id.get(iid)
                 if inv_it is None:
                     continue
-                inv_ac = int(inv_it._iAC) + max(0, int(inv_it._iPLAC))
+                inv_ac = effective_item_ac(inv_it)
                 if inv_it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}:
                     has_armor = True
                     eq_armor_ac = max(eq_armor_ac, inv_ac)
@@ -435,9 +435,9 @@ class TownWindowController:
         eq_armor_it = items_by_id.get(p.InvBody[6]) if len(p.InvBody) > 6 else None
         eq_helm_it = items_by_id.get(p.InvBody[0]) if len(p.InvBody) > 0 else None
         eq_shield_it = items_by_id.get(p.InvBody[5]) if len(p.InvBody) > 5 else None
-        eq_armor_val = (int(eq_armor_it._iAC) + max(0, int(eq_armor_it._iPLAC))) if eq_armor_it else 0
-        eq_helm_val = (int(eq_helm_it._iAC) + max(0, int(eq_helm_it._iPLAC))) if eq_helm_it else 0
-        eq_shield_val = (int(eq_shield_it._iAC) + max(0, int(eq_shield_it._iPLAC))) if eq_shield_it else 0
+        eq_armor_val = effective_item_ac(eq_armor_it)
+        eq_helm_val = effective_item_ac(eq_helm_it)
+        eq_shield_val = effective_item_ac(eq_shield_it)
         sellable_gris_ids: list[int] = []
         for iid in p.InvList:
             if iid < 0 or iid not in items_by_id:
@@ -458,15 +458,15 @@ class TownWindowController:
                 sellable_gris_ids.append(iid)
                 continue
             if it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}:
-                ac = int(it._iAC) + max(0, int(it._iPLAC))
+                ac = effective_item_ac(it)
                 if eq_armor_it is not None and int(it._iMagical) == ItemQuality.NORMAL and ac <= eq_armor_val:
                     sellable_gris_ids.append(iid)
             elif it._itype == ItemType.HELM:
-                ac = int(it._iAC) + max(0, int(it._iPLAC))
+                ac = effective_item_ac(it)
                 if eq_helm_it is not None and int(it._iMagical) == ItemQuality.NORMAL and ac <= eq_helm_val:
                     sellable_gris_ids.append(iid)
             elif it._itype == ItemType.SHIELD:
-                ac = int(it._iAC) + max(0, int(it._iPLAC))
+                ac = effective_item_ac(it)
                 if eq_shield_it is not None and int(it._iMagical) == ItemQuality.NORMAL and ac <= eq_shield_val:
                     sellable_gris_ids.append(iid)
             elif it._itype in WEAPON_ITEM_TYPES and int(it._iMagical) == ItemQuality.NORMAL:

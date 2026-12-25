@@ -24,7 +24,7 @@ from dait.proto import command_pb2, game_pb2
 from dait.sdk import cmd_get_item, cmd_increase_stat, cmd_move, cmd_operate_object
 from examples.ironman_bot.config import BotConfig
 from examples.ironman_bot.mapper import FloorMemory, FogOfWarMapper
-from examples.ironman_bot.resources import find_free_grid_rect, is_two_handed_weapon, item_grid_size
+from examples.ironman_bot.resources import effective_item_ac, find_free_grid_rect, is_two_handed_weapon, item_grid_size
 
 BASE_ARMOR_AC: dict[str, int] = {
     "rags": 2,
@@ -180,6 +180,9 @@ class KnapsackManager:
         )
 
         # Prioritize Book of Healing immediately so Warrior/Rogue unlock Healing spell by L2-L3
+        warrior_knows_healing = p._pClass == HeroClass.WARRIOR and bool(
+            int(p._pMemSpells) & (1 << (SpellID.HEALING - 1))
+        )
         for iid in p.InvList:
             if iid < 0 or iid not in items_by_id:
                 continue
@@ -187,6 +190,7 @@ class KnapsackManager:
             if (
                 it._iMiscId == ItemMiscId.IMISC_BOOK
                 and int(it._iSpell) == SpellID.HEALING
+                and not warrior_knows_healing
                 and it._iMinMag > p._pMagic
                 and (it._iMinMag - p._pMagic) <= 12
                 and can_mag
@@ -242,7 +246,7 @@ class KnapsackManager:
                 if is_book:
                     if p._pClass == HeroClass.SORCERER and (it._iMinMag - p._pMagic) <= 15:
                         return cmd_increase_stat(StatCommand.ADDMAG)
-                    if int(it._iSpell) == SpellID.HEALING and (it._iMinMag - p._pMagic) <= 12:
+                    if int(it._iSpell) == SpellID.HEALING and not warrior_knows_healing and (it._iMinMag - p._pMagic) <= 12:
                         return cmd_increase_stat(StatCommand.ADDMAG)
                 elif (it._iMinMag - p._pMagic) <= 15:
                     return cmd_increase_stat(StatCommand.ADDMAG)
@@ -314,40 +318,42 @@ class KnapsackManager:
                     None,
                 )
         else:
-            # Warrior Floors 1-2: strictly STR & DEX (block + weapon/armor reqs before VIT/MAG)
+            # Warrior Floors 1-2: DEX-first block cap interleaved with STR for weapon/armor reqs
             if early_str_dex_only:
-                if p._pBaseDex < 30 and can_dex:
+                if p._pBaseDex < 35 and can_dex:
+                    stat = StatCommand.ADDDEX
+                elif p._pBaseStr < 38 and can_str:
+                    stat = StatCommand.ADDSTR
+                elif p._pBaseDex < 45 and can_dex:
+                    stat = StatCommand.ADDDEX
+                elif p._pBaseStr < 42 and can_str:
+                    stat = StatCommand.ADDSTR
+                elif p._pBaseDex < 55 and can_dex:
                     stat = StatCommand.ADDDEX
                 elif p._pBaseStr < 45 and can_str:
                     stat = StatCommand.ADDSTR
-                elif p._pBaseDex < 35 and can_dex:
+                elif can_dex:
                     stat = StatCommand.ADDDEX
-                elif can_str:
-                    stat = StatCommand.ADDSTR
                 else:
-                    stat = StatCommand.ADDDEX if can_dex else None
-            # Warrior L3+: DEX 30 -> STR 40 -> VIT 35 -> DEX 38 -> STR 55 -> VIT 50 -> DEX 50 -> VIT 70 -> STR 75 -> DEX 60 -> VIT 85
-            elif p._pBaseDex < 30 and can_dex:
+                    stat = StatCommand.ADDSTR if can_str else None
+            # Warrior L3+: DEX 45 -> STR 42 -> DEX 60 -> STR 55 -> VIT 40 -> STR 75 -> VIT 65 -> STR 100 -> VIT 95
+            elif p._pBaseDex < 45 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pBaseStr < 40 and can_str:
-                stat = StatCommand.ADDSTR
-            elif p._pBaseVit < 35 and can_vit:
-                stat = StatCommand.ADDVIT
-            elif p._pBaseDex < 38 and can_dex:
-                stat = StatCommand.ADDDEX
-            elif p._pBaseStr < 55 and can_str:
-                stat = StatCommand.ADDSTR
-            elif p._pBaseVit < 50 and can_vit:
-                stat = StatCommand.ADDVIT
-            elif p._pBaseDex < 50 and can_dex:
-                stat = StatCommand.ADDDEX
-            elif p._pBaseVit < 70 and can_vit:
-                stat = StatCommand.ADDVIT
-            elif p._pBaseStr < 75 and can_str:
+            elif p._pBaseStr < 42 and can_str:
                 stat = StatCommand.ADDSTR
             elif p._pBaseDex < 60 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pBaseVit < 85 and can_vit:
+            elif p._pBaseStr < 55 and can_str:
+                stat = StatCommand.ADDSTR
+            elif p._pBaseVit < 40 and can_vit:
+                stat = StatCommand.ADDVIT
+            elif p._pBaseStr < 75 and can_str:
+                stat = StatCommand.ADDSTR
+            elif p._pBaseVit < 65 and can_vit:
+                stat = StatCommand.ADDVIT
+            elif p._pBaseStr < 100 and can_str:
+                stat = StatCommand.ADDSTR
+            elif p._pBaseVit < 95 and can_vit:
                 stat = StatCommand.ADDVIT
             elif can_str:
                 stat = StatCommand.ADDSTR
@@ -423,7 +429,7 @@ class KnapsackManager:
             eq = items_by_id.get(p.InvBody[slot])
             if eq is None or (eq._iMaxDur != DUR_INDESTRUCTIBLE and eq._iMaxDur > 0 and eq._iDurability <= 0):
                 return 0
-            return int(eq._iAC) + max(0, int(eq._iPLAC))
+            return effective_item_ac(eq)
 
         def _slot_low_dur_needs_backup(slot: int) -> bool:
             if slot >= len(p.InvBody) or p.InvBody[slot] < 0:
@@ -625,7 +631,11 @@ class KnapsackManager:
             warrior_skip_book = (
                 p._pClass == HeroClass.WARRIOR
                 and it._iMiscId == ItemMiscId.IMISC_BOOK
-                and int(it._iSpell) in {int(SpellID.FIREBOLT), int(SpellID.CHARGED_BOLT)}
+                and (
+                    int(it._iSpell) != int(SpellID.HEALING)
+                    or bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
+                    or has_healing_book_held
+                )
             )
             if urgent_only:
                 is_urgent_loot = (
@@ -687,7 +697,14 @@ class KnapsackManager:
             elif it._itype in WEAPON_ITEM_TYPES:
                 if not free_inv:
                     continue
-                if p._pClass == HeroClass.WARRIOR and it._itype not in {ItemType.SWORD, ItemType.MACE, ItemType.AXE}:
+                if p._pClass == HeroClass.WARRIOR and (
+                    it._itype not in {ItemType.SWORD, ItemType.MACE, ItemType.AXE}
+                    or (
+                        not is_two_handed
+                        and is_two_handed_weapon(it)
+                        and int(it._iMagical) != ItemQuality.UNIQUE
+                    )
+                ):
                     if not (
                         it._itype == ItemType.STAFF
                         and (
@@ -748,6 +765,11 @@ class KnapsackManager:
                         score = 90.0
                     elif cand_eff >= eq_weapon_eff + 0.45:
                         score = 92.0 if is_rogue_bow else 85.0
+                    elif p._pClass == HeroClass.WARRIOR and backup_weapon_count >= 2:
+                        if it._iMagical > 0 and fill_ratio < 0.60 and cand_eff >= eq_weapon_eff - 0.5:
+                            score = 72.0
+                        else:
+                            continue
                     elif (
                         it._iMagical > 0
                         and (
@@ -824,8 +846,10 @@ class KnapsackManager:
                     continue
                 if p._pClass == HeroClass.SORCERER:
                     score = 92.0
+                elif p._pClass == HeroClass.WARRIOR and not has_useful_caster_spell and not has_healing_book_held:
+                    continue
                 elif has_useful_caster_spell or has_healing_book_held:
-                    max_m = 8 if has_useful_caster_spell else 4
+                    max_m = 4 if p._pClass == HeroClass.WARRIOR else (8 if has_useful_caster_spell else 4)
                     if held_manas >= max_m or fill_ratio >= 0.78:
                         continue
                     score = 72.0 if held_manas < 4 else 56.0

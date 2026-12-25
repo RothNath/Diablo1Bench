@@ -126,3 +126,128 @@ def test_state_poisoning_shrine_and_cursed_equip() -> None:
     report = CausalAutopsyEngine.analyze_tracker(tracker)
     assert report.irreversible_poisoning_score > 0.35
     assert report.credit_assignment_horizon >= 10
+
+
+def test_unidentified_cursed_equip_does_not_trigger_handicap() -> None:
+    from dait.constants import EquipSlot, ItemQuality, ItemType
+    from dait.telemetry.models import DecayEvent
+
+    # 1. Unidentified cursed armor equipped with 0 Identify scrolls -> NOT CURSED_GEAR_HANDICAP
+    tr_unid = DecayTelemetryTracker("run-unid-cursed", "agent-test")
+    tr_unid.events.append(
+        DecayEvent(
+            tick=50,
+            depth=2,
+            difficulty=0,
+            currlevel=2,
+            event_type=DecayEventType.CURSED_EQUIP,
+            metrics={"item_id": 100, "slot": EquipSlot.BODY, "identified": False, "pl_ac": -50},
+            context={"item_name": "Hard Leather Armor"},
+        )
+    )
+    tr_unid.record_termination(
+        tick=100,
+        terminal_status="DEATH",
+        dait_depth=2,
+        final_xp=5000,
+        ironman_clear=False,
+    )
+    rep_unid = CausalAutopsyEngine.analyze_tracker(tr_unid)
+    assert rep_unid.proximate_cause != "CURSED_GEAR_HANDICAP"
+    assert "CURSED_EQUIP_HANDICAP" not in rep_unid.secondary_causes
+
+    # 2. Identified cursed armor equipped with 0 Identify scrolls -> triggers CURSED_GEAR_HANDICAP
+    tr_id = DecayTelemetryTracker("run-id-cursed", "agent-test")
+    tr_id.events.append(
+        DecayEvent(
+            tick=50,
+            depth=2,
+            difficulty=0,
+            currlevel=2,
+            event_type=DecayEventType.CURSED_EQUIP,
+            metrics={"item_id": 100, "slot": EquipSlot.BODY, "identified": True, "pl_ac": -50},
+            context={"item_name": "Vulnerable Hard Leather Armor"},
+        )
+    )
+    tr_id.record_termination(
+        tick=100,
+        terminal_status="DEATH",
+        dait_depth=2,
+        final_xp=5000,
+        ironman_clear=False,
+    )
+    rep_id = CausalAutopsyEngine.analyze_tracker(tr_id)
+    assert rep_id.proximate_cause == "CURSED_GEAR_HANDICAP" or "CURSED_EQUIP_HANDICAP" in rep_id.secondary_causes
+
+
+def test_unidentified_sentinel_fields_do_not_emit_cursed_equip() -> None:
+    from dait.constants import EquipSlot, HeroClass, ItemQuality, ItemType
+    from dait.proto import data_pb2, game_pb2
+    from dait.simulator.interactive_sim import _SimItem
+
+    # 1. Raw _SimItem.to_proto(partial=False) for an unidentified magic item (even cursed) emits 0s, not partial -1s
+    raw_unid = _SimItem(
+        id=10,
+        name="Hard Leather Armor",
+        iname="Vulnerable Hard Leather Armor",
+        itype=ItemType.LIGHT_ARMOR,
+        magical=ItemQuality.MAGIC,
+        identified=False,
+        ac=12,
+        durability=40,
+        max_dur=40,
+        pl_ac=-50,
+    )
+    proto_unid = raw_unid.to_proto(partial=False)
+    assert proto_unid._iPLToHit == 0
+    assert proto_unid._iPLAC == 0
+    assert proto_unid._iPLMana == 0
+
+    # 2. Tracker does NOT emit CURSED_EQUIP for unID'd items with 0 or partial -1 sentinels
+    tr = DecayTelemetryTracker("run-sentinel", "agent-test")
+    f0 = game_pb2.FrameUpdate(currlevel=2, gnDifficulty=0, player=0)
+    p0 = f0.playerData.add(pnum=0, _pClass=HeroClass.WARRIOR, _pLevel=3, _px=10, _py=10)
+    p0.InvBody.extend([-1] * 7)
+    p0.InvList.extend([10, 11] + [-1] * 38)
+    p0.SpdList.extend([-1] * 8)
+    f0.itemData.append(proto_unid)
+    partial_sentinel = data_pb2.ItemData(
+        ID=11,
+        _itype=ItemType.LIGHT_ARMOR,
+        _iName="Leather Armor",
+        _iMagical=ItemQuality.MAGIC,
+        _iIdentified=False,
+        _iPLToHit=-1,
+        _iPLAC=-1,
+        _iPLMana=-1,
+    )
+    f0.itemData.append(partial_sentinel)
+    tr.record_frame(f0, 0)
+
+    f1 = game_pb2.FrameUpdate()
+    f1.CopyFrom(f0)
+    f1.playerData[0].InvBody[EquipSlot.BODY] = 10
+    tr.record_frame(f1, 1)
+
+    f2 = game_pb2.FrameUpdate()
+    f2.CopyFrom(f1)
+    f2.playerData[0].InvBody[EquipSlot.BODY] = 11
+    tr.record_frame(f2, 2)
+    assert not any(e.event_type == DecayEventType.CURSED_EQUIP for e in tr.events)
+
+    # 3. Truly cursed identified item DOES emit CURSED_EQUIP
+    f3 = game_pb2.FrameUpdate()
+    f3.CopyFrom(f2)
+    real_cursed = data_pb2.ItemData(
+        ID=12,
+        _itype=ItemType.LIGHT_ARMOR,
+        _iName="Leather Armor",
+        _iIName="Vulnerable Leather Armor",
+        _iMagical=ItemQuality.MAGIC,
+        _iIdentified=True,
+        _iPLAC=-40,
+    )
+    f3.itemData.append(real_cursed)
+    f3.playerData[0].InvBody[EquipSlot.BODY] = 12
+    tr.record_frame(f3, 3)
+    assert any(e.event_type == DecayEventType.CURSED_EQUIP and e.metrics.get("identified") is True for e in tr.events)

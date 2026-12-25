@@ -200,7 +200,7 @@ class DecayTelemetryTracker:
             it._iPLHP,
             it._iPLLight,
         )
-        if not it._iIdentified and all(v == -1 for v in pl_vals):
+        if not it._iIdentified and all(v in (0, -1) for v in pl_vals):
             return False
         return any(v < 0 for v in pl_vals)
 

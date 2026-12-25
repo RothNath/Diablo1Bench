@@ -380,6 +380,45 @@ class FogOfWarMapper:
         mem.choke_cache[key] = res
         return res
 
+    def is_behind_doorway_funnel(
+        self,
+        mem: FloorMemory,
+        px: int,
+        py: int,
+        monster_positions: set[tuple[int, int]],
+    ) -> bool:
+        """True if standing 1 tile behind a 1-tile-thick doorway gap facing nearby monsters.
+
+        A room tile adjacent to a doorway has open8 up to 6, so is_doorway_choke rejects it,
+        yet all monsters on the far side of the wall can only engage 1-at-a-time through the gap.
+        """
+        if not monster_positions or (px, py) not in mem.seen:
+            return False
+        nearby = [
+            (mx, my)
+            for mx, my in monster_positions
+            if max(abs(mx - px), abs(my - py)) <= 7
+        ]
+        if not nearby:
+            return False
+        solid = mem.solid
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            gx, gy = px + dx, py + dy
+            if (gx, gy) not in mem.walkable:
+                continue
+            door_info = mem.doors.get((gx, gy))
+            if door_info is not None and door_info[1] == 0:
+                continue
+            if dx != 0:
+                if not ((gx, gy - 1) in solid and (gx, gy + 1) in solid):
+                    continue
+            else:
+                if not ((gx - 1, gy) in solid and (gx + 1, gy) in solid):
+                    continue
+            if all((mx - px) * dx + (my - py) * dy >= 1 for mx, my in nearby):
+                return True
+        return False
+
     def bounded_bfs_distances(
         self,
         mem: FloorMemory,
@@ -693,6 +732,8 @@ class FogOfWarMapper:
         px: int,
         py: int,
         monster_positions: set[tuple[int, int]],
+        *,
+        allow_behind_funnel: bool = False,
     ) -> tuple[int, int] | None:
         """Find nearby genuine doorway/corner choke tile strictly safer than current exposure."""
         cur_open8 = self.open_neighbor_count(mem, px, py)
@@ -719,13 +760,17 @@ class FogOfWarMapper:
                 continue
             if pos in monster_positions or not self.is_safe_walkable(mem, pos):
                 continue
-            if not self.is_doorway_choke(mem, cx, cy):
+            is_behind_funnel = allow_behind_funnel and self.is_behind_doorway_funnel(
+                mem, cx, cy, monster_positions
+            )
+            if not self.is_doorway_choke(mem, cx, cy) and not is_behind_funnel:
                 continue
             cand_open8 = self.open_neighbor_count(mem, cx, cy)
-            if len(monster_positions) >= 2 and cand_open8 > 4:
+            eff_open8 = 2 if is_behind_funnel else cand_open8
+            if len(monster_positions) >= 2 and not is_behind_funnel and cand_open8 > 4:
                 continue
             adj_monsters = sum(1 for mx, my in monster_positions if max(abs(mx - cx), abs(my - cy)) <= 1)
-            if cand_open8 >= cur_open8 and adj_monsters >= cur_adj:
+            if eff_open8 >= cur_open8 and adj_monsters >= cur_adj:
                 continue
             min_enemy_dist = min((max(abs(mx - cx), abs(my - cy)) for mx, my in monster_positions), default=5)
             dist = max(abs(cx - px), abs(cy - py))
@@ -748,7 +793,11 @@ class FogOfWarMapper:
             )
             if step1_adj > max(1, cur_adj):
                 continue
-            doorway_bonus = 22.0 if (self.is_true_doorway(mem, cx, cy) or cand_open8 <= 2) else 0.0
+            doorway_bonus = (
+                28.0
+                if is_behind_funnel
+                else (30.0 if cand_open8 <= 2 else (18.0 if self.is_true_doorway(mem, cx, cy) else 0.0))
+            )
             near_fog_cand = self.is_near_fog(mem, pos, radius=2)
             visited_bonus = (
                 18.0
@@ -770,7 +819,7 @@ class FogOfWarMapper:
                 + stairs_bonus
                 + away_bonus
                 - (20.0 if unvisited_closed_alcove else 0.0)
-                - cand_open8 * 6.0
+                - eff_open8 * 6.0
                 + min(4, min_enemy_dist) * 1.0
                 - len(path) * 1.5
                 - max(0, adj_monsters - 1) * 16.0

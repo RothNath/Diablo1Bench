@@ -2042,3 +2042,1534 @@ def test_bot_scores_fhr_and_weapon_speed() -> None:
     f_a.itemData.append(helm_harm)
     f_a.playerData[0].InvBody[EquipSlot.HEAD] = 12
     assert rm_a2.maybe_maintain_equipment(f_a, cfg, in_combat=False) is None
+
+
+def test_warrior_non_unique_weapon_swap_and_mixed_pack_guard() -> None:
+    """Warrior pre-engage swaps Mace -> Short Sword against non-unique Scavenger, and skips mixed Skeleton+Scavenger packs."""
+    cfg = BotConfig.for_devilutionx()
+    mace = data_pb2.ItemData(ID=1, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    sword = data_pb2.ItemData(ID=2, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    shield = data_pb2.ItemData(ID=3, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+
+    # 1. Pure Scavenger (Animal) pack at dist=3 -> swap Mace -> Short Sword
+    rm = EpsilonResourceManager()
+    f = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f.playerData[0].InvGrid[:] = [0] * 10 + [-1] * 30
+    f.itemData.extend([mace, sword, shield])
+    f.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f.playerData[0].InvList[0] = 2
+    f.monsterData.add(index=10, name="Scavenger", unique=False, x=13, y=10)
+    items_by_id = {it.ID: it for it in f.itemData}
+    mobs = list(f.monsterData)
+    assert rm.has_warrior_type_mismatch(f, items_by_id, mobs) is True
+    cmd = rm.maybe_maintain_equipment(f, cfg, in_combat=True, items_by_id=items_by_id, active_monsters=mobs)
+    assert cmd is not None and any(c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 2 for c in rm.pending_actions)
+
+    # 2. Mixed pack (Scavenger + Skeleton within dist<=5) -> do NOT swap
+    rm_mix = EpsilonResourceManager()
+    f.monsterData.add(index=11, name="Skeleton", unique=False, x=14, y=10)
+    mobs_mix = list(f.monsterData)
+    assert rm_mix.has_warrior_type_mismatch(f, items_by_id, mobs_mix) is False
+    assert rm_mix.maybe_maintain_equipment(f, cfg, in_combat=True, items_by_id=items_by_id, active_monsters=mobs_mix) is None
+
+
+def test_warrior_shield_block_surround_and_corridor_pull() -> None:
+    """Shielded Warrior holds ground vs 2 adjacent mobs if escape keeps adj>=1 in open space, and pulls deeper into open8<=2 corridors."""
+    cfg = BotConfig.for_devilutionx()
+    shield = data_pb2.ItemData(ID=3, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    sword = data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+
+    # 1. With shield + 2 adjacent mobs at healthy HP in open room where any step still leaves adj=1 in open space -> swing instead of dropping block
+    mapper1 = FogOfWarMapper()
+    combat1 = TacticalCombatController()
+    f1 = _make_bot_frame(currlevel=2, px=20, py=10, hp=65, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(16, 25):
+        for y in range(6, 15):
+            f1.dPiece.add(x=x, y=y, solid=False, type=1)
+    f1.itemData.extend([sword, shield])
+    f1.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f1.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f1.monsterData.add(index=1, name="Fallen One", x=21, y=10)
+    f1.monsterData.add(index=2, name="Fallen One", x=20, y=11)
+    mem1 = mapper1.update(f1)
+    items1 = {it.ID: it for it in f1.itemData}
+    cmd1 = combat1.decide_combat(f1, mapper1, mem1, cfg, items_by_id=items1)
+    assert cmd1 is not None and cmd1.WhichOneof("command") == "attackMonster"
+
+    # 2. Standing at open8=4 doorway mouth with adj=0 and 2 approaching mobs -> pulls deeper into open8<=2 corridor
+    mapper2 = FogOfWarMapper()
+    combat2 = TacticalCombatController()
+
+    def _build_corridor(px: int, py: int) -> game_pb2.FrameUpdate:
+        fr = _make_bot_frame(currlevel=2, px=px, py=py, hp=65, max_hp=74, hero_class=HeroClass.WARRIOR)
+        for x in range(15, 25):
+            for y in range(7, 14):
+                # 1-tile corridor at y=10 from x=16..18 (open8=2 at (17,10)), opening at (19,10) (open8=4)
+                solid = (
+                    (x <= 18 and y in (8, 9, 11, 12))
+                    or (x == 19 and y in (8, 12))
+                    or (x == 15)
+                    or (y == 7)
+                    or (y == 13)
+                )
+                fr.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+        return fr
+
+    mapper2.update(_build_corridor(17, 10))
+    f2 = _build_corridor(19, 10)
+    f2.itemData.extend([sword, shield])
+    f2.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f2.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f2.monsterData.add(index=1, name="Fallen One", x=22, y=10)
+    f2.monsterData.add(index=2, name="Fallen One", x=22, y=11)
+    mem2 = mapper2.update(f2)
+    items2 = {it.ID: it for it in f2.itemData}
+    cmd2 = combat2.decide_combat(f2, mapper2, mem2, cfg, items_by_id=items2)
+    assert cmd2 is not None and cmd2.WhichOneof("command") == "move"
+    assert cmd2.move.targetX < 19
+
+
+def test_warrior_sanitized_class_and_tier_identify_gating() -> None:
+    """Under Rule #8 sanitization (_iValue=-1, _iMaxDam=-1), Warrior skips off-class/low-tier bases and IDs strong upgrades."""
+    cfg = BotConfig.for_devilutionx()
+    ss = data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    mstar_id = data_pb2.ItemData(ID=2, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=4, _iMaxDam=10, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    buckler = data_pb2.ItemData(ID=3, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    cloak = data_pb2.ItemData(ID=4, _itype=ItemType.LIGHT_ARMOR, _iName="Cloak", _iAC=6, _iDurability=18, _iMaxDur=18, _iIdentified=True)
+    scr1 = data_pb2.ItemData(ID=10, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify")
+    scr2 = data_pb2.ItemData(ID=11, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify")
+    scr3 = data_pb2.ItemData(ID=12, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify")
+
+    # 1. With 3 scrolls and only off-class/low-tier sanitized drops (Long Bow, Dagger, Club, Cap, Cape), Warrior saves all scrolls
+    rm_skip = EpsilonResourceManager()
+    f_skip = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    p_skip = f_skip.playerData[0]
+    trash = [
+        data_pb2.ItemData(ID=20, _itype=ItemType.BOW, _iName="Long Bow", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iMaxDam=-1),
+        data_pb2.ItemData(ID=21, _itype=ItemType.SWORD, _iName="Dagger", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iMaxDam=-1),
+        data_pb2.ItemData(ID=22, _itype=ItemType.MACE, _iName="Club", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iMaxDam=-1),
+        data_pb2.ItemData(ID=23, _itype=ItemType.HELM, _iName="Cap", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iAC=-1),
+        data_pb2.ItemData(ID=24, _itype=ItemType.LIGHT_ARMOR, _iName="Cape", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iAC=-1),
+    ]
+    f_skip.itemData.extend([mstar_id, buckler, cloak, scr1, scr2, scr3, *trash])
+    p_skip.InvBody[EquipSlot.LEFTHAND] = 2
+    p_skip.InvBody[EquipSlot.RIGHTHAND] = 3
+    p_skip.InvBody[EquipSlot.BODY] = 4
+    for idx, iid in enumerate([10, 11, 12, 20, 21, 22, 23, 24]):
+        p_skip.InvList[idx] = iid
+    assert rm_skip.maybe_use_identify_scroll(f_skip, cfg) is None
+
+    # 2. With 1 scroll and starter Short Sword, sanitized magic Morning Star triggers urgent Identify
+    rm_ms = EpsilonResourceManager()
+    f_ms = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f_ms.playerData[0]._pStrength = 35
+    unid_ms = data_pb2.ItemData(ID=30, _itype=ItemType.MACE, _iName="Morning Star", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iMaxDam=-1)
+    f_ms.itemData.extend([ss, buckler, scr1, unid_ms])
+    f_ms.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f_ms.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f_ms.playerData[0].InvList[0] = 10
+    f_ms.playerData[0].InvList[1] = 30
+    cmd_ms = rm_ms.maybe_use_identify_scroll(f_ms, cfg)
+    assert cmd_ms is not None and cmd_ms.WhichOneof("command") == "useItem"
+    assert rm_ms._active_identify_item_id == 30
+
+    # 3. With 2 scrolls and strong weapon equipped, sanitized Hard Leather Armor, Small Shield, and Helm are all identified
+    for item_id, itype, iname in (
+        (40, ItemType.LIGHT_ARMOR, "Hard Leather Armor"),
+        (41, ItemType.SHIELD, "Small Shield"),
+        (42, ItemType.HELM, "Helm"),
+    ):
+        rm_g = EpsilonResourceManager()
+        f_g = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+        unid_g = data_pb2.ItemData(ID=item_id, _itype=itype, _iName=iname, _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iAC=-1)
+        f_g.itemData.extend([mstar_id, buckler, scr1, scr2, unid_g])
+        f_g.playerData[0].InvBody[EquipSlot.LEFTHAND] = 2
+        f_g.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+        f_g.playerData[0].InvList[0] = 10
+        f_g.playerData[0].InvList[1] = 11
+        f_g.playerData[0].InvList[2] = item_id
+        cmd_g = rm_g.maybe_use_identify_scroll(f_g, cfg)
+        assert cmd_g is not None and cmd_g.WhichOneof("command") == "useItem"
+        assert rm_g._active_identify_item_id == item_id
+
+
+def test_warrior_blind_equip_raw_base_id_priority_and_curse_drop() -> None:
+    """Blind-equips sanitized unID'd Hard Leather Armor & Morning Star, prioritizes equipped items for ID, and swaps off curses."""
+    cfg = BotConfig.for_devilutionx()
+    rm = EpsilonResourceManager()
+
+    ss = data_pb2.ItemData(ID=1, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    cloak = data_pb2.ItemData(ID=2, _itype=ItemType.LIGHT_ARMOR, _iName="Cloak", _iAC=4, _iDurability=18, _iMaxDur=18, _iIdentified=True)
+    buckler = data_pb2.ItemData(ID=3, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    unid_hla = data_pb2.ItemData(ID=20, _itype=ItemType.LIGHT_ARMOR, _iName="Hard Leather Armor", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iAC=-1, _iDurability=-1, _iMaxDur=-1)
+    unid_ms = data_pb2.ItemData(ID=21, _itype=ItemType.MACE, _iName="Morning Star", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iMinDam=-1, _iMaxDam=-1, _iDurability=-1, _iMaxDur=-1)
+    unid_ring = data_pb2.ItemData(ID=22, _itype=ItemType.RING, _iName="Ring", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1)
+    scr1 = data_pb2.ItemData(ID=30, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify")
+
+    # 1. Blind-equips sanitized unID'd Hard Leather Armor over Cloak
+    f1 = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f1.playerData[0].InvGrid[:] = [0] * 10 + [-1] * 30
+    f1.playerData[0]._pStrength = 35
+    f1.itemData.extend([ss, cloak, buckler, unid_hla])
+    f1.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f1.playerData[0].InvBody[EquipSlot.BODY] = 2
+    f1.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f1.playerData[0].InvList[0] = 20
+    cmd1 = rm.maybe_maintain_equipment(f1, cfg, in_combat=False)
+    assert cmd1 is not None and any(
+        c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 20
+        for c in rm.pending_actions
+    )
+
+    # 2. Blind-equips sanitized unID'd Morning Star over Short Sword
+    rm2 = EpsilonResourceManager()
+    f2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f2.playerData[0].InvGrid[:] = [0] * 10 + [-1] * 30
+    f2.playerData[0]._pStrength = 35
+    f2.itemData.extend([ss, cloak, buckler, unid_ms])
+    f2.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f2.playerData[0].InvBody[EquipSlot.BODY] = 2
+    f2.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f2.playerData[0].InvList[0] = 21
+    cmd2 = rm2.maybe_maintain_equipment(f2, cfg, in_combat=False)
+    assert cmd2 is not None and any(
+        c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 21
+        for c in rm2.pending_actions
+    )
+
+    # 3a. With 1 scroll, worn unID'd Hard Leather Armor + spare Cloak in inventory + empty-slot Ring, IDs the empty-slot Ring first
+    rm3 = EpsilonResourceManager()
+    f3 = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f3.playerData[0]._pStrength = 35
+    f3.itemData.extend([ss, cloak, buckler, unid_hla, unid_ring, scr1])
+    f3.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f3.playerData[0].InvBody[EquipSlot.BODY] = 20
+    f3.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f3.playerData[0].InvList[0] = 2
+    f3.playerData[0].InvList[1] = 22
+    f3.playerData[0].InvList[2] = 30
+    cmd3 = rm3.maybe_use_identify_scroll(f3, cfg)
+    assert cmd3 is not None and cmd3.WhichOneof("command") == "useItem"
+    assert rm3._active_identify_item_id == 22
+
+    # 3b. With 2 scrolls, worn unID'd Hard Leather Armor + unequipped unID'd Small Shield, prioritizes equipped armor first
+    rm3b = EpsilonResourceManager()
+    scr2 = data_pb2.ItemData(ID=31, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify")
+    unid_sh = data_pb2.ItemData(ID=23, _itype=ItemType.SHIELD, _iName="Small Shield", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iValue=-1, _iAC=-1)
+    f3b = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f3b.playerData[0]._pStrength = 35
+    f3b.itemData.extend([ss, cloak, buckler, unid_hla, unid_sh, scr1, scr2])
+    f3b.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f3b.playerData[0].InvBody[EquipSlot.BODY] = 20
+    f3b.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f3b.playerData[0].InvList[0] = 2
+    f3b.playerData[0].InvList[1] = 23
+    f3b.playerData[0].InvList[2] = 30
+    f3b.playerData[0].InvList[3] = 31
+    cmd3b = rm3b.maybe_use_identify_scroll(f3b, cfg)
+    assert cmd3b is not None and cmd3b.WhichOneof("command") == "useItem"
+    assert rm3b._active_identify_item_id == 20
+
+    # 4. Once revealed cursed (-80% AC), immediately swaps back to Cloak even on cooldown
+    cursed_hla = data_pb2.ItemData(ID=20, _itype=ItemType.LIGHT_ARMOR, _iName="Vulnerable Hard Leather Armor", _iMagical=ItemQuality.MAGIC, _iIdentified=True, _iAC=8, _iPLAC=-80, _iDurability=35, _iMaxDur=35)
+    f4 = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    f4.playerData[0].InvGrid[:] = [0] * 10 + [-1] * 30
+    f4.itemData.extend([ss, cloak, buckler, cursed_hla])
+    f4.playerData[0].InvBody[EquipSlot.LEFTHAND] = 1
+    f4.playerData[0].InvBody[EquipSlot.BODY] = 20
+    f4.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 3
+    f4.playerData[0].InvList[0] = 2
+    rm3._equip_cooldown_ticks = 99
+    cmd4 = rm3.maybe_maintain_equipment(f4, cfg, in_combat=False)
+    assert cmd4 is not None and any(
+        c.WhichOneof("command") == "putInCursor" and c.putInCursor.ID == 2
+        for c in rm3.pending_actions
+    )
+
+
+def test_door_peek_stepback_waits_out_latency_and_behind_doorway_funnel_holds() -> None:
+    """_door_peek_stepback holds through 2-tick latency; behind-doorway funnel is recognized and held with stride=1."""
+    from examples.ironman_bot.bot import IronmanExampleBot
+
+    cfg = BotConfig.for_devilutionx()
+    bot = IronmanExampleBot(config=cfg)
+
+    def _door_frame(px: int, py: int, door_state: int) -> game_pb2.FrameUpdate:
+        fr = _make_bot_frame(currlevel=1, px=px, py=py, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+        for x in range(10, 17):
+            for y in range(8, 13):
+                # 1-tile thick wall at x=13 with open doorway at (13, 10)
+                solid = (x == 13 and y != 10) or x == 10 or x == 16 or y == 8 or y == 12
+                fr.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+        fr.objectData.add(index=50, type=ObjectId.OBJ_L1LDOOR, x=13, y=10, solid=(door_state == 0), doorState=door_state)
+        return fr
+
+    # Visit tile behind door (11,10) and step up to (12,10)
+    bot.mapper.update(_door_frame(11, 10, 0))
+    f_open = _door_frame(12, 10, 1)
+    bot._door_peek_stepback = ((13, 10), 8, None)
+    # First decision emits step-back move to (11, 10)
+    cmds1 = bot.decide(f_open)
+    assert cmds1 and cmds1[0].WhichOneof("command") == "move"
+    assert (cmds1[0].move.targetX, cmds1[0].move.targetY) == (11, 10)
+    # Second tick still at (12, 10) due to 2-tick latency -> returns [] instead of overwriting move
+    cmds2 = bot.decide(f_open)
+    assert cmds2 == []
+    # Arriving at (11, 10) clears stepback
+    bot.decide(_door_frame(11, 10, 1))
+    assert bot._door_peek_stepback is None
+
+    # Behind-doorway funnel recognition: (12, 10) is adjacent to gap (13, 10) with walls at (13,9) and (13,11)
+    mapper = FogOfWarMapper()
+    f_fun = _door_frame(12, 10, 1)
+    f_fun.monsterData.add(index=1, name="Fallen One", x=14, y=10)
+    f_fun.monsterData.add(index=2, name="Fallen One", x=15, y=10)
+    mem_fun = mapper.update(f_fun)
+    assert mapper.open_neighbor_count(mem_fun, 12, 10) >= 5  # room tile, NOT caught by is_doorway_choke
+    assert mapper.is_behind_doorway_funnel(mem_fun, 12, 10, {(14, 10), (15, 10)}) is True
+    # Combat holds behind the doorway instead of lunging into the room
+    combat = TacticalCombatController()
+    cmd_hold = combat.decide_combat(f_fun, mapper, mem_fun, cfg)
+    assert cmd_hold is None or cmd_hold.WhichOneof("command") != "move"
+    assert combat.holding_choke is True or (cmd_hold is not None and cmd_hold.WhichOneof("command") == "attackXY")
+
+    # Melee approach stride drops to 1 when approaching >= 2 mobs in a room/corridor
+    mapper3 = FogOfWarMapper()
+    combat3 = TacticalCombatController()
+    f_app = _make_bot_frame(currlevel=1, px=11, py=10, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(10, 22):
+        for y in range(7, 14):
+            solid = x == 10 or x == 21 or y == 7 or y == 13
+            f_app.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_app.monsterData.add(index=1, name="Skeleton", x=18, y=10)
+    f_app.monsterData.add(index=2, name="Skeleton", x=19, y=10)
+    mem3 = mapper3.update(f_app)
+    cmd_app = combat3.decide_combat(f_app, mapper3, mem3, cfg)
+    assert cmd_app is not None and cmd_app.WhichOneof("command") == "move"
+    assert max(abs(cmd_app.move.targetX - 11), abs(cmd_app.move.targetY - 10)) == 1
+
+
+def test_warrior_shaman_behind_funnel_pullback_and_avoid_early_down_stairs() -> None:
+    """Breaks Shaman loops in behind-doorway funnels with retreat cooldown, and routes around down_stairs while exploring."""
+    from dait.constants import TriggerType
+    from examples.ironman_bot.bot import IronmanExampleBot
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Behind-doorway funnel (23, 12) facing doorway (22, 12) with wall at x=22, Shaman at (17, 12) (dist 6), Fallen One at (22, 12)
+    mapper = FogOfWarMapper()
+    combat = TacticalCombatController()
+    f_sh = _make_bot_frame(currlevel=2, px=23, py=12, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(16, 26):
+        for y in range(10, 15):
+            solid = (x == 22 and y != 12) or x == 16 or x == 25 or y == 10 or y == 14
+            f_sh.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_sh.objectData.add(index=50, type=ObjectId.OBJ_L1LDOOR, x=22, y=12, solid=False, doorState=1)
+    f_sh.monsterData.add(index=1, name="Fallen Shaman", x=17, y=12)
+    f_sh.monsterData.add(index=2, name="Fallen One", x=22, y=12)
+    mem_sh = mapper.update(f_sh)
+    mem_sh.visited_tiles.update({(23, 12), (24, 12), (24, 11), (24, 13)})
+    assert mapper.is_behind_doorway_funnel(mem_sh, 23, 12, {(17, 12), (22, 12)}) is True
+
+    pull_cmd = None
+    for _ in range(26):
+        cmd = combat.decide_combat(f_sh, mapper, mem_sh, cfg)
+        if cmd is not None and cmd.WhichOneof("command") == "move":
+            pull_cmd = cmd
+            break
+    assert pull_cmd is not None and pull_cmd.move.targetX == 24
+    assert combat._shaman_stall_retreat_ticks > 0
+
+    # Next tick after stepping back to (24, 12): does NOT immediately pull back into the doorway at (23, 12)
+    f_sh.playerData[0]._px = 24
+    f_sh.playerData[0]._py = 12
+    f_sh.monsterData[1].x = 23
+    cmd_after = combat.decide_combat(f_sh, mapper, mem_sh, cfg)
+    assert cmd_after is None or not (
+        cmd_after.WhichOneof("command") == "move"
+        and (cmd_after.move.targetX, cmd_after.move.targetY) == (23, 12)
+    )
+
+    # 1b. Corridor (19, 12) o8=2 with Fallen Shaman + 4 aggro mobs must NOT pull back into open room (18, 12) o8>=4
+    mapper_c = FogOfWarMapper()
+    combat_c = TacticalCombatController()
+    f_sc = _make_bot_frame(currlevel=2, px=19, py=12, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(15, 25):
+        for y in range(9, 16):
+            solid = (
+                (x in (19, 20) and y != 12)
+                or (x == 18 and y in (11, 13))
+                or x == 15
+                or x == 24
+                or y == 9
+                or y == 15
+            )
+            f_sc.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_sc.monsterData.add(index=1, name="Fallen Shaman", x=23, y=12)
+    f_sc.monsterData.add(index=2, name="Fallen One", x=20, y=12)
+    f_sc.monsterData.add(index=3, name="Skeleton", x=21, y=12)
+    f_sc.monsterData.add(index=4, name="Skeleton", x=22, y=12)
+    # Non-adjacent mob on the room side so (18, 12) is not a behind-doorway funnel
+    f_sc.monsterData.add(index=5, name="Fallen One", x=16, y=10)
+    mem_sc = mapper_c.update(f_sc)
+    mem_sc.visited_tiles.update({(18, 12), (17, 11), (17, 12), (17, 13)})
+    assert mapper_c.open_neighbor_count(mem_sc, 19, 12) <= 2
+    assert mapper_c.open_neighbor_count(mem_sc, 18, 12) >= 4
+    assert mapper_c.is_behind_doorway_funnel(mem_sc, 18, 12, {(23, 12), (20, 12), (21, 12), (22, 12), (16, 10)}) is False
+    for _ in range(26):
+        cmd_sc = combat_c.decide_combat(f_sc, mapper_c, mem_sc, cfg)
+        assert not (
+            cmd_sc is not None
+            and cmd_sc.WhichOneof("command") == "move"
+            and cmd_sc.move.targetX < 19
+        )
+
+    # 1c. Pure Fallen+Shaman (_non_res_aggro == 0) in corridor DOES step back after 24 ticks to break the loop
+    combat_f = TacticalCombatController()
+    f_sf = _make_bot_frame(currlevel=2, px=19, py=12, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(15, 25):
+        for y in range(9, 16):
+            solid = (
+                (x in (19, 20) and y != 12)
+                or (x == 18 and y in (11, 13))
+                or x == 15
+                or x == 24
+                or y == 9
+                or y == 15
+            )
+            f_sf.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_sf.monsterData.add(index=1, name="Fallen Shaman", x=23, y=12)
+    f_sf.monsterData.add(index=2, name="Fallen One", x=20, y=12)
+    f_sf.monsterData.add(index=3, name="Fallen One", x=21, y=12)
+    f_sf.monsterData.add(index=4, name="Fallen One", x=22, y=12)
+    f_sf.monsterData.add(index=5, name="Fallen One", x=16, y=10)
+    mapper_f = FogOfWarMapper()
+    mem_sf = mapper_f.update(f_sf)
+    mem_sf.visited_tiles.update({(18, 12), (17, 11), (17, 12), (17, 13)})
+    pulled_f = None
+    for _ in range(26):
+        cmd_sf = combat_f.decide_combat(f_sf, mapper_f, mem_sf, cfg)
+        if cmd_sf is not None and cmd_sf.WhichOneof("command") == "move":
+            pulled_f = cmd_sf
+            break
+    assert pulled_f is not None and pulled_f.move.targetX < 19
+
+    # 2. Avoid stepping onto or cutting across down_stairs (12, 64) at clvl 2 while exploring toward frontier (15, 67)
+    bot = IronmanExampleBot(config=cfg)
+    f_st = _make_bot_frame(currlevel=1, px=11, py=64, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    f_st.playerData[0]._pLevel = 2
+    f_st.playerData[0]._pExperience = 3651
+    for x in range(10, 17):
+        for y in range(62, 69):
+            solid = x == 10 or x == 16 or y == 62 or y == 68
+            f_st.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_st.triggerData.add(type=TriggerType.WM_DIABNEXTLVL, x=12, y=64)
+    mem_st = bot.mapper.update(f_st)
+    mem_st.down_stairs = (12, 64)
+    mem_st.frontier_candidates.clear()
+    mem_st.frontier_candidates.add((15, 67))
+    cmds_st = bot.decide(f_st)
+    assert cmds_st and cmds_st[0].WhichOneof("command") == "move"
+    tx, ty = cmds_st[0].move.targetX, cmds_st[0].move.targetY
+    assert (tx, ty) != (12, 64)
+    assert max(abs(tx - 11), abs(ty - 64)) == 1
+
+
+def test_open_room_preswing_suppressed_and_watchdog_choke_protected() -> None:
+    """Suppresses open-room dist-2 pre-swing vs multi-mob packs and keeps watchdog from kicking out of tight chokes."""
+    from examples.ironman_bot.bot import IronmanExampleBot
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Open room (o8 == 8) with 2+ aggro monsters (one at dist 2) -> does NOT freeze on attackXY pre-swing
+    mapper1 = FogOfWarMapper()
+    combat1 = TacticalCombatController()
+    f_open = _make_bot_frame(currlevel=1, px=15, py=15, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(10, 21):
+        for y in range(10, 21):
+            solid = x == 10 or x == 20 or y == 10 or y == 20
+            f_open.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_open.monsterData.add(index=1, name="Fallen One", x=17, y=15)
+    f_open.monsterData.add(index=2, name="Skeleton", x=18, y=16)
+    mem_open = mapper1.update(f_open)
+    cmd_open = combat1.decide_combat(f_open, mapper1, mem_open, cfg)
+    assert cmd_open is None or cmd_open.WhichOneof("command") != "attackXY"
+
+    # 1b. Open room with isolated 1v1 (len(aggro_monsters) == 1) at dist 2 -> still fires pre-swing attackXY
+    mapper1b = FogOfWarMapper()
+    combat1b = TacticalCombatController()
+    f_iso = _make_bot_frame(currlevel=1, px=15, py=15, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(10, 21):
+        for y in range(10, 21):
+            solid = x == 10 or x == 20 or y == 10 or y == 20
+            f_iso.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_iso.monsterData.add(index=1, name="Fallen One", x=17, y=15)
+    mem_iso = mapper1b.update(f_iso)
+    cmd_iso = combat1b.decide_combat(f_iso, mapper1b, mem_iso, cfg)
+    assert cmd_iso is not None and cmd_iso.WhichOneof("command") == "attackXY"
+
+    # 2. Watchdog at 179 ticks inside tight corridor (o8 <= 2) with monsters at dist 2 -> does NOT ignore mobs or kick out
+    bot = IronmanExampleBot(config=cfg)
+    f_cor = _make_bot_frame(currlevel=1, px=21, py=29, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(18, 25):
+        for y in range(27, 32):
+            solid = (x in (20, 21, 22) and y in (28, 30)) or x == 18 or x == 24 or y == 27 or y == 31
+            f_cor.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_cor.monsterData.add(index=30, name="Fallen One", x=19, y=29)
+    f_cor.monsterData.add(index=31, name="Skeleton", x=19, y=28)
+    bot._watchdog_anchor = (21, 29)
+    bot._watchdog_ticks = 179
+    bot._watchdog_xp = 0
+    mem_cor = bot.mapper.update(f_cor)
+    bot._watchdog_seen = len(mem_cor.seen)
+    cmds_cor = bot.decide(f_cor)
+    assert 30 not in bot.combat._ignored_monsters
+    assert 31 not in bot.combat._ignored_monsters
+    assert bot._kickout_frontier_ticks == 0
+    assert not (cmds_cor and cmds_cor[0].WhichOneof("command") == "move" and cmds_cor[0].move.targetX > 21)
+
+
+def test_warrior_butcher_leoric_gates_and_door_open_unignore() -> None:
+    """Warrior gates Butcher/Leoric on shield/blunt weapon/AC/heals, unignores non-bosses on door open, and engages dist<=2 mobs."""
+    from examples.ironman_bot.bot import IronmanExampleBot
+
+    cfg = BotConfig.for_devilutionx()
+    bot = IronmanExampleBot(config=cfg)
+
+    def _make_pot(item_id: int) -> data_pb2.ItemData:
+        return data_pb2.ItemData(ID=item_id, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL, _iName="Potion of Healing")
+
+    club = data_pb2.ItemData(ID=1, _itype=ItemType.MACE, _iName="Club", _iMinDam=1, _iMaxDam=6, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    falchion = data_pb2.ItemData(ID=2, _itype=ItemType.SWORD, _iName="Falchion", _iMinDam=4, _iMaxDam=8, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    bsword = data_pb2.ItemData(ID=3, _itype=ItemType.SWORD, _iName="Broad Sword", _iMinDam=4, _iMaxDam=12, _iDurability=50, _iMaxDur=50, _iIdentified=True)
+    mstar = data_pb2.ItemData(ID=4, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=1, _iMaxDam=10, _iDurability=40, _iMaxDur=40, _iIdentified=True)
+    buckler = data_pb2.ItemData(ID=5, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    pots = [_make_pot(100 + i) for i in range(8)]
+
+    # 1. Butcher gate: Club/Falchion + AC 24 fails; Broad Sword + Buckler + AC 28 + clvl 6 + 8 heals passes
+    for w in (club, falchion):
+        fb = _make_bot_frame(currlevel=2, px=10, py=10, hp=80, max_hp=80, hero_class=HeroClass.WARRIOR)
+        pb = fb.playerData[0]
+        pb._pLevel = 5
+        pb._pArmorClass = 24
+        fb.itemData.extend([w, buckler, *pots[:6]])
+        pb.InvBody[EquipSlot.LEFTHAND] = w.ID
+        pb.InvBody[EquipSlot.RIGHTHAND] = buckler.ID
+        for idx, pt in enumerate(pots[:6]):
+            pb.SpdList[idx] = pt.ID
+        items_b = {it.ID: it for it in fb.itemData}
+        assert bot._has_strength_for_butcher(fb, pb, items_b) is False
+        assert bot.combat._is_butcher_ready(pb, items_b, has_bow=False, can_cast_ranged=False) is False
+
+    fb_ok = _make_bot_frame(currlevel=2, px=10, py=10, hp=84, max_hp=84, hero_class=HeroClass.WARRIOR)
+    pb_ok = fb_ok.playerData[0]
+    pb_ok._pLevel = 6
+    pb_ok._pArmorClass = 28
+    fb_ok.itemData.extend([bsword, buckler, *pots])
+    pb_ok.InvBody[EquipSlot.LEFTHAND] = bsword.ID
+    pb_ok.InvBody[EquipSlot.RIGHTHAND] = buckler.ID
+    for idx, pt in enumerate(pots):
+        pb_ok.SpdList[idx] = pt.ID
+    items_ok = {it.ID: it for it in fb_ok.itemData}
+    assert bot._has_strength_for_butcher(fb_ok, pb_ok, items_ok) is True
+    assert bot.combat._is_butcher_ready(pb_ok, items_ok, has_bow=False, can_cast_ranged=False) is True
+
+    # 2. Leoric gate: Broad Sword (0.5x vs Undead) fails; Morning Star + AC 26 + clvl 6 + 7 heals passes
+    fl_sw = _make_bot_frame(currlevel=3, px=10, py=10, hp=84, max_hp=84, hero_class=HeroClass.WARRIOR)
+    pl_sw = fl_sw.playerData[0]
+    pl_sw._pLevel = 6
+    pl_sw._pArmorClass = 28
+    fl_sw.itemData.extend([bsword, buckler, *pots[:7]])
+    pl_sw.InvBody[EquipSlot.LEFTHAND] = bsword.ID
+    pl_sw.InvBody[EquipSlot.RIGHTHAND] = buckler.ID
+    for idx, pt in enumerate(pots[:7]):
+        pl_sw.SpdList[idx] = pt.ID
+    assert bot._has_strength_for_leoric(fl_sw, pl_sw, {it.ID: it for it in fl_sw.itemData}) is False
+
+    fl_ms = _make_bot_frame(currlevel=3, px=10, py=10, hp=84, max_hp=84, hero_class=HeroClass.WARRIOR)
+    pl_ms = fl_ms.playerData[0]
+    pl_ms._pLevel = 6
+    pl_ms._pArmorClass = 26
+    fl_ms.itemData.extend([mstar, buckler, *pots[:7]])
+    pl_ms.InvBody[EquipSlot.LEFTHAND] = mstar.ID
+    pl_ms.InvBody[EquipSlot.RIGHTHAND] = buckler.ID
+    for idx, pt in enumerate(pots[:7]):
+        pl_ms.SpdList[idx] = pt.ID
+    assert bot._has_strength_for_leoric(fl_ms, pl_ms, {it.ID: it for it in fl_ms.itemData}) is True
+
+    # 3. _clear_non_boss_ignored_monsters clears non-bosses while keeping skipped Butcher ignored;
+    #    decide_combat still engages an ignored non-boss at dist == 2
+    bot2 = IronmanExampleBot(config=cfg)
+    f_d = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 15):
+        for y in range(8, 13):
+            solid = (x == 11 and y != 10) or x == 8 or x == 14 or y == 8 or y == 12
+            f_d.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_d.objectData.add(index=50, type=ObjectId.OBJ_L1LDOOR, x=11, y=10, solid=True, doorState=0)
+    m_skel = f_d.monsterData.add(index=10, name="Skeleton", x=12, y=10)
+    m_butcher = f_d.monsterData.add(index=99, name="The Butcher", unique=True, x=13, y=10)
+    bot2.combat._ignored_monsters[10] = 100
+    bot2.combat._ignored_monsters[99] = 100
+    bot2._clear_non_boss_ignored_monsters([m_skel, m_butcher])
+    assert 10 not in bot2.combat._ignored_monsters
+    assert 99 in bot2.combat._ignored_monsters
+
+    # Non-boss ignored mob at dist == 2 is still included in combat candidates
+    combat_ig = TacticalCombatController()
+    mapper_ig = FogOfWarMapper()
+    f_ig = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 15):
+        for y in range(8, 13):
+            solid = x == 8 or x == 14 or y == 8 or y == 12
+            f_ig.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_ig.monsterData.add(index=10, name="Skeleton", x=12, y=10)
+    mem_ig = mapper_ig.update(f_ig)
+    combat_ig._ignored_monsters[10] = 100
+    cmd_ig = combat_ig.decide_combat(f_ig, mapper_ig, mem_ig, cfg)
+    assert cmd_ig is not None
+
+
+def test_warrior_v7_shield_over_2h_healing_and_identify() -> None:
+    """Warrior keeps 1H+shield over 2H axe, casts Healing in safe 1v1 (never 2+ adj), and uses last ID scroll on L3+ upgrade."""
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Warrior with 1H Morning Star + unID Small Shield in inv does NOT swap to 2H Large Axe
+    rm = EpsilonResourceManager()
+    f_w = _make_bot_frame(currlevel=3, px=10, py=10, hp=85, max_hp=90, hero_class=HeroClass.WARRIOR)
+    pw = f_w.playerData[0]
+    pw._pStrength = 45
+    pw._pDexterity = 30
+    pw._pLevel = 6
+    mstar = data_pb2.ItemData(ID=1, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=1, _iMaxDam=10, _iDurability=40, _iMaxDur=40, _iIdentified=True, _iMinStr=26)
+    laxe = data_pb2.ItemData(ID=2, _itype=ItemType.AXE, _iName="Large Axe", _iMinDam=6, _iMaxDam=16, _iDurability=40, _iMaxDur=40, _iIdentified=True, _iMinStr=30)
+    sshield = data_pb2.ItemData(ID=3, _itype=ItemType.SHIELD, _iName="Small Shield", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iAC=-1, _iDurability=-1, _iMaxDur=-1, _iMinStr=25)
+    f_w.itemData.extend([mstar, laxe, sshield])
+    pw.InvBody[EquipSlot.LEFTHAND] = mstar.ID
+    pw.InvList[0] = laxe.ID
+    pw.InvList[1] = sshield.ID
+    pw.InvGrid[0] = 1
+    pw.InvGrid[1] = 2
+    cmd_sw = rm.maybe_maintain_equipment(f_w, cfg)
+    # Should NOT queue equipping the 2H Large Axe (may equip the shield instead, or do nothing)
+    if cmd_sw is not None and cmd_sw.WhichOneof("command") == "putInCursor":
+        assert cmd_sw.putInCursor.ID != laxe.ID
+
+    # 2. Warrior with Healing learned casts Healing at hp_pct <= 0.62 in safe 1v1 even with 3+ pots,
+    #    and refuses to drop shield block (PM_SPELL) when >= 2 mobs are adjacent with pots available.
+    rm_h = EpsilonResourceManager()
+    f_h1 = _make_bot_frame(currlevel=3, px=10, py=10, hp=55, max_hp=90, hero_class=HeroClass.WARRIOR)
+    ph1 = f_h1.playerData[0]
+    ph1._pMana = display_to_raw_hp(20)
+    ph1._pMaxMana = display_to_raw_hp(20)
+    ph1._pMemSpells = 1 << (SpellID.HEALING - 1)
+    ph1._pRSpell = SpellID.HEALING
+    ph1._pRsplType = SpellType.SPELL
+    for i in range(4):
+        f_h1.itemData.append(data_pb2.ItemData(ID=200 + i, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL, _iName="Potion of Healing"))
+        ph1.SpdList[i] = 200 + i
+    f_h1.monsterData.add(index=1, name="Skeleton", x=11, y=10)
+    cmd_h1 = rm_h.maybe_drink_potion(f_h1, cfg)
+    assert cmd_h1 is not None and cmd_h1.WhichOneof("command") == "castXY"
+
+    rm_h2 = EpsilonResourceManager()
+    f_h2 = _make_bot_frame(currlevel=3, px=10, py=10, hp=55, max_hp=90, hero_class=HeroClass.WARRIOR)
+    ph2 = f_h2.playerData[0]
+    ph2._pMana = display_to_raw_hp(20)
+    ph2._pMaxMana = display_to_raw_hp(20)
+    ph2._pMemSpells = 1 << (SpellID.HEALING - 1)
+    ph2._pRSpell = SpellID.HEALING
+    ph2._pRsplType = SpellType.SPELL
+    for i in range(4):
+        f_h2.itemData.append(data_pb2.ItemData(ID=210 + i, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL, _iName="Potion of Healing"))
+        ph2.SpdList[i] = 210 + i
+    f_h2.monsterData.add(index=1, name="Skeleton", x=11, y=10)
+    f_h2.monsterData.add(index=2, name="Skeleton", x=10, y=11)
+    cmd_h2 = rm_h2.maybe_drink_potion(f_h2, cfg)
+    assert cmd_h2 is None or cmd_h2.WhichOneof("command") != "castXY"
+
+    # 3. Warrior on L3+ with 1 Identify scroll uses it on non-low-tier unID Morning Star / Small Shield / Helm upgrade
+    rm_id = EpsilonResourceManager()
+    f_id = _make_bot_frame(currlevel=3, px=10, py=10, hp=80, max_hp=80, hero_class=HeroClass.WARRIOR)
+    pid = f_id.playerData[0]
+    pid._pStrength = 40
+    pid._pDexterity = 30
+    pid._pLevel = 6
+    pid.InvBody[EquipSlot.LEFTHAND] = 10
+    pid.InvBody[EquipSlot.RIGHTHAND] = 11
+    pid.InvBody[EquipSlot.HEAD] = 12
+    pid.InvList[0] = 13
+    pid.InvList[1] = 14
+    f_id.itemData.extend([
+        data_pb2.ItemData(ID=10, _itype=ItemType.MACE, _iName="Morning Star", _iMagical=ItemQuality.NORMAL, _iIdentified=True, _iMinDam=1, _iMaxDam=10, _iDurability=35, _iMaxDur=40),
+        data_pb2.ItemData(ID=11, _itype=ItemType.SHIELD, _iName="Buckler", _iMagical=ItemQuality.NORMAL, _iIdentified=True, _iAC=3, _iDurability=12, _iMaxDur=16),
+        data_pb2.ItemData(ID=12, _itype=ItemType.HELM, _iName="Skull Cap", _iMagical=ItemQuality.NORMAL, _iIdentified=True, _iAC=4, _iDurability=15, _iMaxDur=20),
+        data_pb2.ItemData(ID=13, _itype=ItemType.SHIELD, _iName="Small Shield", _iMagical=ItemQuality.MAGIC, _iIdentified=False, _iAC=-1, _iDurability=-1, _iMaxDur=-1, _iValue=-1, _iMinStr=25),
+        data_pb2.ItemData(ID=14, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL, _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify"),
+    ])
+    cmd_id = rm_id.maybe_use_identify_scroll(f_id, cfg)
+    assert cmd_id is not None
+
+
+def test_warrior_v7_shaman_corridor_guard_leoric_hold_and_corner_stride() -> None:
+    """Shaman pullback stays in tight corridor against approaching Fallen; Leoric corridor hold prevents bolting into open; corner turn uses stride 1."""
+    from examples.ironman_bot.bot import IronmanExampleBot
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Shaman stall pullback in o8=2 corridor does NOT step west into o8>=4 open tile toward approaching Fallen Ones
+    combat = TacticalCombatController()
+    mapper = FogOfWarMapper()
+    f_sh = _make_bot_frame(currlevel=2, px=19, py=12, hp=50, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(15, 25):
+        for y in range(9, 16):
+            # Narrow E-W corridor at x=19,y=12 (walls at y=11,y=13 for x>=19); open room to the west (x<=18)
+            solid = (x in (19, 20) and y != 12) or (x == 18 and y in (11, 13)) or y in (9, 15) or x in (15, 24)
+            f_sh.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_sh.monsterData.add(index=1, name="Fallen One", x=20, y=12)
+    f_sh.monsterData.add(index=2, name="Fallen Shaman", x=23, y=12)
+    f_sh.monsterData.add(index=3, name="Fallen One", x=16, y=12)
+    f_sh.monsterData.add(index=4, name="Fallen One", x=16, y=11)
+    mem_sh = mapper.update(f_sh)
+    combat._shaman_stall_pos = (19, 12)
+    combat._shaman_stall_ticks = 25
+    cmd_sh = combat.decide_combat(f_sh, mapper, mem_sh, cfg)
+    assert cmd_sh is not None and cmd_sh.WhichOneof("command") == "attackMonster"
+
+    # 2. Warrior holding o8=2 corridor with King Leoric at dist=2 does NOT bolt out into an open room toward down_stairs
+    bot = IronmanExampleBot(config=cfg)
+    f_leo = _make_bot_frame(currlevel=3, px=19, py=12, hp=70, max_hp=90, hero_class=HeroClass.WARRIOR)
+    pl = f_leo.playerData[0]
+    pl._pLevel = 5
+    pl._pArmorClass = 22
+    for x in range(15, 25):
+        for y in range(9, 16):
+            solid = (x in (19, 20) and y != 12) or (x == 18 and y in (11, 13)) or y in (9, 15) or x in (15, 24)
+            f_leo.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_leo.monsterData.add(index=99, name="King Leoric", unique=True, x=21, y=12)
+    f_leo.monsterData.add(index=5, name="Skeleton", x=20, y=12)
+    f_leo.triggerData.add(lvl=4, x=16, y=12, type=TriggerType.WM_DIABNEXTLVL)
+    cmds_leo = bot.decide(f_leo)
+    # Must NOT step west into open tile (18,12) to bolt past corridor
+    if cmds_leo and cmds_leo[0].WhichOneof("command") == "move":
+        assert cmds_leo[0].move.targetX >= 19
+
+    # 3. Retreat path turning a corner uses max_stride=1 (first step (39,27), NOT diagonal jump (41,25))
+    combat_c = TacticalCombatController()
+    mapper_c = FogOfWarMapper()
+    f_cr = _make_bot_frame(currlevel=4, px=38, py=27, hp=70, max_hp=87, hero_class=HeroClass.WARRIOR)
+    for x in range(34, 44):
+        for y in range(23, 31):
+            solid = (y <= 24) or (y == 25 and x <= 39) or (y == 26 and 35 <= x <= 39) or (x == 43 and y == 28)
+            f_cr.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_cr.monsterData.add(index=10, name="Fallen One", x=35, y=27)
+    f_cr.monsterData.add(index=11, name="Hidden", x=35, y=28)
+    f_cr.monsterData.add(index=12, name="Flesh Clan Archer", x=34, y=29)
+    mem_cr = mapper_c.update(f_cr)
+    for tx in range(38, 43):
+        for ty in range(25, 29):
+            if (tx, ty) not in mem_cr.solid:
+                mem_cr.visited_tiles.add((tx, ty))
+    cmd_cr = combat_c.decide_combat(f_cr, mapper_c, mem_cr, cfg)
+    if cmd_cr is not None and cmd_cr.WhichOneof("command") == "move":
+        assert max(abs(cmd_cr.move.targetX - 38), abs(cmd_cr.move.targetY - 27)) == 1
+
+
+def test_warrior_v8_archer_corridor_break_and_no_yoyo() -> None:
+    """Warrior breaks LoS from corridor mouth to 0-LoS cover, never peels off adj Archer, and respects _archer_los_break_cd."""
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Straight corridor (29, 22) (open8=2) with 2 Archers south at (30, 25) and (29, 26) -> retreats north into 0-LoS cover
+    #    (room opens north of y=19, corridor runs at x=29 for y=19..23, wall at y=23 except x=29)
+    mapper = FogOfWarMapper()
+    combat = TacticalCombatController()
+    f_a = _make_bot_frame(currlevel=2, px=29, py=22, hp=60, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(25, 36):
+        for y in range(17, 28):
+            solid = (19 <= y <= 23 and x != 29) or y in (17, 27) or x in (25, 35)
+            f_a.dPiece.add(x=x, y=y, solid=solid, stopMissile=solid, type=10 if solid else 1)
+    f_a.monsterData.add(index=1, name="Skeleton Archer", x=30, y=25)
+    f_a.monsterData.add(index=2, name="Skeleton Archer", x=29, y=26)
+    mem_a = mapper.update(f_a)
+    for tx in range(27, 32):
+        for ty in range(18, 24):
+            if (tx, ty) not in mem_a.solid:
+                mem_a.visited_tiles.add((tx, ty))
+    cmd_a = combat.decide_combat(f_a, mapper, mem_a, cfg)
+    assert cmd_a is not None and cmd_a.WhichOneof("command") == "move"
+    assert cmd_a.move.targetY < 22
+    assert combat._corner_ambush_ticks > 0
+
+    # 2. Adjacent Archer (dist == 1) with 2 more Archers visible: Warrior attacks the adjacent Archer, never peels off
+    combat_adj = TacticalCombatController()
+    mapper_adj = FogOfWarMapper()
+    f_adj = _make_bot_frame(currlevel=4, px=20, py=20, hp=65, max_hp=85, hero_class=HeroClass.WARRIOR)
+    for x in range(16, 26):
+        for y in range(16, 26):
+            solid = x in (16, 25) or y in (16, 25)
+            f_adj.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_adj.monsterData.add(index=10, name="Flesh Clan Archer", x=21, y=20)
+    f_adj.monsterData.add(index=11, name="Flesh Clan Archer", x=23, y=20)
+    f_adj.monsterData.add(index=12, name="Flesh Clan Archer", x=23, y=21)
+    mem_adj = mapper_adj.update(f_adj)
+    for tx in range(17, 25):
+        for ty in range(17, 25):
+            mem_adj.visited_tiles.add((tx, ty))
+    cmd_adj = combat_adj.decide_combat(f_adj, mapper_adj, mem_adj, cfg)
+    assert cmd_adj is not None and cmd_adj.WhichOneof("command") == "attackMonster"
+    assert cmd_adj.attackMonster.index == 10
+
+    # 3. With _archer_los_break_cd > 0, Warrior does NOT bounce back into LoS-break; advances toward Archers
+    combat_cd = TacticalCombatController()
+    combat_cd._retreat_dest_floor = (int(f_a.gnDifficulty), int(f_a.currlevel))
+    combat_cd._archer_los_break_cd = 20
+    cmd_cd = combat_cd.decide_combat(f_a, mapper, mem_a, cfg)
+    assert cmd_cd is not None
+    if cmd_cd.WhichOneof("command") == "move":
+        assert cmd_cd.move.targetY >= 22
+    else:
+        assert cmd_cd.WhichOneof("command") == "attackMonster"
+
+
+def test_warrior_v8_no_heal_cast_adj3_and_holy_bolt_book_armor_upgrade() -> None:
+    """Warrior never casts desperation Healing with adj>=3; Book of Holy Bolt does not lock Warrior in Robe of Magic."""
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. adj == 3, 0 potions, mana == 22, hp == 30/91 -> must NOT cast Healing (drops shield block)
+    rm = EpsilonResourceManager()
+    f_s = _make_bot_frame(currlevel=4, px=10, py=10, hp=30, max_hp=91, hero_class=HeroClass.WARRIOR)
+    ps = f_s.playerData[0]
+    ps._pMana = display_to_raw_hp(22)
+    ps._pMaxMana = display_to_raw_hp(22)
+    ps._pMemSpells = 1 << (SpellID.HEALING - 1)
+    ps._pRSpell = SpellID.HEALING
+    ps._pRsplType = SpellType.SPELL
+    f_s.monsterData.add(index=1, name="Skeleton", x=11, y=10)
+    f_s.monsterData.add(index=2, name="Scavenger", x=10, y=11)
+    f_s.monsterData.add(index=3, name="Fallen One", x=9, y=10)
+    cmd_s = rm.maybe_drink_potion(f_s, cfg)
+    assert cmd_s is None or cmd_s.WhichOneof("command") != "castXY"
+
+    # 2. Warrior carrying Book of Holy Bolt equips Hard Leather Armor (AC 11) over Robe of Magic (AC 6, +5 MAG)
+    rm_hb = EpsilonResourceManager()
+    f_hb = _make_bot_frame(currlevel=4, px=10, py=10, hp=90, max_hp=100, hero_class=HeroClass.WARRIOR)
+    phb = f_hb.playerData[0]
+    phb._pStrength = 40
+    phb._pMagic = 21
+    robe = data_pb2.ItemData(ID=1, _itype=ItemType.LIGHT_ARMOR, _iName="Robe", _iIName="Robe of Magic", _iMagical=ItemQuality.MAGIC, _iIdentified=True, _iAC=6, _iPLMag=5, _iDurability=21, _iMaxDur=24)
+    hla = data_pb2.ItemData(ID=2, _itype=ItemType.LIGHT_ARMOR, _iName="Hard Leather Armor", _iMagical=ItemQuality.NORMAL, _iIdentified=True, _iAC=11, _iDurability=40, _iMaxDur=40)
+    b_hb = data_pb2.ItemData(ID=3, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.HOLY_BOLT, _iName="Book of Holy Bolt", _iMinMag=25)
+    f_hb.itemData.extend([robe, hla, b_hb])
+    phb.InvBody[EquipSlot.BODY] = robe.ID
+    phb.InvList[0] = hla.ID
+    phb.InvList[1] = b_hb.ID
+    phb.InvGrid[0] = 1
+    phb.InvGrid[1] = 2
+    cmd_hb = rm_hb.maybe_maintain_equipment(f_hb, cfg)
+    assert cmd_hb is not None
+    # Verify queued cursor swap targets the Hard Leather Armor
+    actions_hb = [cmd_hb, *rm_hb.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == hla.ID for a in actions_hb)
+
+    # 3. Warrior carrying an unlearned Book of Healing (with p._pMagic < min_mag) still keeps Robe of Magic
+    rm_hl = EpsilonResourceManager()
+    f_hl = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    phl = f_hl.playerData[0]
+    phl._pStrength = 35
+    phl._pMagic = 14
+    phl._pMemSpells = 0
+    b_hl = data_pb2.ItemData(ID=4, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.HEALING, _iName="Book of Healing", _iMinMag=17)
+    f_hl.itemData.extend([robe, hla, b_hl])
+    phl.InvBody[EquipSlot.BODY] = robe.ID
+    phl.InvList[0] = hla.ID
+    phl.InvList[1] = b_hl.ID
+    phl.InvGrid[0] = 1
+    phl.InvGrid[1] = 2
+    cmd_hl = rm_hl.maybe_maintain_equipment(f_hl, cfg)
+    if cmd_hl is not None:
+        actions_hl = [cmd_hl, *rm_hl.pending_actions]
+        assert not any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == hla.ID for a in actions_hl)
+
+
+def test_warrior_v9_percentage_plac_open_pack_pull_and_book_filter() -> None:
+    """Percentage _iPLAC fixes Fine Rags AC (7 vs 29); open-room adj=1 pulls to choke when reachable_nearby>=3; unreadable books skipped."""
+    from examples.ironman_bot.inventory import KnapsackManager
+    from examples.ironman_bot.resources import effective_item_ac
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. effective_item_ac uses percentage math matching DevilutionX (Fine Rags ac=6, pl_ac=23 -> 7; Ring ac=0, pl_ac=15 -> 15)
+    fine_rags = data_pb2.ItemData(
+        ID=1,
+        _itype=ItemType.LIGHT_ARMOR,
+        _iName="Rags",
+        _iIName="Fine Rags of Balance",
+        _iMagical=ItemQuality.MAGIC,
+        _iIdentified=True,
+        _iAC=6,
+        _iPLAC=23,
+        _iDurability=5,
+        _iMaxDur=5,
+    )
+    stud_unid = data_pb2.ItemData(
+        ID=2,
+        _itype=ItemType.LIGHT_ARMOR,
+        _iName="Studded Leather Armor",
+        _iMagical=ItemQuality.MAGIC,
+        _iIdentified=False,
+        _iAC=-1,
+        _iDurability=-1,
+        _iMaxDur=-1,
+        _ix=11,
+        _iy=10,
+    )
+    ring_ac = data_pb2.ItemData(
+        ID=3,
+        _itype=ItemType.RING,
+        _iName="Ring",
+        _iMagical=ItemQuality.MAGIC,
+        _iIdentified=True,
+        _iAC=0,
+        _iPLAC=15,
+    )
+    assert effective_item_ac(fine_rags) == 7
+    assert effective_item_ac(ring_ac) == 15
+
+    # KnapsackManager picks up Studded Leather Armor over Fine Rags; EpsilonResourceManager equips it even unID'd
+    km = KnapsackManager()
+    mp = FogOfWarMapper()
+    f_l = _make_bot_frame(currlevel=4, px=10, py=10, hp=80, max_hp=90, hero_class=HeroClass.WARRIOR)
+    pl = f_l.playerData[0]
+    pl._pStrength = 40
+    pl.InvBody[EquipSlot.BODY] = fine_rags.ID
+    f_l.itemData.extend([fine_rags, stud_unid])
+    f_l.groundItemID.append(stud_unid.ID)
+    for x in range(8, 14):
+        for y in range(8, 14):
+            f_l.dPiece.add(x=x, y=y, solid=False, type=1)
+    mem_l = mp.update(f_l)
+    loot_cmd = km.maybe_pickup_loot(f_l, mp, mem_l, cfg)
+    assert loot_cmd is not None and loot_cmd.WhichOneof("command") == "getItem" and loot_cmd.getItem.ID == stud_unid.ID
+
+    rm = EpsilonResourceManager()
+    f_eq = _make_bot_frame(currlevel=4, px=10, py=10, hp=80, max_hp=90, hero_class=HeroClass.WARRIOR)
+    peq = f_eq.playerData[0]
+    peq._pStrength = 40
+    peq.InvBody[EquipSlot.BODY] = fine_rags.ID
+    peq.InvList[0] = stud_unid.ID
+    peq.InvGrid[0] = 1
+    f_eq.itemData.extend([fine_rags, stud_unid])
+    eq_cmd = rm.maybe_maintain_equipment(f_eq, cfg)
+    assert eq_cmd is not None
+    eq_acts = [eq_cmd, *rm.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == stud_unid.ID for a in eq_acts)
+
+    # 2. Open-room adj=1 with 2 more mobs at dist 2 stands ground and attacks to keep shield block active
+    combat = TacticalCombatController()
+    mp_p = FogOfWarMapper()
+    f_p = _make_bot_frame(currlevel=1, px=12, py=12, hp=65, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 18):
+        for y in range(8, 17):
+            solid = (x == 15 and y != 12) or x in (8, 17) or y in (8, 16)
+            f_p.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_p.monsterData.add(index=1, name="Skeleton", x=11, y=12)
+    f_p.monsterData.add(index=2, name="Fallen One", x=10, y=11)
+    f_p.monsterData.add(index=3, name="Scavenger", x=10, y=13)
+    mem_p = mp_p.update(f_p)
+    for tx in range(11, 17):
+        for ty in range(10, 15):
+            if (tx, ty) not in mem_p.solid:
+                mem_p.visited_tiles.add((tx, ty))
+    cmd_p = combat.decide_combat(f_p, mp_p, mem_p, cfg)
+    assert cmd_p is not None and cmd_p.WhichOneof("command") == "attackMonster"
+    assert cmd_p.attackMonster.index == 1
+
+    # 3. Warrior skips unreadable Book of Fire Wall / Chain Lightning while still looting Book of Healing
+    b_fw = data_pb2.ItemData(ID=10, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.FIREWALL, _iName="Book of Fire Wall", _ix=11, _iy=10)
+    b_cl = data_pb2.ItemData(ID=11, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.CHAIN_LIGHTNING, _iName="Book of Chain Lightning", _ix=11, _iy=11)
+    b_hl = data_pb2.ItemData(ID=12, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.HEALING, _iName="Book of Healing", _ix=12, _iy=10)
+    f_b = _make_bot_frame(currlevel=2, px=10, py=10, hp=70, max_hp=74, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 14):
+        for y in range(8, 14):
+            f_b.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_b.itemData.extend([b_fw, b_cl, b_hl])
+    f_b.groundItemID.extend([b_fw.ID, b_cl.ID, b_hl.ID])
+    mem_b = mp.update(f_b)
+    cmd_b = km.maybe_pickup_loot(f_b, mp, mem_b, cfg)
+    assert cmd_b is not None and cmd_b.WhichOneof("command") == "move"
+    assert (cmd_b.move.targetX, cmd_b.move.targetY) == (12, 10)
+
+    # 4. Choke-hold pre-swing stops emitting attackXY after 3 swings (_preswing_streak == 3)
+    c_ps = TacticalCombatController()
+    mp_ps = FogOfWarMapper()
+    f_ps = _make_bot_frame(currlevel=1, px=20, py=20, hp=55, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(17, 24):
+        for y in range(17, 25):
+            solid = (y in (19, 20) and x != 20) or x in (17, 23) or y in (17, 24)
+            f_ps.dPiece.add(x=x, y=y, solid=solid, stopMissile=solid, type=10 if solid else 1)
+    f_ps.monsterData.add(index=1, name="Skeleton", x=20, y=22)
+    f_ps.monsterData.add(index=2, name="Zombie", x=19, y=23)
+    mem_ps = mp_ps.update(f_ps)
+    ps_attacks = 0
+    for _ in range(5):
+        cmd_ps = c_ps.decide_combat(f_ps, mp_ps, mem_ps, cfg)
+        if cmd_ps is not None and cmd_ps.WhichOneof("command") == "attackXY":
+            ps_attacks += 1
+        elif cmd_ps is None:
+            break
+    assert ps_attacks == 3 and c_ps._preswing_streak == 3
+
+    # 5. Corridor watchdog breaks the stall once _macro_stall_ticks >= 360 instead of deferring to 170
+    from examples.ironman_bot.bot import IronmanExampleBot
+
+    bot_wd = IronmanExampleBot(config=cfg)
+    f_wd = _make_bot_frame(currlevel=1, px=21, py=29, hp=60, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(18, 25):
+        for y in range(27, 32):
+            solid = (x in (20, 21, 22) and y in (28, 30)) or x == 18 or x == 24 or y == 27 or y == 31
+            f_wd.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    f_wd.monsterData.add(index=30, name="Skeleton", x=19, y=29)
+    mem_wd = bot_wd.mapper.update(f_wd)
+    bot_wd._watchdog_floor_key = (int(f_wd.gnDifficulty), int(f_wd.currlevel))
+    bot_wd._watchdog_anchor = (21, 29)
+    bot_wd._watchdog_ticks = 179
+    bot_wd._watchdog_xp = 0
+    bot_wd._watchdog_seen = len(mem_wd.seen)
+    bot_wd._macro_xp = 0
+    bot_wd._macro_seen = len(mem_wd.seen)
+    bot_wd._macro_stall_ticks = 360
+    bot_wd.decide(f_wd)
+    assert bot_wd._watchdog_ticks < 170
+    assert bot_wd._kickout_frontier_ticks > 0
+
+
+def test_warrior_v10_exceptional_early_descent_and_weapon_swap_cooldown() -> None:
+    """Early descent fires only under exceptional L3+ conditions; global weapon-swap cooldown stops 5-tick ping-pong."""
+    from examples.ironman_bot.bot import IronmanExampleBot
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. L2 with 20% HP, 0 heals, and unexplored frontier remaining must NOT descend early
+    bot_l2 = IronmanExampleBot(config=cfg)
+    f_l2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=14, max_hp=70, hero_class=HeroClass.WARRIOR)
+    pl2 = f_l2.playerData[0]
+    pl2._pLevel = 5
+    pl2.SpdList[:] = [-1] * 8
+    pl2.InvList[:] = [-1] * 40
+    pl2.InvGrid[:] = [-1] * 40
+    for x in range(8, 22):
+        for y in range(8, 16):
+            f_l2.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_l2.triggerData.add(lvl=3, x=11, y=10, type=TriggerType.WM_DIABNEXTLVL)
+    mem_l2 = bot_l2.mapper.update(f_l2)
+    mem_l2.seen.update((x, y) for x in range(100, 140) for y in range(100, 120))  # >= 750 seen
+    mem_l2.frontier_candidates.update([(20, 10), (20, 11), (20, 12), (20, 13)])
+    bot_l2.decide(f_l2)
+    assert bot_l2._commit_descend_floor is None
+    assert bot_l2._last_goal != (11, 10)
+
+    # 2. L3 with 20% HP, 0 heals, no heal spell/fountain, and <=2 frontier tiles left DOES descend early
+    bot_l3 = IronmanExampleBot(config=cfg)
+    f_l3 = _make_bot_frame(currlevel=3, px=10, py=10, hp=14, max_hp=70, hero_class=HeroClass.WARRIOR)
+    pl3 = f_l3.playerData[0]
+    pl3._pLevel = 6
+    pl3.SpdList[:] = [-1] * 8
+    pl3.InvList[:] = [-1] * 40
+    pl3.InvGrid[:] = [-1] * 40
+    for x in range(8, 16):
+        for y in range(8, 14):
+            f_l3.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_l3.triggerData.add(lvl=4, x=11, y=10, type=TriggerType.WM_DIABNEXTLVL)
+    mem_l3 = bot_l3.mapper.update(f_l3)
+    mem_l3.seen.update((x, y) for x in range(100, 140) for y in range(100, 120))
+    mem_l3.frontier_candidates.clear()
+    mem_l3.frontier_candidates.add((15, 13))
+    cmds_l3 = bot_l3.decide(f_l3)
+    assert cmds_l3 and cmds_l3[0].WhichOneof("command") == "move"
+    assert (cmds_l3[0].move.targetX, cmds_l3[0].move.targetY) == (11, 10)
+
+    # 3. L3 ticks_on_floor=8000 (Leoric never spotted) with frontiers left must NOT set _commit_descend_floor
+    bot_lt = IronmanExampleBot(config=cfg)
+    f_lt = _make_bot_frame(currlevel=3, px=10, py=10, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    plt = f_lt.playerData[0]
+    plt._pLevel = 6
+    plt.SpdList[:] = [-1] * 8
+    plt.InvList[:] = [-1] * 40
+    plt.InvGrid[:] = [-1] * 40
+    for x in range(8, 22):
+        for y in range(8, 16):
+            f_lt.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_lt.triggerData.add(lvl=4, x=14, y=10, type=TriggerType.WM_DIABNEXTLVL)
+    mem_lt = bot_lt.mapper.update(f_lt)
+    mem_lt.ticks_on_floor = 8000
+    mem_lt.frontier_candidates.update([(20, 10), (20, 11), (20, 12), (20, 13)])
+    bot_lt.decide(f_lt)
+    assert bot_lt._commit_descend_floor is None
+    assert (int(f_lt.gnDifficulty), 3) not in bot_lt._leoric_skipped_floors
+
+    # 4. Skipping Leoric while healthy with non-Leoric frontiers left must NOT set _commit_descend_floor
+    bot_ls = IronmanExampleBot(config=cfg)
+    f_ls = _make_bot_frame(currlevel=3, px=10, py=10, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    pls = f_ls.playerData[0]
+    pls._pLevel = 6
+    pls.SpdList[:] = [-1] * 8
+    pls.InvList[:] = [-1] * 40
+    pls.InvGrid[:] = [-1] * 40
+    pot1 = data_pb2.ItemData(ID=90, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL)
+    pot2 = data_pb2.ItemData(ID=91, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL)
+    f_ls.itemData.extend([pot1, pot2])
+    pls.SpdList[0] = pot1.ID
+    pls.SpdList[1] = pot2.ID
+    for x in range(8, 25):
+        for y in range(8, 20):
+            f_ls.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_ls.triggerData.add(lvl=4, x=14, y=10, type=TriggerType.WM_DIABNEXTLVL)
+    f_ls.monsterData.add(index=77, name="Skeleton King", x=18, y=10, unique=1)
+    mem_ls = bot_ls.mapper.update(f_ls)
+    mem_ls.frontier_candidates.update([(35, 35), (36, 35)])
+    bot_ls.decide(f_ls)
+    assert (int(f_ls.gnDifficulty), 3) in bot_ls._leoric_skipped_floors
+    assert bot_ls._commit_descend_floor is None
+
+    # 5. Global _weapon_swap_cooldown stops immediate Falchion -> Mace swap 5 ticks after Morning Star -> Falchion
+    rm_ws = EpsilonResourceManager()
+    f_ws = _make_bot_frame(currlevel=3, px=10, py=10, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    pws = f_ws.playerData[0]
+    pws._pStrength = 40
+    mstar = data_pb2.ItemData(
+        ID=1, _itype=ItemType.MACE, _iName="Morning Star", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=1, _iMaxDam=10, _iDurability=35, _iMaxDur=40,
+    )
+    falchion = data_pb2.ItemData(
+        ID=2, _itype=ItemType.SWORD, _iName="Falchion", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=4, _iMaxDam=8, _iDurability=20, _iMaxDur=20,
+    )
+    mace = data_pb2.ItemData(
+        ID=3, _itype=ItemType.MACE, _iName="Mace", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=1, _iMaxDam=8, _iDurability=30, _iMaxDur=32,
+    )
+    pws.InvBody[EquipSlot.LEFTHAND] = mstar.ID
+    pws.InvList[0] = falchion.ID
+    pws.InvGrid[0] = 1
+    pws.InvList[1] = mace.ID
+    pws.InvGrid[1] = 2
+    f_ws.itemData.extend([mstar, falchion, mace])
+    f_ws.monsterData.add(index=1, name="Scavenger", x=12, y=10)
+    cmd_sw = rm_ws.maybe_maintain_equipment(
+        f_ws, cfg, in_combat=True, active_monsters=list(f_ws.monsterData)
+    )
+    assert cmd_sw is not None and rm_ws._weapon_swap_cooldown == 40
+    # Simulate swap completed into Falchion; Mace is healthy in inventory and Morning Star is on cooldown
+    rm_ws.pending_actions.clear()
+    f_ws2 = _make_bot_frame(currlevel=3, px=10, py=10, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    pws2 = f_ws2.playerData[0]
+    pws2._pStrength = 40
+    pws2.InvBody[EquipSlot.LEFTHAND] = falchion.ID
+    pws2.InvList[0] = mstar.ID
+    pws2.InvGrid[0] = 1
+    pws2.InvList[1] = mace.ID
+    pws2.InvGrid[1] = 2
+    f_ws2.itemData.extend([mstar, falchion, mace])
+    f_ws2.monsterData.add(index=2, name="Skeleton", x=12, y=10)
+    # 5 ticks later, global cooldown still blocks Falchion -> Mace double-swap
+    for _ in range(5):
+        c_next = rm_ws.maybe_maintain_equipment(
+            f_ws2, cfg, in_combat=True, active_monsters=list(f_ws2.monsterData)
+        )
+        assert c_next is None
+    assert rm_ws._weapon_swap_cooldown > 0
+
+    # 6. s116 regression: 1-wide corridor at (45,24) with Skeleton at (44,26) (tdist==2)
+    #    must emit 3 attackXY(45,25) then keep emitting move(45,25) without resetting _preswing_streak
+    c_dl = TacticalCombatController()
+    mp_dl = FogOfWarMapper()
+    f_dl = _make_bot_frame(currlevel=1, px=45, py=24, hp=63, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(41, 50):
+        for y in range(21, 30):
+            if y <= 25:
+                solid = x != 45
+            elif y == 29:
+                solid = x in (43, 46, 48)
+            else:
+                solid = False
+            f_dl.dPiece.add(x=x, y=y, solid=solid, stopMissile=solid, type=10 if solid else 1)
+    f_dl.monsterData.add(index=27, name="Skeleton", x=44, y=26)
+    f_dl.monsterData.add(index=9, name="Zombie", x=42, y=27)
+    f_dl.monsterData.add(index=44, name="Scavenger", x=47, y=27)
+    mem_dl = mp_dl.update(f_dl)
+    dl_cmds = [c_dl.decide_combat(f_dl, mp_dl, mem_dl, cfg) for _ in range(5)]
+    for i in range(3):
+        assert dl_cmds[i] is not None and dl_cmds[i].WhichOneof("command") == "attackXY"
+        assert (dl_cmds[i].attackXY.x, dl_cmds[i].attackXY.y) == (45, 25)
+    for i in (3, 4):
+        assert dl_cmds[i] is None
+    assert c_dl._preswing_streak == 3
+    c_dl._choke_hold_ticks = cfg.choke_hold_max_ticks
+    for _ in range(2):
+        post_cmd = c_dl.decide_combat(f_dl, mp_dl, mem_dl, cfg)
+        assert post_cmd is not None and post_cmd.WhichOneof("command") == "move"
+        assert (post_cmd.move.targetX, post_cmd.move.targetY) == (45, 25)
+    assert c_dl._preswing_streak == 3
+
+
+def test_warrior_v12_catacombs_dex_plan_2h_evict_broken_weapon_and_acid_los() -> None:
+    """v12: DEX-first stats, no dup Healing book MAG, skip/evict 2H axes, broken weapon drop, empty-slot unID, Acid LoS, mixed Demon swap guard."""
+    from dait.constants import StatCommand
+    from examples.ironman_bot.bot import IronmanExampleBot
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+    km = KnapsackManager()
+
+    # 1. Warrior L3+ allocates DEX up to 60 after DEX 45/STR 45; ignores dup Book of Healing MAG once known
+    f_st = _make_bot_frame(currlevel=4, px=10, py=10, hp=80, max_hp=90, hero_class=HeroClass.WARRIOR)
+    pst = f_st.playerData[0]
+    pst._pBaseStr = 45
+    pst._pBaseDex = 45
+    pst._pBaseVit = 35
+    pst._pBaseMag = 17
+    pst._pStrength = 45
+    pst._pDexterity = 45
+    pst._pVitality = 35
+    pst._pMagic = 17
+    pst._pStatPts = 1
+    pst._pMemSpells = 1 << (SpellID.HEALING - 1)
+    dup_book = data_pb2.ItemData(
+        ID=50, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK,
+        _iSpell=SpellID.HEALING, _iMinMag=25, _iName="Book of Healing",
+    )
+    f_st.itemData.append(dup_book)
+    pst.InvList[0] = dup_book.ID
+    pst.InvGrid[0] = 1
+    stat_cmd = km.maybe_allocate_stat(f_st)
+    assert stat_cmd is not None and stat_cmd.WhichOneof("command") == "increaseStat"
+    assert stat_cmd.increaseStat.stat == StatCommand.ADDDEX
+
+    # 2. Warrior holding a shield skips looting non-unique Large Axe and evicts carried Large Axe (40/40)
+    mp_ax = FogOfWarMapper()
+    f_ax = _make_bot_frame(currlevel=4, px=10, py=10, hp=80, max_hp=90, hero_class=HeroClass.WARRIOR)
+    pax = f_ax.playerData[0]
+    pax._pStrength = 45
+    eq_mace = data_pb2.ItemData(
+        ID=1, _itype=ItemType.MACE, _iName="Morning Star", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=1, _iMaxDam=10, _iDurability=30, _iMaxDur=40,
+    )
+    eq_sh = data_pb2.ItemData(
+        ID=2, _itype=ItemType.SHIELD, _iName="Buckler", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iAC=3, _iDurability=14, _iMaxDur=16,
+    )
+    ground_axe = data_pb2.ItemData(
+        ID=3, _itype=ItemType.AXE, _iName="Large Axe", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=6, _iMaxDam=16, _iDurability=40, _iMaxDur=40, _iMinStr=30, _ix=11, _iy=10,
+    )
+    pax.InvBody[EquipSlot.LEFTHAND] = eq_mace.ID
+    pax.InvBody[EquipSlot.RIGHTHAND] = eq_sh.ID
+    f_ax.itemData.extend([eq_mace, eq_sh, ground_axe])
+    f_ax.groundItemID.append(ground_axe.ID)
+    for x in range(8, 14):
+        for y in range(8, 14):
+            f_ax.dPiece.add(x=x, y=y, solid=False, type=1)
+    mem_ax = mp_ax.update(f_ax)
+    assert km.maybe_pickup_loot(f_ax, mp_ax, mem_ax, cfg) is None
+
+    rm_ev = EpsilonResourceManager()
+    f_ev = _make_bot_frame(currlevel=4, px=10, py=10, hp=80, max_hp=90, hero_class=HeroClass.WARRIOR)
+    pev = f_ev.playerData[0]
+    pev._pStrength = 45
+    carried_axe = data_pb2.ItemData(
+        ID=4, _itype=ItemType.AXE, _iName="Large Axe", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=6, _iMaxDam=16, _iDurability=40, _iMaxDur=40, _iMinStr=30,
+    )
+    pev.InvBody[EquipSlot.LEFTHAND] = eq_mace.ID
+    pev.InvBody[EquipSlot.RIGHTHAND] = eq_sh.ID
+    pev.InvList[0] = carried_axe.ID
+    pev.InvGrid[0] = 1
+    f_ev.itemData.extend([eq_mace, eq_sh, carried_axe])
+    ev_cmd = rm_ev.maybe_maintain_equipment(f_ev, cfg)
+    assert ev_cmd is not None
+    ev_acts = [ev_cmd, *rm_ev.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == carried_axe.ID for a in ev_acts)
+    assert any(a.WhichOneof("command") == "dropCursorItem" for a in ev_acts)
+
+    # 3. Broken LEFTHAND weapon triggers swap + dropCursorItem in bot.decide() even with monster at dist 4
+    bot_bw = IronmanExampleBot(config=cfg)
+    f_bw = _make_bot_frame(currlevel=5, px=10, py=10, hp=70, max_hp=105, hero_class=HeroClass.WARRIOR)
+    pbw = f_bw.playerData[0]
+    pbw._pStrength = 40
+    broken_ms = data_pb2.ItemData(
+        ID=10, _itype=ItemType.MACE, _iName="Morning Star", _iMagical=ItemQuality.MAGIC,
+        _iIdentified=False, _iMinDam=1, _iMaxDam=10, _iDurability=0, _iMaxDur=40,
+    )
+    backup_mace = data_pb2.ItemData(
+        ID=11, _itype=ItemType.MACE, _iName="Mace", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=1, _iMaxDam=8, _iDurability=31, _iMaxDur=31,
+    )
+    pbw.InvBody[EquipSlot.LEFTHAND] = broken_ms.ID
+    pbw.InvList[0] = backup_mace.ID
+    pbw.InvGrid[0] = 1
+    f_bw.itemData.extend([broken_ms, backup_mace])
+    f_bw.monsterData.add(index=5, name="Overlord", x=14, y=10)
+    for x in range(8, 16):
+        for y in range(8, 14):
+            f_bw.dPiece.add(x=x, y=y, solid=False, type=1)
+    bw_cmds = bot_bw.decide(f_bw)
+    bw_all = [*bw_cmds, *bot_bw.resources.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == backup_mace.ID for a in bw_all)
+    assert any(a.WhichOneof("command") == "dropCursorItem" for a in bw_all)
+
+    # 4. Empty HEAD slot on L4 prioritizes Scroll of Identify on unID Skull Cap (no blind low-tier equip)
+    rm_hl = EpsilonResourceManager()
+    f_hl = _make_bot_frame(currlevel=4, px=10, py=10, hp=80, max_hp=90, hero_class=HeroClass.WARRIOR)
+    phl = f_hl.playerData[0]
+    phl._pStrength = 40
+    unid_cap = data_pb2.ItemData(
+        ID=20, _itype=ItemType.HELM, _iName="Skull Cap", _iMagical=ItemQuality.MAGIC,
+        _iIdentified=False, _iAC=2, _iDurability=20, _iMaxDur=20,
+    )
+    id_scroll = data_pb2.ItemData(
+        ID=21, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_SCROLL,
+        _iSpell=SpellID.IDENTIFY, _iName="Scroll of Identify",
+    )
+    phl.InvList[0] = unid_cap.ID
+    phl.InvGrid[0] = 1
+    phl.InvList[1] = id_scroll.ID
+    phl.InvGrid[1] = 2
+    f_hl.itemData.extend([unid_cap, id_scroll])
+    phl.SpdList[0] = id_scroll.ID
+    id_hl_cmd = rm_hl.maybe_use_identify_scroll(f_hl, cfg)
+    assert id_hl_cmd is not None and id_hl_cmd.WhichOneof("command") == "setSpell"
+    assert id_hl_cmd.setSpell.spellID == SpellID.IDENTIFY
+    assert rm_hl._active_identify_item_id == unid_cap.ID
+
+    # 5. Acid Beast at dist 2 in direct LoS is NOT added to _ignored_monsters at low HP / 0 heals
+    bot_ab = IronmanExampleBot(config=cfg)
+    f_ab = _make_bot_frame(currlevel=5, px=10, py=10, hp=20, max_hp=100, hero_class=HeroClass.WARRIOR)
+    f_ab.playerData[0].SpdList[:] = [-1] * 8
+    f_ab.playerData[0].InvList[:] = [-1] * 40
+    f_ab.playerData[0].InvGrid[:] = [-1] * 40
+    for x in range(8, 16):
+        for y in range(8, 14):
+            f_ab.dPiece.add(x=x, y=y, solid=False, stopMissile=False, type=1)
+    f_ab.monsterData.add(index=33, name="Acid Beast", x=12, y=10)
+    bot_ab.decide(f_ab)
+    assert 33 not in bot_ab.combat._ignored_monsters
+
+    # 6. type_mismatch_swap does NOT swap Morning Star -> Short Sword on L5 with Overlord nearby
+    rm_tm = EpsilonResourceManager()
+    f_tm = _make_bot_frame(currlevel=5, px=10, py=10, hp=90, max_hp=110, hero_class=HeroClass.WARRIOR)
+    ptm = f_tm.playerData[0]
+    ptm._pStrength = 40
+    ms_l5 = data_pb2.ItemData(
+        ID=30, _itype=ItemType.MACE, _iName="Morning Star", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=1, _iMaxDam=10, _iDurability=35, _iMaxDur=40,
+    )
+    ss_l5 = data_pb2.ItemData(
+        ID=31, _itype=ItemType.SWORD, _iName="Short Sword", _iMagical=ItemQuality.NORMAL,
+        _iIdentified=True, _iMinDam=2, _iMaxDam=6, _iDurability=24, _iMaxDur=24,
+    )
+    ptm.InvBody[EquipSlot.LEFTHAND] = ms_l5.ID
+    ptm.InvList[0] = ss_l5.ID
+    ptm.InvGrid[0] = 1
+    f_tm.itemData.extend([ms_l5, ss_l5])
+    f_tm.monsterData.add(index=1, name="Night Clan", x=12, y=10)
+    f_tm.monsterData.add(index=2, name="Overlord", x=13, y=10)
+    assert rm_tm.maybe_maintain_equipment(
+        f_tm, cfg, in_combat=True, active_monsters=list(f_tm.monsterData)
+    ) is None
+
+
+def test_warrior_v13_archer_volley_no_heal_freeze_no_inv_and_los_break() -> None:
+    """v13: Warrior does not freeze casting HEALING or open inventory under 2+ Archer fire, and breaks LoS from straight corridor or open room."""
+    from examples.ironman_bot.bot import IronmanExampleBot
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Warrior at 60% HP with Healing known and 2 Stone Clan Archers at dist 5 does NOT cast Healing (PM_SPELL = 0% block)
+    rm_h = EpsilonResourceManager()
+    f_h = _make_bot_frame(currlevel=5, px=10, py=10, hp=60, max_hp=100, hero_class=HeroClass.WARRIOR)
+    ph = f_h.playerData[0]
+    ph._pMemSpells = 1 << (SpellID.HEALING - 1)
+    ph._pMana = 25 * 64
+    ph._pMaxMana = 25 * 64
+    f_h.monsterData.add(index=1, name="Stone Clan Archer", x=15, y=10)
+    f_h.monsterData.add(index=2, name="Stone Clan Archer", x=15, y=11)
+    assert rm_h.maybe_drink_potion(f_h, cfg, active_monsters=list(f_h.monsterData)) is None
+
+    # 2. bot.decide() does NOT open inventory to restock belt when 2 Stone Clan Archers have LoS at dist 5
+    bot_i = IronmanExampleBot(config=cfg)
+    f_i = _make_bot_frame(currlevel=5, px=15, py=15, hp=90, max_hp=100, hero_class=HeroClass.WARRIOR)
+    pi = f_i.playerData[0]
+    pi.SpdList[:] = [-1] * 8
+    pi.InvList[:] = [-1] * 40
+    pi.InvGrid[:] = [-1] * 40
+    pot_h = data_pb2.ItemData(ID=80, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL)
+    f_i.itemData.append(pot_h)
+    pi.InvList[0] = pot_h.ID
+    pi.InvGrid[0] = 1
+    for x in range(10, 23):
+        for y in range(10, 20):
+            # Straight corridor walls around player so holding_choke could fire
+            solid = (y in (14, 16) and x <= 17)
+            f_i.dPiece.add(x=x, y=y, solid=solid, stopMissile=solid, type=10 if solid else 1)
+    f_i.monsterData.add(index=1, name="Stone Clan Archer", x=20, y=15)
+    f_i.monsterData.add(index=2, name="Stone Clan Archer", x=20, y=16)
+    cmds_i = bot_i.decide(f_i)
+    assert not any(c.WhichOneof("command") == "toggleInventory" for c in cmds_i)
+
+    # 3. Straight corridor holding_choke breaks out when 1 Gargoyle + 2 Stone Clan Archers have direct LoS
+    c_ch = TacticalCombatController()
+    mp_ch = FogOfWarMapper()
+    f_ch = _make_bot_frame(currlevel=5, px=15, py=15, hp=70, max_hp=100, hero_class=HeroClass.WARRIOR)
+    for x in range(10, 24):
+        for y in range(10, 20):
+            # 1-wide horizontal corridor from x=12..16 at y=15, L-bend north at x=12
+            if x < 17:
+                solid = not ((y == 15 and x >= 12) or (x == 12 and 12 <= y <= 15))
+            else:
+                solid = x in (23,) or y in (10, 19)
+            f_ch.dPiece.add(x=x, y=y, solid=solid, stopMissile=solid, type=10 if solid else 1)
+    f_ch.monsterData.add(index=1, name="Gargoyle", x=18, y=15)
+    f_ch.monsterData.add(index=2, name="Stone Clan Archer", x=20, y=15)
+    f_ch.monsterData.add(index=3, name="Stone Clan Archer", x=20, y=16)
+    mem_ch = mp_ch.update(f_ch)
+    for tx in range(12, 16):
+        mem_ch.visited_tiles.add((tx, 15))
+    for ty in range(12, 16):
+        mem_ch.visited_tiles.add((12, ty))
+    cmd_ch = c_ch.decide_combat(f_ch, mp_ch, mem_ch, cfg)
+    assert not c_ch.holding_choke
+    assert cmd_ch is not None and cmd_ch.WhichOneof("command") == "move"
+    assert cmd_ch.move.targetX < 15
+
+    # 4. Open room (o8=8) with 1 adj Gargoyle + 3 Stone Clan Archers and shield equipped
+    #    keeps shield block active by attacking the Gargoyle instead of burst_kiting at 0% block
+    c_op = TacticalCombatController()
+    mp_op = FogOfWarMapper()
+    f_op = _make_bot_frame(currlevel=6, px=20, py=15, hp=80, max_hp=108, hero_class=HeroClass.WARRIOR)
+    sh_op = data_pb2.ItemData(ID=99, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=16, _iMaxDur=16)
+    f_op.itemData.append(sh_op)
+    f_op.playerData[0].InvBody[EquipSlot.RIGHTHAND] = sh_op.ID
+    for x in range(12, 27):
+        for y in range(10, 22):
+            solid = (x == 13 and y != 15) or x in (12, 26) or y in (10, 21)
+            f_op.dPiece.add(x=x, y=y, solid=solid, stopMissile=solid, type=10 if solid else 1)
+    f_op.monsterData.add(index=1, name="Gargoyle", x=21, y=15)
+    f_op.monsterData.add(index=2, name="Stone Clan Archer", x=24, y=13)
+    f_op.monsterData.add(index=3, name="Stone Clan Archer", x=24, y=15)
+    f_op.monsterData.add(index=4, name="Stone Clan Archer", x=24, y=17)
+    mem_op = mp_op.update(f_op)
+    for tx in range(13, 21):
+        for ty in range(12, 19):
+            if (tx, ty) not in mem_op.solid:
+                mem_op.visited_tiles.add((tx, ty))
+    cmd_op = c_op.decide_combat(f_op, mp_op, mem_op, cfg)
+    assert cmd_op is not None and cmd_op.WhichOneof("command") == "attackMonster"
+    assert cmd_op.attackMonster.index == 1
+
+
+def test_warrior_v14_no_burst_kite_dex_gear_empty_belt_restock_and_book_drop() -> None:
+    """v14: Shield Warrior does not burst_kite on L5; skips Holy Bolt & L1 Mana pots; drops Holy Bolt; emergency empty-belt restock; values +DEX gear."""
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Shield Warrior on L5 at 70/100 HP with 1 adj Gargoyle + 2 Archers does NOT burst_kite
+    c_bk = TacticalCombatController()
+    mp_bk = FogOfWarMapper()
+    f_bk = _make_bot_frame(currlevel=5, px=20, py=15, hp=70, max_hp=100, hero_class=HeroClass.WARRIOR)
+    sh_bk = data_pb2.ItemData(ID=1, _itype=ItemType.SHIELD, _iName="Small Shield", _iAC=6, _iDurability=24, _iMaxDur=24)
+    f_bk.itemData.append(sh_bk)
+    f_bk.playerData[0].InvBody[EquipSlot.RIGHTHAND] = sh_bk.ID
+    for x in range(12, 28):
+        for y in range(10, 22):
+            solid = x in (12, 27) or y in (10, 21)
+            f_bk.dPiece.add(x=x, y=y, solid=solid, stopMissile=solid, type=10 if solid else 1)
+    f_bk.monsterData.add(index=1, name="Gargoyle", x=21, y=15)
+    f_bk.monsterData.add(index=2, name="Stone Clan Archer", x=25, y=14)
+    f_bk.monsterData.add(index=3, name="Stone Clan Archer", x=25, y=16)
+    mem_bk = mp_bk.update(f_bk)
+    cmd_bk = c_bk.decide_combat(f_bk, mp_bk, mem_bk, cfg)
+    assert cmd_bk is not None and cmd_bk.WhichOneof("command") == "attackMonster"
+    assert cmd_bk.attackMonster.index == 1
+
+    # 2. Warrior skips looting Book of Holy Bolt and L1 Mana potions before knowing Healing
+    km = KnapsackManager()
+    mp_l = FogOfWarMapper()
+    f_l = _make_bot_frame(currlevel=1, px=10, py=10, hp=70, max_hp=70, hero_class=HeroClass.WARRIOR)
+    for x in range(8, 14):
+        for y in range(8, 14):
+            f_l.dPiece.add(x=x, y=y, solid=False, type=1)
+    hb_book = data_pb2.ItemData(
+        ID=10, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK,
+        _iSpell=SpellID.HOLY_BOLT, _iName="Book of Holy Bolt", _iMinMag=20, _ix=11, _iy=10,
+    )
+    mana_pot = data_pb2.ItemData(
+        ID=11, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_MANA,
+        _iName="Potion of Mana", _ix=10, _iy=11,
+    )
+    f_l.itemData.extend([hb_book, mana_pot])
+    f_l.groundItemID.extend([hb_book.ID, mana_pot.ID])
+    mem_l = mp_l.update(f_l)
+    assert km.maybe_pickup_loot(f_l, mp_l, mem_l, cfg) is None
+
+    # 3. Warrior drops carried Book of Holy Bolt when inventory is filling up
+    rm_bd = EpsilonResourceManager()
+    f_bd = _make_bot_frame(currlevel=4, px=10, py=10, hp=80, max_hp=90, hero_class=HeroClass.WARRIOR)
+    pbd = f_bd.playerData[0]
+    pbd.InvGrid[:] = [99] * 32 + [-1] * 8  # 8 free cells < 10
+    pbd.InvList[0] = hb_book.ID
+    f_bd.itemData.append(hb_book)
+    bd_cmd = rm_bd.maybe_maintain_equipment(f_bd, cfg)
+    assert bd_cmd is not None
+    bd_acts = [bd_cmd, *rm_bd.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == hb_book.ID for a in bd_acts)
+    assert any(a.WhichOneof("command") == "dropCursorItem" for a in bd_acts)
+
+    # 4. Empty-belt Warrior with Potion of Healing in InvList and adj==0 restocks belt even when in_combat=True
+    rm_eb = EpsilonResourceManager()
+    f_eb = _make_bot_frame(currlevel=5, px=10, py=10, hp=80, max_hp=100, hero_class=HeroClass.WARRIOR)
+    peb = f_eb.playerData[0]
+    peb.SpdList[:] = [-1] * 8
+    peb.InvList[:] = [-1] * 40
+    peb.InvGrid[:] = [-1] * 40
+    heal_p = data_pb2.ItemData(ID=30, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL, _iName="Potion of Healing")
+    peb.InvList[0] = heal_p.ID
+    peb.InvGrid[0] = 1
+    f_eb.itemData.append(heal_p)
+    f_eb.monsterData.add(index=1, name="Stone Clan Archer", x=15, y=10)
+    eb_cmd = rm_eb.maybe_maintain_equipment(f_eb, cfg, in_combat=True, active_monsters=list(f_eb.monsterData))
+    assert eb_cmd is not None
+    eb_acts = [eb_cmd, *rm_eb.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == heal_p.ID for a in eb_acts)
+    assert any(a.WhichOneof("command") == "putCursorItem" and a.putCursorItem.target == EquipSlot.BELT1 for a in eb_acts)
+
+    # 5. +12 DEX ring beats plain +5 AC ring for Warrior when DEX < 85
+    rm_dx = EpsilonResourceManager()
+    f_dx = _make_bot_frame(currlevel=5, px=10, py=10, hp=90, max_hp=100, hero_class=HeroClass.WARRIOR)
+    pdx = f_dx.playerData[0]
+    pdx._pDexterity = 45
+    ring_ac = data_pb2.ItemData(
+        ID=40, _itype=ItemType.RING, _iName="Ring", _iMagical=ItemQuality.MAGIC,
+        _iIdentified=True, _iAC=0, _iPLAC=5,
+    )
+    ring_dex = data_pb2.ItemData(
+        ID=41, _itype=ItemType.RING, _iName="Ring of the Fox", _iMagical=ItemQuality.MAGIC,
+        _iIdentified=True, _iAC=0, _iPLDex=12,
+    )
+    pdx.InvBody[EquipSlot.LEFTRING] = ring_ac.ID
+    pdx.InvBody[EquipSlot.RIGHTRING] = ring_ac.ID + 100
+    ring_ac2 = data_pb2.ItemData(
+        ID=140, _itype=ItemType.RING, _iName="Ring", _iMagical=ItemQuality.MAGIC,
+        _iIdentified=True, _iAC=0, _iPLAC=5,
+    )
+    pdx.InvList[0] = ring_dex.ID
+    pdx.InvGrid[0] = 1
+    f_dx.itemData.extend([ring_ac, ring_ac2, ring_dex])
+    dx_cmd = rm_dx.maybe_maintain_equipment(f_dx, cfg)
+    assert dx_cmd is not None
+    dx_acts = [dx_cmd, *rm_dx.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == ring_dex.ID for a in dx_acts)
+
+
+
+
