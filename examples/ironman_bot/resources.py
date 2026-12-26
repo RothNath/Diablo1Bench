@@ -402,8 +402,11 @@ class EpsilonResourceManager:
         self._pot_cooldown: int = 0
         self._repair_cast_cooldown: int = 0
         self._heal_cast_cooldown: int = 0
+        self._heal_cast_interrupt_cd: int = 0
+        self._last_heal_cast_adj_mana: int | None = None
         self._equip_swap_cooldowns: dict[int, int] = {}
         self._weapon_swap_cooldown: int = 0
+        self._rogue_mode_swap_cd: int = 0
         self._seen_mob_floor: tuple[int, int] | None = None
         self._seen_mob_indices: set[int] = set()
         self._floor_undead_seen: int = 0
@@ -455,7 +458,7 @@ class EpsilonResourceManager:
             return 0.5 if itype == ItemType.MACE else 1.5
         return 1.0
 
-    def _weapon_class_multiplier(self, itype: int, currlevel: int) -> float:
+    def _weapon_class_multiplier(self, itype: int, currlevel: int, *, is_rogue: bool = False) -> float:
         """Diablo 1 damage modifier: Maces deal +50% to Undead (-50% Animals); Swords/Axes reverse."""
         if itype not in {ItemType.MACE, ItemType.SWORD, ItemType.AXE}:
             return 1.0
@@ -467,8 +470,10 @@ class EpsilonResourceManager:
             if itype == ItemType.MACE:
                 return max(0.65, min(1.45, u_frac * 1.45 + a_frac * 0.55 + o_frac * 1.0))
             return max(0.65, min(1.45, u_frac * 0.55 + a_frac * 1.45 + o_frac * 1.0))
-        # Default priors by Diablo 1 act depth: Cathedral L1-4 is overwhelmingly Undead + Demon
+        # Default priors by Diablo 1 act depth: Cathedral L1-4 mixes Undead (~33%), Animals (~25%), Demons (~42%)
         if 0 <= currlevel <= 4:
+            if is_rogue and currlevel <= 2:
+                return 1.04 if itype == ItemType.MACE else 0.96
             return 1.35 if itype == ItemType.MACE else 0.70
         return 1.0
 
@@ -480,7 +485,7 @@ class EpsilonResourceManager:
     ) -> bool:
         """True if Warrior is approaching a mismatched monster race with a healthy bag swap ready."""
         p = self._local_player(frame)
-        if p is None or p._pClass != HeroClass.WARRIOR or p.HoldItem >= 0 or not active_monsters:
+        if p is None or p._pClass not in {HeroClass.WARRIOR, HeroClass.ROGUE} or p.HoldItem >= 0 or not active_monsters:
             return False
         hp_pct = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
         if hp_pct < 0.45:
@@ -507,6 +512,8 @@ class EpsilonResourceManager:
         if not close_mobs:
             return False
         close_mobs.sort()
+        if p._pClass == HeroClass.ROGUE and (self._weapon_swap_cooldown > 0 or close_mobs[0][0] < 3):
+            return False
         if close_mobs[0][0] > 4:
             return False
         closest = close_mobs[0][2]
@@ -584,6 +591,7 @@ class EpsilonResourceManager:
     ) -> command_pb2.Command | None:
         self._pot_cooldown = max(0, self._pot_cooldown - 1)
         self._heal_cast_cooldown = max(0, self._heal_cast_cooldown - 1)
+        self._heal_cast_interrupt_cd = max(0, self._heal_cast_interrupt_cd - 1)
         p = self._local_player(frame)
         if p is None:
             return None
@@ -591,6 +599,10 @@ class EpsilonResourceManager:
         max_hp = max(1, raw_to_display_hp(p._pMaxHP))
         mana = raw_to_display_hp(p._pMana)
         max_mana = max(1, raw_to_display_hp(p._pMaxMana))
+        if self._last_heal_cast_adj_mana is not None and p._pmode != PlayerMode.PM_SPELL:
+            if mana >= self._last_heal_cast_adj_mana:
+                self._heal_cast_interrupt_cd = 30 if config.wait_while_busy else 10
+            self._last_heal_cast_adj_mana = None
         hp_pct = hp / float(max_hp)
         mana_pct = mana / float(max_mana)
 
@@ -722,6 +734,14 @@ class EpsilonResourceManager:
                     buf = 12 if visible_enemies >= 2 else 6
                 else:
                     buf = 6 if visible_enemies >= 2 else 3
+                _sh_id_p = p.InvBody[EquipSlot.RIGHTHAND] if len(p.InvBody) > EquipSlot.RIGHTHAND else -1
+                _sh_it_p = items_by_id.get(_sh_id_p)
+                has_active_shield_r = (
+                    p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}
+                    and _sh_it_p is not None
+                    and _sh_it_p._itype == ItemType.SHIELD
+                    and (_sh_it_p._iMaxDur == DUR_INDESTRUCTIBLE or _sh_it_p._iMaxDur <= 0 or _sh_it_p._iDurability > 0)
+                )
                 fragile_volley = (
                     (
                         p._pClass == HeroClass.SORCERER
@@ -732,7 +752,11 @@ class EpsilonResourceManager:
                     or (
                         p._pClass == HeroClass.ROGUE
                         and max_hp <= 75
-                        and (adj_enemies >= 2 or (is_boss_fight and visible_enemies >= 2))
+                        and not has_active_shield_r
+                        and (
+                            (base_lvl_now >= 3 and adj_enemies >= 2)
+                            or (is_boss_fight and visible_enemies >= 2)
+                        )
                     )
                 )
                 hit_mult = 2 if ((adj_enemies >= 2 and total_heals >= 10) or (fragile_volley and total_heals >= 2)) else 1
@@ -742,6 +766,23 @@ class EpsilonResourceManager:
                     p._pClass == HeroClass.WARRIOR
                     and adj_enemies <= 2
                     and base_lvl_now <= 8
+                    and not is_boss_fight
+                ):
+                    safe_pct = min(0.50, safe_pct)
+                elif (
+                    p._pClass == HeroClass.ROGUE
+                    and has_active_shield_r
+                    and estimate_block_chance(HeroClass.ROGUE, int(p._pDexterity), int(frame.currlevel), True) >= 55
+                    and adj_enemies <= 2
+                    and base_lvl_now <= 8
+                    and not is_boss_fight
+                ):
+                    safe_pct = min(0.50, safe_pct)
+                elif (
+                    p._pClass == HeroClass.ROGUE
+                    and not has_active_shield_r
+                    and adj_enemies <= 1
+                    and base_lvl_now <= 4
                     and not is_boss_fight
                 ):
                     safe_pct = min(0.50, safe_pct)
@@ -758,6 +799,15 @@ class EpsilonResourceManager:
                 safe_pct = min(0.75, (est_max_hit + 2) / float(max_hp))
                 effective_thresh = max(effective_thresh, safe_pct)
                 budget_bypass_floor = max(budget_bypass_floor, safe_pct)
+
+        _sh_id_p2 = p.InvBody[EquipSlot.RIGHTHAND] if len(p.InvBody) > EquipSlot.RIGHTHAND else -1
+        _sh_it_p2 = items_by_id.get(_sh_id_p2)
+        has_active_shield_r = (
+            p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}
+            and _sh_it_p2 is not None
+            and _sh_it_p2._itype == ItemType.SHIELD
+            and (_sh_it_p2._iMaxDur == DUR_INDESTRUCTIBLE or _sh_it_p2._iMaxDur <= 0 or _sh_it_p2._iDurability > 0)
+        )
 
         divine_visible = (
             visible_enemies == 0
@@ -812,7 +862,7 @@ class EpsilonResourceManager:
         )
         if has_heal_spell_mem:
             _ranged_pot_substrs = (
-                "archer", "bow", "spitter", "acid", "succub", "witch",
+                "archer", "bow", "viper", "spitter", "acid", "succub", "witch",
                 "advocate", "mage", "cabalist", "magistrate", "counsellor",
                 "shaman", "lightning demon",
             )
@@ -847,6 +897,40 @@ class EpsilonResourceManager:
                             )
                         )
                     )
+            elif p._pClass == HeroClass.ROGUE:
+                if has_active_shield_r:
+                    if visible_ranged_pot >= 1:
+                        want_spell_heal = (
+                            total_heals == 0
+                            and visible_ranged_pot == 1
+                            and adj_enemies == 0
+                            and hp_pct <= 0.45
+                        )
+                    else:
+                        want_spell_heal = (
+                            (adj_enemies == 0 and hp_pct <= 0.85)
+                            or (
+                                adj_enemies == 1
+                                and total_heals == 0
+                                and not is_boss_fight
+                                and self._heal_cast_interrupt_cd == 0
+                                and safe_cast_hp
+                                and hp_pct <= 0.60
+                            )
+                        )
+                else:
+                    want_spell_heal = (
+                        (visible_enemies == 0 and hp_pct <= 0.85)
+                        or (adj_enemies == 0 and hp > est_max_hit + 4 and hp_pct <= max(effective_thresh, 0.58))
+                        or (
+                            adj_enemies == 1
+                            and total_heals == 0
+                            and not is_boss_fight
+                            and self._heal_cast_interrupt_cd == 0
+                            and safe_cast_hp
+                            and hp_pct <= max(effective_thresh, 0.55)
+                        )
+                    )
             else:
                 want_spell_heal = (
                     (adj_enemies == 0 and hp > est_max_hit + 4 and hp_pct <= max(effective_thresh, 0.58))
@@ -862,21 +946,33 @@ class EpsilonResourceManager:
                     if p._pRSpell != SpellID.HEALING or p._pRsplType != SpellType.SPELL:
                         return cmd_set_spell(SpellID.HEALING, SpellType.SPELL)
                     self._heal_cast_cooldown = 10 if config.wait_while_busy else 1
+                    if adj_enemies >= 1:
+                        self._last_heal_cast_adj_mana = mana
                     return cmd_cast_xy(int(p._px), int(p._py))
                 if mana_pots and (
                     (
-                        is_warrior
+                        (is_warrior or has_active_shield_r)
                         and (visible_ranged_pot == 0 or (total_heals == 0 and adj_enemies == 0))
                         and (
                             (adj_enemies == 0 and hp_pct <= 0.78)
                             or (adj_enemies == 1 and safe_cast_hp and hp_pct <= 0.58)
                         )
                     )
-                    or ((not is_warrior) and total_heals <= 3 and hp_pct <= 0.58)
+                    or ((not is_warrior and not has_active_shield_r) and total_heals <= 3 and hp_pct <= 0.58)
                 ):
                     pick_m = _pick_preferred(mana_pots)
                     if pick_m is not None:
                         return emit_pot(pick_m, set_heal_cd=False)
+            elif (
+                mana < 12
+                and mana_pots
+                and total_heals == 0
+                and (hp_pct <= 0.72 or hp <= est_max_hit * 2 + 6)
+                and adj_enemies <= 2
+            ):
+                pick_m = _pick_preferred(mana_pots)
+                if pick_m is not None and (p._pmode == PlayerMode.PM_STAND or pick_m[0] == "belt"):
+                    return emit_pot(pick_m, set_heal_cd=False)
 
         if hp_pct <= rejuv_thresh:
             pick_rejuv = _pick_preferred(rejuvs)
@@ -914,14 +1010,16 @@ class EpsilonResourceManager:
         is_warrior_now = p._pClass == HeroClass.WARRIOR
         if (
             has_heal_spell_mem
-            and not (is_warrior_now and (adj_enemies >= 3 or visible_ranged_pot >= 2))
+            and not ((is_warrior_now or has_active_shield_r) and (adj_enemies >= 3 or visible_ranged_pot >= 2))
+            and not ((not is_warrior_now and not has_active_shield_r) and adj_enemies >= 2)
+            and not (p._pClass == HeroClass.ROGUE and adj_enemies >= 1 and (is_boss_fight or self._heal_cast_interrupt_cd > 0))
             and (
                 (total_heals == 0 and (hp_pct <= 0.65 or hp <= est_max_hit * 2 + 6))
                 or (
                     belt_heals_count == 0
                     and (
                         (is_warrior_now and adj_enemies == 2 and hp_pct <= 0.45 and total_heals == 0)
-                        or ((not is_warrior_now) and adj_enemies >= 2 and hp_pct <= 0.55)
+                        or ((not is_warrior_now) and has_active_shield_r and adj_enemies >= 2 and hp_pct <= 0.55)
                     )
                 )
             )
@@ -930,19 +1028,16 @@ class EpsilonResourceManager:
                 if p._pRSpell != SpellID.HEALING or p._pRsplType != SpellType.SPELL:
                     return cmd_set_spell(SpellID.HEALING, SpellType.SPELL)
                 self._heal_cast_cooldown = 10 if config.wait_while_busy else 1
+                if adj_enemies >= 1:
+                    self._last_heal_cast_adj_mana = mana
                 return cmd_cast_xy(int(p._px), int(p._py))
             if mana < 12 and mana_pots:
                 pick_m = _pick_preferred(mana_pots)
                 if pick_m is not None:
                     return emit_pot(pick_m, set_heal_cd=False)
 
-        if p._pClass == HeroClass.SORCERER:
-            if (
-                not bool(p.pManaShield)
-                and bool(int(p._pMemSpells) & (1 << (SpellID.MANA_SHIELD - 1)))
-                and mana < 24
-                and mana_pots
-            ):
+        if p._pClass in {HeroClass.SORCERER, HeroClass.ROGUE} and bool(int(p._pMemSpells) & (1 << (SpellID.MANA_SHIELD - 1))):
+            if not bool(p.pManaShield) and mana < 24 and mana_pots:
                 pick_m = _pick_preferred(mana_pots)
                 if pick_m is not None:
                     return emit_pot(pick_m, set_heal_cd=False)
@@ -950,6 +1045,7 @@ class EpsilonResourceManager:
                 pick_m = _pick_preferred(mana_pots)
                 if pick_m is not None:
                     return emit_pot(pick_m, set_heal_cd=False)
+        if p._pClass == HeroClass.SORCERER:
             if visible_enemies > 0 and mana < 6:
                 if mana_pots:
                     pick_m = _pick_preferred(mana_pots)
@@ -967,28 +1063,58 @@ class EpsilonResourceManager:
             p._pClass == HeroClass.ROGUE
             and visible_enemies > 0
             and mana_pots
-            and bool(int(p._pMemSpells) & (1 << (SpellID.HOLY_BOLT - 1)))
-            and any(
-                max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 7
-                and (
-                    "leoric" in (m.name or "").lower()
-                    or "skeleton king" in (m.name or "").lower()
-                    or (
-                        m.unique
-                        and any(sub in (m.name or "").lower() for sub in UNDEAD_MONSTER_SUBSTRS)
+            and (
+                (
+                    bool(int(p._pMemSpells) & (1 << (SpellID.HOLY_BOLT - 1)))
+                    and any(
+                        max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 7
+                        and (
+                            "leoric" in (m.name or "").lower()
+                            or "skeleton king" in (m.name or "").lower()
+                            or (
+                                m.unique
+                                and any(sub in (m.name or "").lower() for sub in UNDEAD_MONSTER_SUBSTRS)
+                            )
+                        )
+                        for m in active_monsters
+                    )
+                    and mana < (19 if has_heal_spell_mem else 7)
+                    and (not has_heal_spell_mem or (total_heals >= 5 and len(mana_pots) >= 2))
+                )
+                or (
+                    adj_enemies == 0
+                    and len(mana_pots) >= 2
+                    and mana < 6
+                    and (not has_heal_spell_mem or total_heals >= 3)
+                    and (
+                        bool(
+                            int(p._pMemSpells)
+                            & (
+                                (1 << (SpellID.FIREBOLT - 1))
+                                | (1 << (SpellID.CHARGED_BOLT - 1))
+                                | (1 << (SpellID.LIGHTNING - 1))
+                                | (1 << (SpellID.FIREBALL - 1))
+                                | (1 << (SpellID.CHAIN_LIGHTNING - 1))
+                            )
+                        )
+                        or (
+                            bool(int(p._pMemSpells) & (1 << (SpellID.HOLY_BOLT - 1)))
+                            and any(
+                                max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 7
+                                and any(sub in (m.name or "").lower() for sub in UNDEAD_MONSTER_SUBSTRS)
+                                for m in active_monsters
+                            )
+                        )
                     )
                 )
-                for m in active_monsters
             )
-            and mana < (19 if has_heal_spell_mem else 7)
-            and (not has_heal_spell_mem or (total_heals >= 5 and len(mana_pots) >= 2))
         ):
             pick_m = _pick_preferred(mana_pots)
             if pick_m is not None:
                 return emit_pot(pick_m, set_heal_cd=False)
         elif (
             visible_enemies == 0
-            and hp_pct < (0.78 if p._pClass == HeroClass.WARRIOR else 0.68)
+            and hp_pct < (0.78 if p._pClass == HeroClass.WARRIOR else (0.75 if p._pClass == HeroClass.ROGUE else 0.68))
             and mana < 12
             and bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
             and mana_pots
@@ -1013,6 +1139,7 @@ class EpsilonResourceManager:
 
         self._repair_cast_cooldown = max(0, self._repair_cast_cooldown - 1)
         self._weapon_swap_cooldown = max(0, self._weapon_swap_cooldown - 1)
+        self._rogue_mode_swap_cd = max(0, self._rogue_mode_swap_cd - 1)
         for _iid in list(self._equip_swap_cooldowns):
             self._equip_swap_cooldowns[_iid] -= 1
             if self._equip_swap_cooldowns[_iid] <= 0:
@@ -1023,10 +1150,10 @@ class EpsilonResourceManager:
         if items_by_id is None:
             items_by_id = {it.ID: it for it in frame.itemData}
 
-        # Sorcerer Mana Shield refresh (both out of combat and in combat when safe or hurt)
+        # Sorcerer / Rogue Mana Shield refresh (both out of combat and in combat when safe or hurt)
         if (
             p.HoldItem < 0
-            and p._pClass == HeroClass.SORCERER
+            and p._pClass in {HeroClass.SORCERER, HeroClass.ROGUE}
             and not bool(p.pManaShield)
             and bool(int(p._pMemSpells) & (1 << (SpellID.MANA_SHIELD - 1)))
             and raw_to_display_hp(p._pMana) >= 20
@@ -1099,6 +1226,16 @@ class EpsilonResourceManager:
             unread_mag_books = [
                 b for b in unread_books
                 if p._pClass == HeroClass.SORCERER
+                or (
+                    p._pClass == HeroClass.ROGUE
+                    and int(b._iSpell) in {
+                        int(SpellID.HEALING),
+                        int(SpellID.HOLY_BOLT),
+                        int(SpellID.MANA_SHIELD),
+                        int(SpellID.STONE_CURSE),
+                    }
+                    and (b._iMinMag - p._pMagic) <= 10
+                )
                 or (
                     int(b._iSpell) in {int(SpellID.HEALING), int(SpellID.HOLY_BOLT)}
                     and (b._iMinMag - p._pMagic) <= 10
@@ -1603,6 +1740,8 @@ class EpsilonResourceManager:
                 needs_swap = weapon._iDurability <= 1
             elif has_repair_skill and weapon._iMaxDur > 2:
                 needs_swap = weapon._iDurability <= 2
+            elif not has_repair_skill:
+                needs_swap = weapon._iDurability <= 3 or dur_pct <= 0.12
             else:
                 needs_swap = weapon._iDurability <= config.durability_swap_abs or dur_pct <= config.durability_swap_pct
 
@@ -1617,6 +1756,8 @@ class EpsilonResourceManager:
                 return True
             if has_repair_skill and it._itype in WEAPON_ITEM_TYPES and it._iMaxDur > 2:
                 return it._iDurability > 3
+            if not has_repair_skill:
+                return it._iDurability > 3 and (it._iDurability / float(it._iMaxDur)) > 0.12
             return (
                 it._iDurability > config.durability_swap_abs
                 and (it._iDurability / float(it._iMaxDur)) > config.durability_swap_pct
@@ -1644,15 +1785,217 @@ class EpsilonResourceManager:
             and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iDurability > 2)
             for iid in (list(p.InvBody) + list(p.InvList))
         )
-        rogue_blk_pct = estimate_block_chance(HeroClass.ROGUE, int(p._pDexterity), int(frame.currlevel), True)
-        rogue_melee_shield = (
-            p._pClass == HeroClass.ROGUE
-            and has_fast_block
-            and (
-                (melee_heavy_floor and rogue_blk_pct >= 75)
-                or (has_elite_1h_melee and rogue_blk_pct >= 85)
-            )
+        def _rogue_dur_ok(it: data_pb2.ItemData, *, equipped: bool = False) -> bool:
+            if it._iMaxDur == DUR_INDESTRUCTIBLE or it._iDurability == DUR_INDESTRUCTIBLE or it._iMaxDur <= 0:
+                return True
+            return it._iDurability > (0 if equipped else 1)
+
+        def _rogue_eff_minmax(it: data_pb2.ItemData) -> tuple[int, int]:
+            if int(it._iMagical) != ItemQuality.NORMAL and not bool(it._iIdentified):
+                rmin, rmax, _, _ = _est_raw_item_stats(it)
+                emin = max(1, rmin)
+                return emin, max(emin, rmax)
+            emin = max(1, int(it._iMinDam) + (int(it._iMinDam) * max(0, int(it._iPLDam))) // 100)
+            emax = max(emin, int(it._iMaxDam) + (int(it._iMaxDam) * max(0, int(it._iPLDam))) // 100)
+            return emin, emax
+
+        rogue_char_dam = (int(p._pStrength) + int(p._pDexterity)) * max(1, int(p._pLevel)) // 200
+        mlvl_est_r = min(30, max(1, int(frame.currlevel)) * 2)
+        stun_thresh_r = mlvl_est_r + 3
+        rogue_blk_pct = min(100, int(p._pDexterity) + 20 + (int(p._pLevel) - mlvl_est_r) * 2)
+
+        _rogue_cur_bow_usable = (
+            weapon is not None
+            and not weapon_broken
+            and weapon._itype == ItemType.BOW
+            and not _is_cursed(weapon)
+            and _meets_reqs(weapon)
+            and _rogue_dur_ok(weapon, equipped=True)
         )
+        _rogue_cur_1h_usable = (
+            weapon is not None
+            and not weapon_broken
+            and weapon._itype in {ItemType.SWORD, ItemType.MACE}
+            and not is_two_handed_weapon(weapon)
+            and not _is_cursed(weapon)
+            and _meets_reqs(weapon)
+            and _rogue_dur_ok(weapon, equipped=True)
+        )
+        _rogue_cmp_wep = None if (weapon is None or weapon_broken or weapon._itype == ItemType.BOW) else weapon
+
+        has_usable_bow_rogue = False
+        best_bow_raw_avg = 0.0
+        best_bow_stun_frac = 0.0
+        if p._pClass == HeroClass.ROGUE:
+            _bow_cands: list[data_pb2.ItemData] = []
+            if _rogue_cur_bow_usable and weapon is not None:
+                _bow_cands.append(weapon)
+            for iid in p.InvList:
+                if iid < 0 or iid not in items_by_id:
+                    continue
+                bit = items_by_id[iid]
+                if (
+                    bit._itype == ItemType.BOW
+                    and (_is_known_safe(bit) or _is_usable_unid_gear(bit, weapon if (weapon is not None and not weapon_broken and weapon._itype == ItemType.BOW) else None))
+                    and _meets_reqs(bit)
+                    and _rogue_dur_ok(bit, equipped=False)
+                ):
+                    _bow_cands.append(bit)
+            if _bow_cands:
+                has_usable_bow_rogue = True
+                for bit in _bow_cands:
+                    bmin, bmax = _rogue_eff_minmax(bit)
+                    bavg = (bmin + bmax) / 2.0
+                    if bavg > best_bow_raw_avg:
+                        best_bow_raw_avg = bavg
+                    bsfrac = max(0.0, min(1.0, (bmax + rogue_char_dam - stun_thresh_r + 1) / float(max(1, bmax - bmin + 1))))
+                    if bsfrac > best_bow_stun_frac:
+                        best_bow_stun_frac = bsfrac
+
+        best_shield_ac_rogue = 0
+        has_usable_shield_rogue = False
+        if p._pClass == HeroClass.ROGUE:
+            if (
+                shield_it is not None
+                and shield_it._itype == ItemType.SHIELD
+                and not _is_cursed(shield_it)
+                and _rogue_dur_ok(shield_it, equipped=True)
+            ):
+                has_usable_shield_rogue = True
+                best_shield_ac_rogue = max(best_shield_ac_rogue, effective_item_ac(shield_it))
+            for iid in p.InvList:
+                if iid < 0 or iid not in items_by_id:
+                    continue
+                sit = items_by_id[iid]
+                if (
+                    sit._itype == ItemType.SHIELD
+                    and (_is_known_safe(sit) or _is_usable_unid_gear(sit, None))
+                    and _meets_reqs(sit)
+                    and _rogue_dur_ok(sit, equipped=False)
+                ):
+                    has_usable_shield_rogue = True
+                    sac = _est_raw_item_stats(sit)[2] if (int(sit._iMagical) != ItemQuality.NORMAL and not bool(sit._iIdentified)) else effective_item_ac(sit)
+                    best_shield_ac_rogue = max(best_shield_ac_rogue, sac)
+
+        has_usable_1h_melee_rogue = False
+        best_1h_raw_avg = 0.0
+        best_1h_floor_avg = 0.0
+        if p._pClass == HeroClass.ROGUE:
+            _1h_cands: list[data_pb2.ItemData] = []
+            if _rogue_cur_1h_usable and weapon is not None:
+                _1h_cands.append(weapon)
+            for iid in p.InvList:
+                if iid < 0 or iid not in items_by_id:
+                    continue
+                mit = items_by_id[iid]
+                if (
+                    mit._itype in {ItemType.SWORD, ItemType.MACE}
+                    and not is_two_handed_weapon(mit)
+                    and (_is_known_safe(mit) or _is_usable_unid_gear(mit, _rogue_cmp_wep))
+                    and _meets_reqs(mit)
+                    and _rogue_dur_ok(mit, equipped=False)
+                ):
+                    _1h_cands.append(mit)
+            if _1h_cands:
+                has_usable_1h_melee_rogue = True
+                for mit in _1h_cands:
+                    mmin, mmax = _rogue_eff_minmax(mit)
+                    mavg = (mmin + mmax) / 2.0
+                    fmult = self._weapon_class_multiplier(int(mit._itype), int(frame.currlevel))
+                    if mavg > best_1h_raw_avg:
+                        best_1h_raw_avg = mavg
+                    if mavg * fmult > best_1h_floor_avg:
+                        best_1h_floor_avg = mavg * fmult
+
+        adj_enemies_pre = sum(
+            1
+            for m in (active_monsters or [])
+            if max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 1
+        )
+        has_black_death_active = any("black death" in (m.name or "").lower() for m in (active_monsters or []))
+        has_shaman_active = any("shaman" in (m.name or "").lower() for m in (active_monsters or []))
+        _volley_substrs = (
+            "archer", "bow", "viper", "acid", "spitter", "succub", "witch",
+            "advocate", "mage", "cabalist", "magistrate", "counsellor", "lightning demon",
+        )
+        ranged_volley_active = sum(
+            1
+            for m in (active_monsters or [])
+            if max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 9
+            and any(sub in (m.name or "").lower() for sub in _volley_substrs)
+        )
+
+        rogue_has_holy_bolt_bd = (
+            bool(int(p._pMemSpells) & (1 << (SpellID.HOLY_BOLT - 1)))
+            and raw_to_display_hp(p._pMana) >= 7
+        )
+        want_bow_for_bd = (
+            has_black_death_active
+            and ranged_volley_active == 0
+            and not rogue_has_holy_bolt_bd
+            and (best_bow_raw_avg >= 3.5 or len(active_monsters or []) <= 2)
+        )
+
+        if p._pClass != HeroClass.ROGUE or not (has_usable_shield_rogue and has_usable_1h_melee_rogue):
+            want_rogue_melee_shield = False
+        elif not has_usable_bow_rogue:
+            want_rogue_melee_shield = True
+        elif want_bow_for_bd:
+            want_rogue_melee_shield = False
+        elif has_shaman_active and ranged_volley_active == 0 and best_bow_raw_avg >= 3.5:
+            want_rogue_melee_shield = False
+        elif ranged_volley_active >= 2 and (rogue_blk_pct >= 58 or has_fast_block):
+            want_rogue_melee_shield = True
+        elif frame.currlevel <= 1:
+            if best_bow_raw_avg >= 3.5:
+                want_rogue_melee_shield = False
+            elif has_usable_shield_rogue and best_shield_ac_rogue >= 4 and best_1h_raw_avg >= 4.0:
+                want_rogue_melee_shield = True
+            else:
+                want_rogue_melee_shield = False
+        else:
+            if best_bow_stun_frac >= 0.55 and best_bow_raw_avg >= 4.5 and ranged_volley_active < 2:
+                want_rogue_melee_shield = False
+            elif has_usable_shield_rogue and best_1h_raw_avg >= 4.0:
+                want_rogue_melee_shield = True
+            else:
+                want_rogue_melee_shield = False
+
+        cur_is_melee = (
+            weapon is not None
+            and not weapon_broken
+            and weapon._itype in {ItemType.SWORD, ItemType.MACE}
+            and not is_two_handed_weapon(weapon)
+        )
+        cur_is_bow = weapon is not None and not weapon_broken and weapon._itype == ItemType.BOW
+        can_stow_shield = (
+            shield_it is None
+            or len(p.InvGrid) != 40
+            or find_free_grid_rect(p.InvGrid, *item_grid_size(shield_it)) is not None
+        )
+        if p._pClass == HeroClass.ROGUE:
+            if weapon is None or weapon_broken:
+                rogue_melee_shield = want_rogue_melee_shield
+            elif cur_is_melee and not want_rogue_melee_shield:
+                if adj_enemies_pre == 0 and can_stow_shield and (
+                    self._rogue_mode_swap_cd == 0
+                    or want_bow_for_bd
+                    or (has_shaman_active and ranged_volley_active == 0)
+                ):
+                    rogue_melee_shield = False
+                else:
+                    rogue_melee_shield = True
+            elif cur_is_bow and want_rogue_melee_shield:
+                if adj_enemies_pre == 0 and (
+                    self._rogue_mode_swap_cd == 0 or ranged_volley_active >= 2
+                ):
+                    rogue_melee_shield = True
+                else:
+                    rogue_melee_shield = False
+            else:
+                rogue_melee_shield = want_rogue_melee_shield
+        else:
+            rogue_melee_shield = False
         warrior_knows_healing = bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
         has_pending_mag_book = any(
             iid >= 0
@@ -1668,7 +2011,12 @@ class EpsilonResourceManager:
                 )
                 or (
                     p._pClass == HeroClass.ROGUE
-                    and int(items_by_id[iid]._iSpell) in {int(SpellID.HEALING), int(SpellID.HOLY_BOLT)}
+                    and int(items_by_id[iid]._iSpell) in {
+                        int(SpellID.HEALING),
+                        int(SpellID.HOLY_BOLT),
+                        int(SpellID.MANA_SHIELD),
+                        int(SpellID.STONE_CURSE),
+                    }
                 )
             )
             and p._pMagic < items_by_id[iid]._iMinMag
@@ -1729,7 +2077,9 @@ class EpsilonResourceManager:
             if use_target_mult and target_monster is not None:
                 mult = self._monster_class_multiplier(int(it._itype), target_monster.name or "")
             else:
-                mult = self._weapon_class_multiplier(int(it._itype), int(frame.currlevel))
+                mult = self._weapon_class_multiplier(
+                    int(it._itype), int(frame.currlevel), is_rogue=(p._pClass == HeroClass.ROGUE)
+                )
             if is_unid_magic_w:
                 raw_min, raw_max, _, est_dur_w = _est_raw_item_stats(it)
                 eff_min = max(1, raw_min)
@@ -1737,9 +2087,13 @@ class EpsilonResourceManager:
                 base_avg = (eff_min + eff_max) / 2.0 * 0.95
                 dur_term_w = min(20, max(0, est_dur_w)) * 0.03
                 est_stun_thresh = min(30, max(1, int(frame.currlevel)) * 2) + 3
-                stunlock_bonus = 8.0 if (base_avg * mult >= est_stun_thresh and p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}) else 0.0
-                stunlock_dam = max(0, eff_max) * 0.45 * mult * 0.95
-                s = base_avg * mult * 1.8 + stunlock_dam + stunlock_bonus + dur_term_w
+                if p._pClass == HeroClass.ROGUE and it._itype == ItemType.BOW:
+                    stun_frac_w = max(0.0, min(1.0, (eff_max + rogue_char_dam - est_stun_thresh + 1) / float(max(1, eff_max - eff_min + 1))))
+                    s = base_avg * 2.3 + eff_min * 0.5 + eff_max * 0.5 + stun_frac_w * 18.0 + dur_term_w
+                else:
+                    stunlock_bonus = 8.0 if (base_avg * mult >= est_stun_thresh and p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}) else 0.0
+                    stunlock_dam = max(0, eff_max) * 0.45 * mult * 0.95
+                    s = base_avg * mult * 1.8 + stunlock_dam + stunlock_bonus + dur_term_w
             else:
                 eff_min = max(1, int(it._iMinDam) + (int(it._iMinDam) * max(0, int(it._iPLDam))) // 100)
                 eff_max = max(eff_min, int(it._iMaxDam) + (int(it._iMaxDam) * max(0, int(it._iPLDam))) // 100)
@@ -1772,21 +2126,38 @@ class EpsilonResourceManager:
                     + min(0, int(it._iPLMag)) * (0.60 if p._pClass == HeroClass.SORCERER else 0.15)
                     + min(0, int(it._iPLMana)) * (0.40 if p._pClass == HeroClass.SORCERER else 0.05)
                 )
+                if p._pClass == HeroClass.ROGUE and it._itype == ItemType.BOW:
+                    stun_frac_w = max(0.0, min(1.0, (eff_max + rogue_char_dam - est_stun_thresh + 1) / float(max(1, eff_max - eff_min + 1))))
+                    dam_core = (base_avg * 2.3 + eff_min * 0.5 + eff_max * 0.5) * speed_mult + stun_frac_w * 18.0
+                else:
+                    dam_core = (base_avg * mult * 1.8 + stunlock_dam) * speed_mult + stunlock_bonus
                 s = (
-                    (base_avg * mult * 1.8 + stunlock_dam) * speed_mult
-                    + stunlock_bonus
+                    dam_core
                     + max(0, int(it._iPLDam)) * 0.008 * mult
                     + eff_to_hit_score
-                    + max(0, int(it._iPLDex)) * (1.5 if (p._pClass == HeroClass.WARRIOR and int(p._pDexterity) < 85) else 0.3)
-                    + (12.0 if (p._pClass == HeroClass.WARRIOR and any(k in wname_s for k in ("blood", "leech"))) else 0.0)
+                    + max(0, int(it._iPLDex)) * (
+                        1.5
+                        if (p._pClass == HeroClass.WARRIOR and int(p._pDexterity) < 85)
+                        else (0.9 if p._pClass == HeroClass.ROGUE else 0.3)
+                    )
+                    + max(0, int(it._iPLStr)) * (0.45 if p._pClass == HeroClass.ROGUE else 0.0)
+                    + (
+                        12.0
+                        if (p._pClass == HeroClass.WARRIOR and any(k in wname_s for k in ("blood", "leech")))
+                        else (10.0 if (p._pClass == HeroClass.ROGUE and any(k in wname_s for k in ("blood", "leech"))) else 0.0)
+                    )
                     + max(0, it._iPLAC) * 0.65
                     + neg_pen
                     + light_bonus_w
                     + min(20, max(0, it._iDurability)) * 0.03
                     + unique_item_bonus(it)
                 )
-            if it._itype == ItemType.BOW and p._pClass == HeroClass.ROGUE:
-                s += 8.0
+            if p._pClass == HeroClass.ROGUE:
+                if rogue_melee_shield:
+                    if it._itype == ItemType.BOW or is_two_handed_weapon(it):
+                        s -= 35.0
+                elif it._itype == ItemType.BOW:
+                    s += 8.0
             if p._pClass == HeroClass.WARRIOR and it._itype == ItemType.STAFF:
                 return -50.0
             if p._pClass == HeroClass.WARRIOR and is_two_handed_weapon(it):
@@ -1820,6 +2191,23 @@ class EpsilonResourceManager:
             sorc_staff_cur_score < 0.0
             or (weapon is not None and weapon._iMaxCharges > 0 and weapon._iCharges <= 0)
         )
+        has_healthy_inv_1h_rogue = (
+            p._pClass == HeroClass.ROGUE
+            and rogue_melee_shield
+            and any(
+                iid >= 0
+                and iid in items_by_id
+                and items_by_id[iid]._itype in {ItemType.SWORD, ItemType.MACE}
+                and not is_two_handed_weapon(items_by_id[iid])
+                and _meets_reqs(items_by_id[iid])
+                and (
+                    _is_known_safe(items_by_id[iid])
+                    or _is_usable_unid_gear(items_by_id[iid], None if (weapon is None or weapon_broken or weapon._itype == ItemType.BOW) else weapon)
+                )
+                and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iMaxDur <= 0 or items_by_id[iid]._iDurability > 1)
+                for iid in p.InvList
+            )
+        )
         best_backup: data_pb2.ItemData | None = None
         best_rank: tuple[int, float] = (-1, -1e9)
         best_score = -1e9
@@ -1830,7 +2218,14 @@ class EpsilonResourceManager:
             if cand._itype not in WEAPON_ITEM_TYPES:
                 continue
             if iid in self._equip_swap_cooldowns and not weapon_broken and not warrior_holding_staff and not weapon_cursed:
-                if not (
+                is_rogue_urgent_mode_cand = (
+                    p._pClass == HeroClass.ROGUE
+                    and (
+                        (cur_is_melee and not rogue_melee_shield and cand._itype == ItemType.BOW)
+                        or (cur_is_bow and rogue_melee_shield and cand._itype in {ItemType.SWORD, ItemType.MACE} and not is_two_handed_weapon(cand))
+                    )
+                )
+                if not is_rogue_urgent_mode_cand and not (
                     p._pClass == HeroClass.SORCERER
                     and cand._itype == ItemType.STAFF
                     and (not sorc_holding_staff or sorc_staff_needs_alt)
@@ -1838,11 +2233,17 @@ class EpsilonResourceManager:
                     continue
             if p._pClass == HeroClass.WARRIOR and cand._itype in {ItemType.BOW, ItemType.STAFF}:
                 continue
-            if p._pClass == HeroClass.ROGUE and cand._itype != ItemType.BOW and (
-                not rogue_melee_shield
-                and weapon is not None
-                and not weapon_broken
-                and weapon._itype == ItemType.BOW
+            if p._pClass == HeroClass.ROGUE and rogue_melee_shield and (
+                cand._itype == ItemType.STAFF
+                or (
+                    (cand._itype == ItemType.BOW or is_two_handed_weapon(cand))
+                    and (not weapon_broken or has_healthy_inv_1h_rogue)
+                )
+            ):
+                continue
+            if p._pClass == HeroClass.ROGUE and not rogue_melee_shield and cand._itype != ItemType.BOW and (
+                (weapon is not None and not weapon_broken and weapon._itype == ItemType.BOW)
+                or (cur_is_melee and has_usable_bow_rogue)
             ):
                 continue
             if p._pClass == HeroClass.SORCERER and cand._itype in {ItemType.BOW, ItemType.AXE}:
@@ -1912,6 +2313,9 @@ class EpsilonResourceManager:
                 if target_monster is not None
                 else 99
             )
+            is_shield_melee_hero = (p._pClass == HeroClass.WARRIOR) or (
+                p._pClass == HeroClass.ROGUE and rogue_melee_shield
+            )
             type_mismatch_swap = (
                 self._weapon_swap_cooldown == 0
                 and p._pClass != HeroClass.SORCERER
@@ -1923,13 +2327,13 @@ class EpsilonResourceManager:
                 and _is_known_safe(best_backup)
                 and (
                     (
-                        p._pClass == HeroClass.WARRIOR
+                        is_shield_melee_hero
                         and bool(target_monster.unique)
                         and best_score > cur_score * 1.45
                         and (not in_combat or (adj_enemies_now == 0 and hp_pct_now >= 0.70))
                     )
                     or (
-                        p._pClass == HeroClass.WARRIOR
+                        is_shield_melee_hero
                         and not bool(target_monster.unique)
                         and target_dist <= 4
                         and non_weak_close == 0
@@ -1941,12 +2345,25 @@ class EpsilonResourceManager:
                             and int(best_backup._iMaxDam) <= 6
                             and int(best_backup._iPLDam) <= 0
                         )
-                        and best_score > cur_score * 1.40
+                        and not (
+                            int(weapon._iMaxDam) >= 6
+                            and int(best_backup._iMaxDam) <= 5
+                            and int(best_backup._iPLDam) <= 0
+                        )
+                        and not (
+                            int(weapon._iMaxDam) >= 8
+                            and best_backup._itype == ItemType.MACE
+                            and int(best_backup._iMinDam) <= 1
+                            and int(best_backup._iMaxDam) <= 6
+                            and int(best_backup._iPLDam) <= 0
+                        )
+                        and (p._pClass != HeroClass.ROGUE or target_dist >= 3)
+                        and best_score > cur_score * (1.60 if p._pClass == HeroClass.ROGUE else 1.40)
                         and adj_enemies_now == 0
                         and hp_pct_now >= 0.45
                     )
                     or (
-                        p._pClass != HeroClass.WARRIOR
+                        not is_shield_melee_hero
                         and best_score > cur_score * 1.45
                         and (not in_combat or (adj_enemies_now == 0 and hp_pct_now >= 0.70))
                     )
@@ -2038,24 +2455,37 @@ class EpsilonResourceManager:
                 and cand_healthy
                 and (
                     (
-                        p._pClass == HeroClass.WARRIOR
+                        is_shield_melee_hero
                         and weapon is not None
                         and not weapon_broken
                         and _weapon_score(best_backup, use_target_mult=False)
                         > _weapon_score(weapon, use_target_mult=False) + min_upg_delta
                     )
                     or (
-                        (p._pClass != HeroClass.WARRIOR or weapon is None or weapon_broken)
+                        (not is_shield_melee_hero or weapon is None or weapon_broken)
                         and best_score > cur_score + min_upg_delta
                     )
                 )
             )
-            if (needs_swap and swap_improves_dur and not sorc_keep_charged_staff) or type_mismatch_swap or sorc_staff_swap or heal_staff_in_combat_swap or is_regular_upgrade:
+            rogue_mode_switch_swap = (
+                p._pClass == HeroClass.ROGUE
+                and weapon is not None
+                and not weapon_broken
+                and adj_enemies_now == 0
+                and cand_healthy
+                and (
+                    (cur_is_melee and not rogue_melee_shield and best_backup._itype == ItemType.BOW and can_stow_shield)
+                    or (cur_is_bow and rogue_melee_shield and best_backup._itype in {ItemType.SWORD, ItemType.MACE} and not is_two_handed_weapon(best_backup))
+                )
+            )
+            if (needs_swap and swap_improves_dur and not sorc_keep_charged_staff) or type_mismatch_swap or sorc_staff_swap or heal_staff_in_combat_swap or is_regular_upgrade or rogue_mode_switch_swap:
+                if rogue_mode_switch_swap:
+                    self._rogue_mode_swap_cd = 100 if config.wait_while_busy else 40
                 if not needs_swap and not weapon_broken and not is_heal_staff_now:
                     cd_swap = (
-                        (60 if (p._pClass == HeroClass.WARRIOR and type_mismatch_swap) else 180)
+                        (60 if ((is_shield_melee_hero and type_mismatch_swap) or rogue_mode_switch_swap) else 180)
                         if config.wait_while_busy
-                        else (40 if (p._pClass == HeroClass.WARRIOR and type_mismatch_swap) else 60)
+                        else (40 if ((is_shield_melee_hero and type_mismatch_swap) or rogue_mode_switch_swap) else 60)
                     )
                 else:
                     cd_swap = 60
@@ -2066,7 +2496,11 @@ class EpsilonResourceManager:
                     and not warrior_holding_staff
                     and not weapon_cursed
                 ):
-                    self._weapon_swap_cooldown = 40 if config.wait_while_busy else 20
+                    self._weapon_swap_cooldown = (
+                        120
+                        if (p._pClass == HeroClass.ROGUE and type_mismatch_swap and config.wait_while_busy)
+                        else (40 if config.wait_while_busy else 20)
+                    )
                 self._queue_equip_swap(
                     frame,
                     best_backup.ID,
@@ -2088,21 +2522,48 @@ class EpsilonResourceManager:
             and items_by_id[p.InvBody[sl]]._iDurability <= 0
             for sl in (EquipSlot.HEAD, EquipSlot.BODY, EquipSlot.RIGHTHAND)
         )
-        if in_combat and not any_broken_def:
+        hp_pct_ms_eq = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
+        adj_ms_eq = sum(
+            1
+            for m in (active_monsters or [])
+            if max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 1
+        )
+        missing_shield_equip = (
+            p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}
+            and not is_two_handed_weapon(weapon)
+            and shield_it is None
+            and (adj_ms_eq == 0 or (adj_ms_eq <= 1 and hp_pct_ms_eq >= 0.45))
+            and any(
+                iid >= 0
+                and iid in items_by_id
+                and items_by_id[iid]._itype == ItemType.SHIELD
+                and _meets_reqs(items_by_id[iid])
+                and (_is_known_safe(items_by_id[iid]) or _is_usable_unid_gear(items_by_id[iid], None))
+                and (
+                    items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE
+                    or items_by_id[iid]._iMaxDur <= 0
+                    or items_by_id[iid]._iDurability > 0
+                )
+                for iid in p.InvList
+            )
+        )
+        if in_combat and not any_broken_def and not missing_shield_equip:
+            belt_heal_cnt = sum(
+                1
+                for v in p.SpdList
+                if v >= 0
+                and v in items_by_id
+                and items_by_id[v]._iMiscId in {
+                    ItemMiscId.IMISC_FULLREJUV,
+                    ItemMiscId.IMISC_REJUV,
+                    ItemMiscId.IMISC_FULLHEAL,
+                    ItemMiscId.IMISC_HEAL,
+                }
+            )
             if (
                 config.restock_belt_from_inventory
                 and p.HoldItem < 0
-                and not any(
-                    v >= 0
-                    and v in items_by_id
-                    and items_by_id[v]._iMiscId in {
-                        ItemMiscId.IMISC_FULLREJUV,
-                        ItemMiscId.IMISC_REJUV,
-                        ItemMiscId.IMISC_FULLHEAL,
-                        ItemMiscId.IMISC_HEAL,
-                    }
-                    for v in p.SpdList
-                )
+                and belt_heal_cnt < 2
                 and not any(
                     max(abs(int(m.x) - int(p._px)), abs(int(m.y) - int(p._py))) <= 1
                     for m in (active_monsters or [])
@@ -2163,7 +2624,9 @@ class EpsilonResourceManager:
                         other_fhr = max(other_fhr, 1)
             aname_f = ((it._iIName or "") + " " + (it._iName or "")).lower()
             it_fhr = 3 if "harmony" in aname_f else (2 if "stability" in aname_f else (1 if "balance" in aname_f else 0))
-            fhr_score = max(0, it_fhr - other_fhr) * (7.0 if p._pClass == HeroClass.WARRIOR else 4.0)
+            fhr_score = max(0, it_fhr - other_fhr) * (
+                7.0 if p._pClass == HeroClass.WARRIOR else (6.5 if p._pClass == HeroClass.ROGUE else 4.0)
+            )
             eff_fr = max(0, min(75 - other_fr, int(it._iPLFR)))
             eff_lr = max(0, min(75 - other_lr, int(it._iPLLR)))
             eff_mr = max(0, min(75 - other_mr, int(it._iPLMR)))
@@ -2180,12 +2643,12 @@ class EpsilonResourceManager:
             dex_weight = (
                 (1.8 if int(p._pDexterity) < 85 else 0.6)
                 if p._pClass == HeroClass.WARRIOR
-                else 0.45
+                else (1.1 if p._pClass == HeroClass.ROGUE else 0.45)
             )
             leech_bonus = (
                 10.0
                 if (
-                    p._pClass == HeroClass.WARRIOR
+                    p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}
                     and any(k in aname_f for k in ("blood", "leech", "sprits", "spirits", "undead crown"))
                 )
                 else 0.0
@@ -2278,7 +2741,7 @@ class EpsilonResourceManager:
                     and cur_it._iMaxDur > 0
                     and cur_it._iDurability <= 0
                 )
-                if in_combat and not cur_broken:
+                if in_combat and not cur_broken and not (ts == EquipSlot.RIGHTHAND and cur_it is None and missing_shield_equip):
                     continue
                 if cand_very_low_dur and not cur_broken:
                     continue
@@ -2343,7 +2806,7 @@ class EpsilonResourceManager:
                 or (
                     cand.ID not in self._equip_swap_cooldowns
                     and not cand_low_dur
-                    and (chosen_cur_low_dur or cand_score >= chosen_cur_score + 2.0)
+                    and (chosen_cur_low_dur or cand_score >= chosen_cur_score + (1.2 if p._pClass == HeroClass.ROGUE else 2.0))
                 )
             ):
                 priority = (2 if chosen_cur_broken else (1 if chosen_cur_low_dur else 0), cand_score - chosen_cur_score)
@@ -2519,7 +2982,9 @@ class EpsilonResourceManager:
                 ItemType.HELM: EquipSlot.HEAD,
             }
             best_backup_by_slot: dict[int, int] = {}
+            rogue_keep_shield_ids: set[int] = set()
             if not has_repair_skill and free_inv_slots >= 4 and fill_ratio_now < 0.85:
+                rogue_shield_cands: list[data_pb2.ItemData] = []
                 for iid in p.InvList:
                     if iid < 0 or iid not in items_by_id:
                         continue
@@ -2531,6 +2996,23 @@ class EpsilonResourceManager:
                     bslot = slot_map[bit._itype]
                     if bslot not in best_backup_by_slot or _armor_score(bit) > _armor_score(items_by_id[best_backup_by_slot[bslot]]):
                         best_backup_by_slot[bslot] = iid
+                    if p._pClass == HeroClass.ROGUE and bit._itype == ItemType.SHIELD:
+                        rogue_shield_cands.append(bit)
+                if p._pClass == HeroClass.ROGUE and rogue_shield_cands and fill_ratio_now < 0.80:
+                    rogue_shield_cands.sort(key=_armor_score, reverse=True)
+                    best_sh_ref = shield_it if (shield_it is not None and shield_it._itype == ItemType.SHIELD) else rogue_shield_cands[0]
+                    sh_low_dur = (
+                        best_sh_ref._iMaxDur != DUR_INDESTRUCTIBLE
+                        and best_sh_ref._iMaxDur > 0
+                        and (
+                            best_sh_ref._iDurability <= 10
+                            or (best_sh_ref._iDurability / float(best_sh_ref._iMaxDur)) <= 0.60
+                            or (frame.currlevel >= 2 and best_sh_ref._iMaxDur <= 18)
+                        )
+                    )
+                    if sh_low_dur:
+                        for s_keep in rogue_shield_cands[:2]:
+                            rogue_keep_shield_ids.add(s_keep.ID)
             seen_unid_slots: set[int] = set()
             seen_unid_acc: set[int] = set()
             for iid in p.InvList:
@@ -2573,7 +3055,7 @@ class EpsilonResourceManager:
                 if is_fast_block_shield(cand) and p._pClass in {HeroClass.ROGUE, HeroClass.WARRIOR}:
                     continue
                 slot = slot_map[cand._itype]
-                if best_backup_by_slot.get(slot) == iid:
+                if best_backup_by_slot.get(slot) == iid or iid in rogue_keep_shield_ids:
                     continue
                 eq_id = p.InvBody[slot] if slot < len(p.InvBody) else -1
                 eq_it = items_by_id.get(eq_id)
@@ -2619,6 +3101,15 @@ class EpsilonResourceManager:
                     if int(w_ev._iMagical) != ItemQuality.UNIQUE and is_two_handed_weapon(w_ev):
                         self._queue_drop_inv_item(frame, w_ev.ID)
                         return self.pending_actions.popleft()
+        elif p._pClass == HeroClass.ROGUE and fill_ratio_now >= 0.55:
+            for w_ev in inv_weapons:
+                if (
+                    int(w_ev._iMagical) != ItemQuality.UNIQUE
+                    and is_two_handed_weapon(w_ev)
+                    and w_ev._itype != ItemType.BOW
+                ):
+                    self._queue_drop_inv_item(frame, w_ev.ID)
+                    return self.pending_actions.popleft()
         if len(inv_weapons) > 2:
             inv_weapons.sort(key=lambda it: (1 if _is_healthy_dur(it) else 0, _weapon_score(it)), reverse=True)
             best_mace = next((it.ID for it in inv_weapons if it._itype == ItemType.MACE and _is_healthy_dur(it)), None)
@@ -2628,6 +3119,34 @@ class EpsilonResourceManager:
                 keep_ids.add(best_mace)
             if best_sword is not None:
                 keep_ids.add(best_sword)
+            if p._pClass == HeroClass.ROGUE:
+                rogue_inv_bows = [it for it in inv_weapons if it._itype == ItemType.BOW and _is_healthy_dur(it)]
+                rogue_inv_1h = [
+                    it for it in inv_weapons
+                    if it._itype in {ItemType.MACE, ItemType.SWORD}
+                    and not is_two_handed_weapon(it)
+                    and _is_healthy_dur(it)
+                ]
+                if rogue_inv_bows:
+                    keep_ids.add(rogue_inv_bows[0].ID)
+                best_bow_ref = weapon if (weapon is not None and not weapon_broken and weapon._itype == ItemType.BOW) else (rogue_inv_bows[0] if rogue_inv_bows else None)
+                bow_low_dur = (
+                    best_bow_ref is not None
+                    and best_bow_ref._iMaxDur != DUR_INDESTRUCTIBLE
+                    and best_bow_ref._iMaxDur > 0
+                    and (best_bow_ref._iDurability <= 12 or (best_bow_ref._iDurability / float(best_bow_ref._iMaxDur)) <= 0.45)
+                )
+                if bow_low_dur and fill_ratio_now < 0.80 and len(rogue_inv_bows) >= 2:
+                    keep_ids.add(rogue_inv_bows[1].ID)
+                best_1h_ref = weapon if (weapon is not None and not weapon_broken and weapon._itype in {ItemType.MACE, ItemType.SWORD} and not is_two_handed_weapon(weapon)) else (rogue_inv_1h[0] if rogue_inv_1h else None)
+                melee_low_dur = (
+                    best_1h_ref is not None
+                    and best_1h_ref._iMaxDur != DUR_INDESTRUCTIBLE
+                    and best_1h_ref._iMaxDur > 0
+                    and (best_1h_ref._iDurability <= 8 or (best_1h_ref._iDurability / float(best_1h_ref._iMaxDur)) <= 0.40)
+                )
+                if melee_low_dur and fill_ratio_now < 0.80 and len(rogue_inv_1h) >= 2:
+                    keep_ids.add(rogue_inv_1h[1].ID)
             if p._pClass == HeroClass.SORCERER:
                 kept_staff_spells: set[int] = set()
                 for st_it in inv_weapons:

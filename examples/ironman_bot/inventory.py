@@ -180,9 +180,7 @@ class KnapsackManager:
         )
 
         # Prioritize Book of Healing immediately so Warrior/Rogue unlock Healing spell by L2-L3
-        warrior_knows_healing = p._pClass == HeroClass.WARRIOR and bool(
-            int(p._pMemSpells) & (1 << (SpellID.HEALING - 1))
-        )
+        knows_healing = bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
         for iid in p.InvList:
             if iid < 0 or iid not in items_by_id:
                 continue
@@ -190,7 +188,7 @@ class KnapsackManager:
             if (
                 it._iMiscId == ItemMiscId.IMISC_BOOK
                 and int(it._iSpell) == SpellID.HEALING
-                and not warrior_knows_healing
+                and not knows_healing
                 and it._iMinMag > p._pMagic
                 and (it._iMinMag - p._pMagic) <= 12
                 and can_mag
@@ -221,7 +219,15 @@ class KnapsackManager:
                 continue
             str_gap = it._iMinStr - p._pStrength
             if str_gap > 0 and can_str:
-                if str_gap <= 15:
+                if p._pClass == HeroClass.ROGUE and p._pBaseDex < 65:
+                    if (
+                        it._iMinStr <= 35
+                        and str_gap <= 8
+                        and it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR, ItemType.HELM, ItemType.SHIELD, ItemType.MACE, ItemType.SWORD, ItemType.BOW}
+                        and not (it._itype in {ItemType.MACE, ItemType.SWORD} and is_two_handed_weapon(it))
+                    ):
+                        return cmd_increase_stat(StatCommand.ADDSTR)
+                elif str_gap <= 15:
                     return cmd_increase_stat(StatCommand.ADDSTR)
                 if (
                     p._pClass == HeroClass.SORCERER
@@ -233,20 +239,32 @@ class KnapsackManager:
                     return cmd_increase_stat(StatCommand.ADDSTR)
                 if (
                     p._pClass == HeroClass.ROGUE
-                    and p._pBaseDex >= 55
+                    and p._pBaseDex >= 65
                     and it._iMinStr <= 55
                     and str_gap <= 20
-                    and it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR, ItemType.HELM, ItemType.BOW}
+                    and it._itype in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR, ItemType.HELM, ItemType.SHIELD, ItemType.MACE, ItemType.SWORD, ItemType.BOW}
+                    and not (it._itype in {ItemType.MACE, ItemType.SWORD} and is_two_handed_weapon(it))
                 ):
                     return cmd_increase_stat(StatCommand.ADDSTR)
             if it._iMinDex > p._pDexterity and (it._iMinDex - p._pDexterity) <= 15 and can_dex:
                 return cmd_increase_stat(StatCommand.ADDDEX)
+            if (
+                it._iMiscId == ItemMiscId.IMISC_BOOK
+                and int(it._iSpell) == SpellID.HEALING
+                and not knows_healing
+                and can_mag
+                and it._iMinMag > p._pMagic
+                and (it._iMinMag - p._pMagic) <= (6 if early_str_dex_only else 12)
+            ):
+                return cmd_increase_stat(StatCommand.ADDMAG)
             if (not early_str_dex_only) and it._iMinMag > p._pMagic and can_mag:
                 is_book = it._iMiscId == ItemMiscId.IMISC_BOOK
                 if is_book:
                     if p._pClass == HeroClass.SORCERER and (it._iMinMag - p._pMagic) <= 15:
                         return cmd_increase_stat(StatCommand.ADDMAG)
-                    if int(it._iSpell) == SpellID.HEALING and not warrior_knows_healing and (it._iMinMag - p._pMagic) <= 12:
+                    if int(it._iSpell) == SpellID.MANA_SHIELD and p._pClass == HeroClass.ROGUE and (it._iMinMag - p._pMagic) <= 10:
+                        return cmd_increase_stat(StatCommand.ADDMAG)
+                    if int(it._iSpell) == SpellID.HEALING and not knows_healing and (it._iMinMag - p._pMagic) <= 12:
                         return cmd_increase_stat(StatCommand.ADDMAG)
                 elif (it._iMinMag - p._pMagic) <= 15:
                     return cmd_increase_stat(StatCommand.ADDMAG)
@@ -277,30 +295,35 @@ class KnapsackManager:
                     None,
                 )
         elif p._pClass == HeroClass.ROGUE:
-            # Floors 1-2: strictly DEX & STR to maximize bow To-Hit/damage/stunlock before base STR
+            # DEX 45 first for block/hit, then STR 26 breakpoint for Composite/Long Bow, Small Shield, Ring Mail, Morning Star
             if early_str_dex_only:
-                if p._pBaseDex < 40 and can_dex:
+                if p._pBaseDex < 45 and can_dex:
                     stat = StatCommand.ADDDEX
-                elif p._pBaseStr < 25 and can_str:
-                    stat = StatCommand.ADDSTR
-                elif p._pBaseDex < 50 and can_dex:
-                    stat = StatCommand.ADDDEX
-                elif p._pBaseStr < 35 and can_str:
+                elif p._pBaseStr < 26 and can_str:
                     stat = StatCommand.ADDSTR
                 elif can_dex:
                     stat = StatCommand.ADDDEX
                 else:
                     stat = StatCommand.ADDSTR if can_str else None
-            # Maximize DEX (To-Hit + Bow damage for stunlock + Block%) and unlock bow/armor STR reqs; save VIT for later
-            elif p._pBaseStr < 30 and can_str:
+            elif p._pBaseDex < 45 and can_dex:
+                stat = StatCommand.ADDDEX
+            elif p._pBaseStr < 26 and can_str:
                 stat = StatCommand.ADDSTR
             elif p._pBaseDex < 65 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pBaseStr < 45 and can_str:
+            elif p._pBaseVit < 30 and can_vit:
+                stat = StatCommand.ADDVIT
+            elif p._pBaseStr < 30 and can_str:
                 stat = StatCommand.ADDSTR
             elif p._pBaseDex < 85 and can_dex:
                 stat = StatCommand.ADDDEX
-            elif p._pLevel >= 25 and p._pBaseVit < 45 and can_vit:
+            elif p._pBaseVit < 45 and can_vit:
+                stat = StatCommand.ADDVIT
+            elif p._pBaseStr < 50 and can_str:
+                stat = StatCommand.ADDSTR
+            elif p._pBaseDex < 105 and can_dex:
+                stat = StatCommand.ADDDEX
+            elif p._pBaseVit < 65 and can_vit:
                 stat = StatCommand.ADDVIT
             elif can_dex:
                 stat = StatCommand.ADDDEX
@@ -583,6 +606,61 @@ class KnapsackManager:
             and int(items_by_id[iid]._iSpell) == SpellID.HEALING
             for iid in p.InvList
         )
+        rogue_has_1h_melee = any(
+            iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._itype in {ItemType.SWORD, ItemType.MACE}
+            and not is_two_handed_weapon(items_by_id[iid])
+            and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iMaxDur <= 0 or items_by_id[iid]._iDurability > 1)
+            for iid in list(p.InvBody) + list(p.InvList)
+        )
+        rogue_has_any_shield = any(
+            iid >= 0
+            and iid in items_by_id
+            and items_by_id[iid]._itype == ItemType.SHIELD
+            and (items_by_id[iid]._iMaxDur == DUR_INDESTRUCTIBLE or items_by_id[iid]._iMaxDur <= 0 or items_by_id[iid]._iDurability > 1)
+            for iid in list(p.InvBody) + list(p.InvList)
+        )
+
+        def _rogue_inv_healthy(it_c: data_pb2.ItemData) -> bool:
+            return it_c._iMaxDur == DUR_INDESTRUCTIBLE or it_c._iMaxDur <= 0 or it_c._iDurability > 1
+
+        def _rogue_is_low_dur(it_c: data_pb2.ItemData, *, abs_thr: int, pct_thr: float) -> bool:
+            if it_c._iMaxDur == DUR_INDESTRUCTIBLE or it_c._iMaxDur <= 0:
+                return False
+            return it_c._iDurability <= abs_thr or (it_c._iDurability / float(it_c._iMaxDur)) <= pct_thr
+
+        rogue_held_items = [
+            items_by_id[iid]
+            for iid in list(p.InvBody) + list(p.InvList)
+            if iid >= 0 and iid in items_by_id and _rogue_inv_healthy(items_by_id[iid])
+        ]
+        rogue_bows = [it_r for it_r in rogue_held_items if it_r._itype == ItemType.BOW]
+        rogue_maces = [it_r for it_r in rogue_held_items if it_r._itype == ItemType.MACE and not is_two_handed_weapon(it_r)]
+        rogue_swords = [it_r for it_r in rogue_held_items if it_r._itype == ItemType.SWORD and not is_two_handed_weapon(it_r)]
+        rogue_shields = [it_r for it_r in rogue_held_items if it_r._itype == ItemType.SHIELD]
+        best_bow_avg = max((infer_ground_weapon_avg(it_r) for it_r in rogue_bows), default=0.0)
+        best_mace_avg = max((infer_ground_weapon_avg(it_r) for it_r in rogue_maces), default=0.0)
+        best_sword_avg = max((infer_ground_weapon_avg(it_r) for it_r in rogue_swords), default=0.0)
+        best_shield_ac_held = max((infer_ground_ac(it_r) for it_r in rogue_shields), default=0)
+        best_bow_item = max(rogue_bows, key=infer_ground_weapon_avg, default=None)
+        best_1h_item = max(rogue_maces + rogue_swords, key=infer_ground_weapon_avg, default=None)
+        best_shield_item = max(rogue_shields, key=infer_ground_ac, default=None)
+        bow_needs_spare = len(rogue_bows) < 2 and (
+            not rogue_bows
+            or (best_bow_item is not None and _rogue_is_low_dur(best_bow_item, abs_thr=12, pct_thr=0.45))
+            or (frame.currlevel >= 4 and fill_ratio < 0.68)
+        )
+        melee_needs_spare = (len(rogue_maces) + len(rogue_swords) < 3) and (
+            best_1h_item is not None and _rogue_is_low_dur(best_1h_item, abs_thr=8, pct_thr=0.40)
+        )
+        shield_needs_spare = len(rogue_shields) < 2 and (
+            best_shield_item is not None
+            and (
+                _rogue_is_low_dur(best_shield_item, abs_thr=10, pct_thr=0.60)
+                or (frame.currlevel >= 2 and 0 < best_shield_item._iMaxDur <= 18 and fill_ratio < 0.78)
+            )
+        )
 
         fit_cache: dict[tuple[int, int], bool] = {}
         best: tuple[float, int, tuple[int, int]] | None = None
@@ -716,9 +794,11 @@ class KnapsackManager:
                         and not any(int(st._iSpell) == int(it._iSpell) for st in held_staff_items if int(it._iSpell) > 0)
                     ):
                         continue
-                if p._pClass == HeroClass.ROGUE and it._itype != ItemType.BOW and not (
-                    has_fast_block_shield and it._itype in {ItemType.SWORD, ItemType.MACE} and backup_weapon_count < 2
-                ):
+                if p._pClass == HeroClass.ROGUE and not (
+                    it._itype in {ItemType.SWORD, ItemType.MACE}
+                    and not is_two_handed_weapon(it)
+                    and int(it._iMinStr) <= p._pStrength + 20
+                ) and it._itype != ItemType.BOW:
                     if not (
                         it._itype == ItemType.STAFF
                         and (
@@ -758,39 +838,54 @@ class KnapsackManager:
                             continue
                     else:
                         continue
+                elif p._pClass == HeroClass.ROGUE:
+                    cand_raw_avg = infer_ground_weapon_avg(it)
+                    if it._itype == ItemType.BOW:
+                        if not rogue_bows:
+                            score = 94.0
+                        elif cand_raw_avg >= best_bow_avg + 0.4:
+                            score = 93.0
+                        elif it._iMagical > 0 and cand_raw_avg >= best_bow_avg - 0.5 and fill_ratio < 0.78:
+                            score = 84.0
+                        elif bow_needs_spare and fill_ratio < 0.74 and cand_raw_avg >= max(2.5, best_bow_avg * 0.70):
+                            score = 79.0
+                        else:
+                            continue
+                    else:
+                        if it._itype == ItemType.SWORD and int(it._iMaxDam) <= 4 and int(it._iMagical) == ItemQuality.NORMAL:
+                            continue
+                        subtype_held = rogue_maces if it._itype == ItemType.MACE else rogue_swords
+                        subtype_best = best_mace_avg if it._itype == ItemType.MACE else best_sword_avg
+                        if not rogue_has_1h_melee:
+                            score = 91.0
+                        elif not subtype_held and fill_ratio < 0.78 and cand_raw_avg >= 3.0:
+                            score = 87.0
+                        elif cand_raw_avg >= subtype_best + 0.5:
+                            score = 88.0
+                        elif it._iMagical > 0 and cand_raw_avg >= subtype_best - 0.5 and fill_ratio < 0.68:
+                            score = 76.0
+                        elif melee_needs_spare and fill_ratio < 0.74 and cand_raw_avg >= 3.5:
+                            score = 78.0
+                        else:
+                            continue
                 else:
                     cand_eff = infer_ground_weapon_avg(it) * _cathedral_mult(int(it._itype))
-                    is_rogue_bow = p._pClass == HeroClass.ROGUE and it._itype == ItemType.BOW
                     if backup_weapon_count == 0:
                         score = 90.0
                     elif cand_eff >= eq_weapon_eff + 0.45:
-                        score = 92.0 if is_rogue_bow else 85.0
+                        score = 85.0
                     elif p._pClass == HeroClass.WARRIOR and backup_weapon_count >= 2:
                         if it._iMagical > 0 and fill_ratio < 0.60 and cand_eff >= eq_weapon_eff - 0.5:
                             score = 72.0
                         else:
                             continue
-                    elif (
-                        it._iMagical > 0
-                        and (
-                            (not is_rogue_bow and fill_ratio < 0.65 and cand_eff >= eq_weapon_eff - 1.0)
-                            or (is_rogue_bow and fill_ratio < 0.90 and cand_eff >= eq_weapon_eff)
-                        )
-                    ):
-                        score = 82.0 if is_rogue_bow else 72.0
+                    elif it._iMagical > 0 and fill_ratio < 0.65 and cand_eff >= eq_weapon_eff - 1.0:
+                        score = 72.0
                     else:
                         continue
             elif it._itype == ItemType.SHIELD and free_inv and (
-                (not is_two_handed and p._pClass != HeroClass.ROGUE)
-                or (
-                    p._pClass == HeroClass.ROGUE
-                    and not has_fast_block_shield
-                    and (
-                        bool(int(it._iFlags) & 0x00008000)
-                        or "blocking" in ((it._iIName or "") + " " + lname).lower()
-                        or "stormshield" in ((it._iIName or "") + " " + lname).lower()
-                    )
-                )
+                not is_two_handed
+                or p._pClass == HeroClass.ROGUE
             ):
                 max_str_reach = p._pStrength + (30 if p._pClass == HeroClass.SORCERER else (20 if p._pClass == HeroClass.ROGUE else 35))
                 if int(it._iMinStr) > max_str_reach:
@@ -801,7 +896,20 @@ class KnapsackManager:
                     or "blocking" in ((it._iIName or "") + " " + lname).lower()
                     or "stormshield" in ((it._iIName or "") + " " + lname).lower()
                 )
-                if shield_needed or (p._pClass == HeroClass.ROGUE and is_fb_ground):
+                if p._pClass == HeroClass.ROGUE:
+                    if not rogue_has_any_shield:
+                        score = 93.0
+                    elif is_fb_ground and not has_fast_block_shield:
+                        score = 89.0
+                    elif cand_ac > best_shield_ac_held:
+                        score = 84.0
+                    elif shield_needs_spare and fill_ratio < 0.74 and cand_ac >= max(3, best_shield_ac_held - 4):
+                        score = 80.0
+                    elif it._iMagical > 0 and cand_ac >= best_shield_ac_held and fill_ratio < 0.72:
+                        score = 70.0
+                    else:
+                        continue
+                elif shield_needed:
                     score = 86.0
                 elif shield_backup_needed and not has_inv_shield_backup:
                     score = 81.0

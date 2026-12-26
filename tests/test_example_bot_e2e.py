@@ -3571,5 +3571,1037 @@ def test_warrior_v14_no_burst_kite_dex_gear_empty_belt_restock_and_book_drop() -
     assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == ring_dex.ID for a in dx_acts)
 
 
+def test_rogue_v2_shield_melee_equip_pickup_no_burst_kite_and_mana_shield() -> None:
+    """Rogue v2 picks up normal Shield/1H, swaps Short Bow -> 1H + Shield, disables L5+ burst_kite with Shield, and refreshes Mana Shield."""
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Rogue picks up a ground Buckler (even without Fast Block) and Short Sword
+    km = KnapsackManager()
+    mapper_p = FogOfWarMapper()
+    f_pk = _make_bot_frame(currlevel=1, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    for x in range(8, 15):
+        for y in range(8, 15):
+            f_pk.dPiece.add(x=x, y=y, solid=False, type=1)
+    bow0 = data_pb2.ItemData(ID=1, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    buckler = data_pb2.ItemData(ID=2, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iMinStr=10, _iDurability=16, _iMaxDur=16, _iIdentified=True, _ix=11, _iy=10)
+    sword = data_pb2.ItemData(ID=3, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iMinStr=18, _iDurability=24, _iMaxDur=24, _iIdentified=True, _ix=12, _iy=10)
+    f_pk.itemData.extend([bow0, buckler, sword])
+    f_pk.playerData[0].InvBody[EquipSlot.LEFTHAND] = bow0.ID
+    f_pk.groundItemID.extend([buckler.ID, sword.ID])
+    mem_p = mapper_p.update(f_pk)
+    cmd_pk_sh = km.maybe_pickup_loot(f_pk, mapper_p, mem_p, cfg)
+    assert cmd_pk_sh is not None and cmd_pk_sh.WhichOneof("command") == "getItem"
+    assert cmd_pk_sh.getItem.ID == buckler.ID
+
+    f_pk.groundItemID.remove(buckler.ID)
+    f_pk.playerData[0].InvList[0] = buckler.ID
+    cmd_pk_sw = km.maybe_pickup_loot(f_pk, mapper_p, mem_p, cfg)
+    assert cmd_pk_sw is not None and cmd_pk_sw.WhichOneof("command") in {"move", "getItem"}
+    assert km.last_target_item_id == sword.ID
+
+    # 2. Rogue at L3 (DEX 55, Small Shield AC 6) swaps Short Bow -> 1H + Shield
+    rm_eq = EpsilonResourceManager()
+    f_eq = _make_bot_frame(currlevel=3, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p_eq = f_eq.playerData[0]
+    p_eq._pLevel = 3
+    p_eq._pStrength = 25
+    p_eq._pDexterity = 55
+    f_eq.itemData.extend([
+        data_pb2.ItemData(ID=11, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=30, _iMaxDur=30, _iIdentified=True),
+        data_pb2.ItemData(ID=12, _itype=ItemType.SHIELD, _iName="Small Shield", _iAC=6, _iMinStr=20, _iDurability=24, _iMaxDur=24, _iIdentified=True),
+        data_pb2.ItemData(ID=13, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iMinStr=18, _iDurability=24, _iMaxDur=24, _iIdentified=True),
+    ])
+    p_eq.InvBody[EquipSlot.LEFTHAND] = 11
+    p_eq.InvList[0] = 12
+    p_eq.InvList[1] = 13
+    p_eq.InvGrid[0] = 13
+    p_eq.InvGrid[1] = 14
+    cmd_sw = rm_eq.maybe_maintain_equipment(f_eq, cfg, in_combat=False)
+    assert cmd_sw is not None
+    sw_acts = [cmd_sw, *rm_eq.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == 13 for a in sw_acts)
+    assert any(a.WhichOneof("command") == "putCursorItem" and a.putCursorItem.target == EquipSlot.LEFTHAND for a in sw_acts)
+
+    rm_eq.pending_actions.clear()
+    p_eq.InvBody[EquipSlot.LEFTHAND] = 13
+    p_eq.InvList[1] = 11
+    cmd_sh = rm_eq.maybe_maintain_equipment(f_eq, cfg, in_combat=False)
+    assert cmd_sh is not None
+    sh_acts = [cmd_sh, *rm_eq.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == 12 for a in sh_acts)
+    assert any(a.WhichOneof("command") == "putCursorItem" and a.putCursorItem.target == EquipSlot.RIGHTHAND for a in sh_acts)
+
+    # 3. Shield Rogue on L5+ does NOT trigger burst_kite (keeps shield block active instead of PM_WALK)
+    mapper_bk = FogOfWarMapper()
+    combat_bk = TacticalCombatController()
+    f_bk = _make_bot_frame(currlevel=5, px=10, py=10, hp=25, max_hp=70, hero_class=HeroClass.ROGUE)
+    for x in range(6, 16):
+        for y in range(6, 16):
+            f_bk.dPiece.add(x=x, y=y, solid=False, type=1)
+    f_bk.itemData.extend([
+        data_pb2.ItemData(ID=21, _itype=ItemType.SWORD, _iName="Broad Sword", _iMinDam=4, _iMaxDam=12, _iDurability=40, _iMaxDur=40, _iIdentified=True),
+        data_pb2.ItemData(ID=22, _itype=ItemType.SHIELD, _iName="Large Shield", _iAC=8, _iDurability=32, _iMaxDur=32, _iIdentified=True),
+    ])
+    f_bk.playerData[0].InvBody[EquipSlot.LEFTHAND] = 21
+    f_bk.playerData[0].InvBody[EquipSlot.RIGHTHAND] = 22
+    f_bk.monsterData.add(index=1, name="Stone Clan", x=11, y=10)
+    f_bk.monsterData.add(index=2, name="Stone Clan Archer", x=14, y=10)
+    f_bk.monsterData.add(index=3, name="Stone Clan Archer", x=14, y=11)
+    mem_bk = mapper_bk.update(f_bk)
+    mem_bk.visited_tiles.update({(9, 10), (8, 10), (10, 10)})
+    combat_bk._archer_los_break_cd = 20  # isolate burst_kite gate
+    cmd_bk = combat_bk.decide_combat(f_bk, mapper_bk, mem_bk, cfg)
+    assert cmd_bk is not None and cmd_bk.WhichOneof("command") == "attackMonster"
+
+    # 4. Rogue refreshes Mana Shield when memorized and inactive
+    rm = EpsilonResourceManager()
+    f_ms = _make_bot_frame(currlevel=4, px=10, py=10, hp=60, max_hp=65, hero_class=HeroClass.ROGUE)
+    p_ms = f_ms.playerData[0]
+    p_ms._pMemSpells = 1 << (SpellID.MANA_SHIELD - 1)
+    p_ms.pManaShield = False
+    p_ms._pMana = display_to_raw_hp(30)
+    p_ms._pMaxMana = display_to_raw_hp(35)
+    cmd_ms1 = rm.maybe_maintain_equipment(f_ms, cfg, in_combat=False)
+    assert cmd_ms1 is not None and cmd_ms1.WhichOneof("command") == "setSpell"
+    assert cmd_ms1.setSpell.spellID == SpellID.MANA_SHIELD
+    p_ms._pRSpell = SpellID.MANA_SHIELD
+    p_ms._pRsplType = SpellType.SPELL
+    cmd_ms2 = rm.maybe_maintain_equipment(f_ms, cfg, in_combat=False)
+    assert cmd_ms2 is not None and cmd_ms2.WhichOneof("command") == "castXY"
+
+
+def test_rogue_v3_unid_1h_shield_equip_and_dex_first_curve() -> None:
+    """Rogue v3 equips a Buckler in combat with an unID 1H Mace already equipped (no Bow swap-back) and prioritizes DEX over 40-STR armor."""
+    from dait.constants import StatCommand
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. UnID magic Mace equipped + Buckler & Short Bow in InvList, in_combat=True with adj==0 -> equips Buckler, never swaps to Bow
+    rm = EpsilonResourceManager()
+    f = _make_bot_frame(currlevel=1, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p = f.playerData[0]
+    p._pStrength = 20
+    p._pDexterity = 30
+    unid_mace = data_pb2.ItemData(
+        ID=127, _itype=ItemType.MACE, _iName="Mace", _iMagical=ItemQuality.MAGIC,
+        _iIdentified=False, _iMinDam=1, _iMaxDam=8, _iDurability=27, _iMaxDur=32,
+    )
+    buckler = data_pb2.ItemData(
+        ID=122, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=5,
+        _iMinStr=0, _iDurability=16, _iMaxDur=16, _iIdentified=True,
+    )
+    bow = data_pb2.ItemData(
+        ID=101, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4,
+        _iDurability=30, _iMaxDur=30, _iIdentified=True,
+    )
+    f.itemData.extend([unid_mace, buckler, bow])
+    p.InvBody[EquipSlot.LEFTHAND] = unid_mace.ID
+    p.InvList[0] = buckler.ID
+    p.InvList[1] = bow.ID
+    p.InvGrid[0] = buckler.ID + 1
+    p.InvGrid[1] = bow.ID + 1
+    f.monsterData.add(index=1, name="Skeleton", x=14, y=10)
+    cmd = rm.maybe_maintain_equipment(f, cfg, in_combat=True, active_monsters=list(f.monsterData))
+    assert cmd is not None
+    acts = [cmd, *rm.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == buckler.ID for a in acts)
+    assert any(a.WhichOneof("command") == "putCursorItem" and a.putCursorItem.target == EquipSlot.RIGHTHAND for a in acts)
+    assert not any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == bow.ID for a in acts)
+
+    # 2. Rogue at L3 with DEX=40, STR=20 and 40-STR armor in InvList picks ADDDEX instead of ADDSTR
+    km = KnapsackManager()
+    f_st = _make_bot_frame(currlevel=3, px=10, py=10, hp=50, max_hp=50, hero_class=HeroClass.ROGUE)
+    p_st = f_st.playerData[0]
+    p_st._pBaseStr = 20
+    p_st._pStrength = 20
+    p_st._pBaseDex = 40
+    p_st._pDexterity = 40
+    p_st._pStatPts = 5
+    plate = data_pb2.ItemData(
+        ID=200, _itype=ItemType.HEAVY_ARMOR, _iName="Plate Mail", _iAC=45, _iMinStr=40, _iIdentified=True,
+    )
+    f_st.itemData.append(plate)
+    p_st.InvList[0] = plate.ID
+    cmd_st = km.maybe_allocate_stat(f_st)
+    assert cmd_st is not None and cmd_st.WhichOneof("command") == "increaseStat"
+    assert cmd_st.increaseStat.stat == StatCommand.ADDDEX
+
+
+def test_rogue_v4_hybrid_bow_shield_switching_and_spares() -> None:
+    """Rogue v4 prefers Bow on L1, keeps Bow without evicting, switches tactically vs Black Death/Shaman/Archers, loots spare Bow when low dur, and restocks belt in combat when <2 heals."""
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. L1 Bow preference with Hunter's Bow + Buckler + Short Sword, and never evicts best Bow even at high fill
+    rm1 = EpsilonResourceManager()
+    f1 = _make_bot_frame(currlevel=1, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p1 = f1.playerData[0]
+    p1._pStrength = 20
+    p1._pDexterity = 30
+    p1.InvGrid[:] = [1] * 40
+    for _gc in (0, 1, 10, 11):
+        p1.InvGrid[_gc] = -1
+    hbow = data_pb2.ItemData(ID=301, _itype=ItemType.BOW, _iName="Hunter's Bow", _iMinDam=2, _iMaxDam=5, _iDurability=35, _iMaxDur=35, _iIdentified=True)
+    buckler = data_pb2.ItemData(ID=302, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iMinStr=0, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    ssword = data_pb2.ItemData(ID=303, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iMinStr=18, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    f1.itemData.extend([hbow, buckler, ssword])
+    p1.InvBody[EquipSlot.LEFTHAND] = ssword.ID
+    p1.InvBody[EquipSlot.RIGHTHAND] = buckler.ID
+    p1.InvList[0] = hbow.ID
+    cmd1 = rm1.maybe_maintain_equipment(f1, cfg, in_combat=False)
+    assert cmd1 is not None
+    acts1 = [cmd1, *rm1.pending_actions]
+    assert not any(a.WhichOneof("command") == "dropCursorItem" for a in acts1)
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == hbow.ID for a in acts1)
+
+    # 2. Tactical switch Shield+1H -> Bow vs Black Death and vs Fallen Shaman (with grid space for Shield)
+    for mob_name in ("Black Death", "Fallen Shaman"):
+        rm_bd = EpsilonResourceManager()
+        f_bd = _make_bot_frame(currlevel=3, px=10, py=10, hp=60, max_hp=60, hero_class=HeroClass.ROGUE)
+        p_bd = f_bd.playerData[0]
+        p_bd._pLevel = 5
+        p_bd._pStrength = 25
+        p_bd._pDexterity = 55
+        p_bd.InvGrid[:] = [-1] * 40
+        bow_bd = data_pb2.ItemData(ID=311, _itype=ItemType.BOW, _iName="Hunter's Bow", _iMinDam=2, _iMaxDam=5, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+        sh_bd = data_pb2.ItemData(ID=312, _itype=ItemType.SHIELD, _iName="Small Shield", _iAC=6, _iMinStr=20, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+        mace_bd = data_pb2.ItemData(ID=313, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iMinStr=16, _iDurability=32, _iMaxDur=32, _iIdentified=True)
+        f_bd.itemData.extend([bow_bd, sh_bd, mace_bd])
+        p_bd.InvBody[EquipSlot.LEFTHAND] = mace_bd.ID
+        p_bd.InvBody[EquipSlot.RIGHTHAND] = sh_bd.ID
+        p_bd.InvList[0] = bow_bd.ID
+        p_bd.InvGrid[0] = bow_bd.ID + 1
+        f_bd.monsterData.add(index=1, name=mob_name, x=14, y=10)
+        cmd_bd = rm_bd.maybe_maintain_equipment(f_bd, cfg, in_combat=True, active_monsters=list(f_bd.monsterData))
+        assert cmd_bd is not None
+        acts_bd = [cmd_bd, *rm_bd.pending_actions]
+        assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == bow_bd.ID for a in acts_bd)
+
+    # 3. Tactical switch Bow -> Shield+1H vs 2 Skeleton Archers at L3 (DEX 55)
+    rm_ar = EpsilonResourceManager()
+    f_ar = _make_bot_frame(currlevel=3, px=10, py=10, hp=60, max_hp=60, hero_class=HeroClass.ROGUE)
+    p_ar = f_ar.playerData[0]
+    p_ar._pLevel = 5
+    p_ar._pStrength = 25
+    p_ar._pDexterity = 55
+    p_ar.InvGrid[:] = [-1] * 40
+    lbow_ar = data_pb2.ItemData(ID=321, _itype=ItemType.BOW, _iName="Long Bow", _iMinDam=5, _iMaxDam=12, _iDurability=35, _iMaxDur=35, _iIdentified=True)
+    sh_ar = data_pb2.ItemData(ID=322, _itype=ItemType.SHIELD, _iName="Small Shield", _iAC=6, _iMinStr=20, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    mace_ar = data_pb2.ItemData(ID=323, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iMinStr=16, _iDurability=32, _iMaxDur=32, _iIdentified=True)
+    f_ar.itemData.extend([lbow_ar, sh_ar, mace_ar])
+    p_ar.InvBody[EquipSlot.LEFTHAND] = lbow_ar.ID
+    p_ar.InvList[0] = sh_ar.ID
+    p_ar.InvList[1] = mace_ar.ID
+    p_ar.InvGrid[0] = sh_ar.ID + 1
+    p_ar.InvGrid[1] = mace_ar.ID + 1
+    f_ar.monsterData.add(index=1, name="Skeleton Archer", x=15, y=10)
+    f_ar.monsterData.add(index=2, name="Skeleton Archer", x=15, y=11)
+    cmd_ar = rm_ar.maybe_maintain_equipment(f_ar, cfg, in_combat=True, active_monsters=list(f_ar.monsterData))
+    assert cmd_ar is not None
+    acts_ar = [cmd_ar, *rm_ar.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == mace_ar.ID for a in acts_ar)
+
+    # 4. Low-durability Bow causes Rogue to loot a spare Bow from the ground
+    km_sp = KnapsackManager()
+    mapper_sp = FogOfWarMapper()
+    f_sp = _make_bot_frame(currlevel=2, px=10, py=10, hp=50, max_hp=50, hero_class=HeroClass.ROGUE)
+    for x in range(8, 15):
+        for y in range(8, 15):
+            f_sp.dPiece.add(x=x, y=y, solid=False, type=1)
+    p_sp = f_sp.playerData[0]
+    p_sp.InvGrid[:] = [-1] * 40
+    eq_bow = data_pb2.ItemData(ID=331, _itype=ItemType.BOW, _iName="Hunter's Bow", _iMinDam=2, _iMaxDam=6, _iDurability=10, _iMaxDur=35, _iIdentified=True)
+    gr_bow = data_pb2.ItemData(ID=332, _itype=ItemType.BOW, _iName="Hunter's Bow", _iMinDam=2, _iMaxDam=5, _iDurability=35, _iMaxDur=35, _iIdentified=True, _ix=11, _iy=10)
+    f_sp.itemData.extend([eq_bow, gr_bow])
+    p_sp.InvBody[EquipSlot.LEFTHAND] = eq_bow.ID
+    f_sp.groundItemID.append(gr_bow.ID)
+    mem_sp = mapper_sp.update(f_sp)
+    cmd_sp = km_sp.maybe_pickup_loot(f_sp, mapper_sp, mem_sp, cfg)
+    assert cmd_sp is not None and cmd_sp.WhichOneof("command") == "getItem"
+    assert cmd_sp.getItem.ID == gr_bow.ID
+
+    # 5. In-combat adj==0 belt restock fires when belt has only 1 healing potion and inventory has more
+    rm_br = EpsilonResourceManager()
+    f_br = _make_bot_frame(currlevel=2, px=10, py=10, hp=45, max_hp=50, hero_class=HeroClass.ROGUE)
+    p_br = f_br.playerData[0]
+    pot1 = data_pb2.ItemData(ID=341, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL)
+    pot2 = data_pb2.ItemData(ID=342, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_HEAL)
+    f_br.itemData.extend([pot1, pot2])
+    p_br.SpdList[0] = pot1.ID
+    p_br.InvList[0] = pot2.ID
+    f_br.monsterData.add(index=1, name="Skeleton", x=14, y=10)
+    cmd_br = rm_br.maybe_maintain_equipment(f_br, cfg, in_combat=True, active_monsters=list(f_br.monsterData))
+    assert cmd_br is not None
+    acts_br = [cmd_br, *rm_br.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == pot2.ID for a in acts_br)
+    assert any(a.WhichOneof("command") == "putCursorItem" and a.putCursorItem.target == EquipSlot.BELT1 + 1 for a in acts_br)
+
+
+def test_rogue_v5_book_of_healing_l1_no_adj_heal_loop_and_mace_durability() -> None:
+    """Rogue v5 unlocks Book of Healing MAG on L1, equips Morning Star STR, stops adj>=2 Healing spell loop, keeps 8/32 Mace, and escapes Short Bow on L1 with Shield+1H."""
+    from dait.constants import StatCommand
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+    km = KnapsackManager()
+
+    # 1. L1 Rogue (MAG 15) with Book of Healing (minMag 17) allocates ADDMAG
+    f1 = _make_bot_frame(currlevel=1, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p1 = f1.playerData[0]
+    p1._pBaseStr, p1._pStrength = 20, 20
+    p1._pBaseDex, p1._pDexterity = 30, 30
+    p1._pBaseMag, p1._pMagic = 15, 15
+    p1._pStatPts = 5
+    book_h = data_pb2.ItemData(ID=401, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_BOOK, _iSpell=SpellID.HEALING, _iMinMag=17, _iName="Book of Healing")
+    f1.itemData.append(book_h)
+    p1.InvList[0] = book_h.ID
+    cmd1 = km.maybe_allocate_stat(f1)
+    assert cmd1 is not None and cmd1.WhichOneof("command") == "increaseStat"
+    assert cmd1.increaseStat.stat == StatCommand.ADDMAG
+
+    # 2. L2 Rogue (STR 25) with Morning Star (minStr 26) allocates ADDSTR
+    f2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    p2 = f2.playerData[0]
+    p2._pBaseStr, p2._pStrength = 25, 25
+    p2._pBaseDex, p2._pDexterity = 40, 40
+    p2._pBaseMag, p2._pMagic = 17, 17
+    p2._pStatPts = 5
+    mstar = data_pb2.ItemData(ID=402, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=1, _iMaxDam=10, _iMinStr=26, _iDurability=40, _iMaxDur=40, _iIdentified=True)
+    f2.itemData.append(mstar)
+    p2.InvList[0] = mstar.ID
+    cmd2 = km.maybe_allocate_stat(f2)
+    assert cmd2 is not None and cmd2.WhichOneof("command") == "increaseStat"
+    assert cmd2.increaseStat.stat == StatCommand.ADDSTR
+
+    # 3. Unshielded Bow Rogue with adj==3 and 0 healing potions does NOT cast Healing spell
+    rm3 = EpsilonResourceManager()
+    f3 = _make_bot_frame(currlevel=2, px=10, py=10, hp=15, max_hp=49, hero_class=HeroClass.ROGUE)
+    p3 = f3.playerData[0]
+    p3._pMemSpells = 1 << (SpellID.HEALING - 1)
+    p3._pMana = display_to_raw_hp(25)
+    p3._pMaxMana = display_to_raw_hp(28)
+    p3._pRSpell = SpellID.HEALING
+    p3._pRsplType = SpellType.SPELL
+    bow3 = data_pb2.ItemData(ID=403, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=20, _iMaxDur=30, _iIdentified=True)
+    f3.itemData.append(bow3)
+    p3.InvBody[EquipSlot.LEFTHAND] = bow3.ID
+    for idx, pos in enumerate(((11, 10), (10, 11), (9, 10)), start=1):
+        f3.monsterData.add(index=idx, name="Skeleton", x=pos[0], y=pos[1])
+    assert rm3.maybe_drink_potion(f3, cfg, active_monsters=list(f3.monsterData)) is None
+
+    # 4. Rogue on L3 with Mace (8/32, 25%) does NOT prematurely swap to Falchion (20/20)
+    rm4 = EpsilonResourceManager()
+    f4 = _make_bot_frame(currlevel=3, px=10, py=10, hp=50, max_hp=53, hero_class=HeroClass.ROGUE)
+    p4 = f4.playerData[0]
+    p4._pLevel = 5
+    p4._pStrength = 30
+    p4._pDexterity = 45
+    p4.InvGrid[:] = [-1] * 40
+    mace4 = data_pb2.ItemData(ID=404, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=8, _iMaxDur=32, _iIdentified=True)
+    fal4 = data_pb2.ItemData(ID=405, _itype=ItemType.SWORD, _iName="Falchion", _iMinDam=4, _iMaxDam=8, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    sh4 = data_pb2.ItemData(ID=406, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f4.itemData.extend([mace4, fal4, sh4])
+    p4.InvBody[EquipSlot.LEFTHAND] = mace4.ID
+    p4.InvBody[EquipSlot.RIGHTHAND] = sh4.ID
+    p4.InvList[0] = fal4.ID
+    p4.InvGrid[0] = fal4.ID + 1
+    assert rm4.maybe_maintain_equipment(f4, cfg, in_combat=False) is None
+
+    # 5a. L1 Rogue stuck on Short Bow (1-4) holding Falchion (4-8) + Buckler (AC 4) switches to Shield+1H
+    rm5a = EpsilonResourceManager()
+    f5a = _make_bot_frame(currlevel=1, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p5a = f5a.playerData[0]
+    p5a._pStrength = 25
+    p5a._pDexterity = 35
+    p5a.InvGrid[:] = [-1] * 40
+    sbow5 = data_pb2.ItemData(ID=411, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    fal5 = data_pb2.ItemData(ID=412, _itype=ItemType.SWORD, _iName="Falchion", _iMinDam=4, _iMaxDam=8, _iMinStr=20, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    sh5 = data_pb2.ItemData(ID=413, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f5a.itemData.extend([sbow5, fal5, sh5])
+    p5a.InvBody[EquipSlot.LEFTHAND] = sbow5.ID
+    p5a.InvList[0] = fal5.ID
+    p5a.InvList[1] = sh5.ID
+    p5a.InvGrid[0] = fal5.ID + 1
+    p5a.InvGrid[1] = sh5.ID + 1
+    cmd5a = rm5a.maybe_maintain_equipment(f5a, cfg, in_combat=False)
+    assert cmd5a is not None
+    acts5a = [cmd5a, *rm5a.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == fal5.ID for a in acts5a)
+
+    # 5b. L1 Rogue holding Hunter's Bow (2-5) stays on Bow
+    rm5b = EpsilonResourceManager()
+    f5b = _make_bot_frame(currlevel=1, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p5b = f5b.playerData[0]
+    p5b._pStrength = 25
+    p5b._pDexterity = 35
+    p5b.InvGrid[:] = [-1] * 40
+    hbow5 = data_pb2.ItemData(ID=421, _itype=ItemType.BOW, _iName="Hunter's Bow", _iMinDam=2, _iMaxDam=5, _iDurability=35, _iMaxDur=35, _iIdentified=True)
+    fal5b = data_pb2.ItemData(ID=422, _itype=ItemType.SWORD, _iName="Falchion", _iMinDam=4, _iMaxDam=8, _iMinStr=20, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    sh5b = data_pb2.ItemData(ID=423, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f5b.itemData.extend([hbow5, fal5b, sh5b])
+    p5b.InvBody[EquipSlot.LEFTHAND] = hbow5.ID
+    p5b.InvList[0] = fal5b.ID
+    p5b.InvList[1] = sh5b.ID
+    p5b.InvGrid[0] = fal5b.ID + 1
+    p5b.InvGrid[1] = sh5b.ID + 1
+    assert rm5b.maybe_maintain_equipment(f5b, cfg, in_combat=False) is None
+
+
+def test_rogue_v6_griswold_no_dup_armor_buckler_first_and_l3_shield_retention() -> None:
+    """Rogue v6 buys Buckler before Cloak at Griswold L0 with no duplicate armor buys, and keeps Morning Star + Buckler on L3 over Short Bow (1-4) while switching for a stunlocking Short War Bow."""
+    from examples.ironman_bot.town import TownWindowController
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Griswold L0 with Buckler (AC 2, 30g), Cloak (AC 5, 40g), Rags (AC 4, 5g)
+    tw = TownWindowController()
+    mapper = FogOfWarMapper()
+    f_g = _make_bot_frame(currlevel=0, px=50, py=50, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p_g = f_g.playerData[0]
+    p_g._pGold = 100
+    p_g._pStrength = 20
+    p_g._pDexterity = 30
+    p_g.InvGrid[:] = [-1] * 40
+    f_g.stextflag = 1
+    f_g.storeOption.append(StoreOption.BACK)
+    buck = data_pb2.ItemData(ID=501, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=2, _iValue=30, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    clk = data_pb2.ItemData(ID=502, _itype=ItemType.LIGHT_ARMOR, _iName="Cloak", _iAC=5, _iValue=40, _iDurability=18, _iMaxDur=18, _iIdentified=True)
+    rags = data_pb2.ItemData(ID=503, _itype=ItemType.LIGHT_ARMOR, _iName="Rags", _iAC=4, _iValue=5, _iDurability=6, _iMaxDur=6, _iIdentified=True)
+    sbow = data_pb2.ItemData(ID=504, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    f_g.itemData.extend([buck, clk, rags, sbow])
+    p_g.InvBody[EquipSlot.LEFTHAND] = sbow.ID
+    f_g.storeItems.extend([buck.ID, clk.ID, rags.ID])
+    mem_g = mapper.update(f_g)
+
+    cmd_g1 = tw.decide_town(f_g, mapper, mem_g, cfg)
+    assert cmd_g1 is not None and cmd_g1.WhichOneof("command") == "buyItem" and cmd_g1.buyItem.ID == buck.ID
+
+    # Move Buckler into InvList, spend 30g -> buys Cloak next
+    f_g.storeItems.remove(buck.ID)
+    p_g.InvList[0] = buck.ID
+    p_g.InvGrid[0] = buck.ID + 1
+    p_g._pGold = 70
+    cmd_g2 = tw.decide_town(f_g, mapper, mem_g, cfg)
+    assert cmd_g2 is not None and cmd_g2.WhichOneof("command") == "buyItem" and cmd_g2.buyItem.ID == clk.ID
+
+    # Move Cloak into InvList, spend 40g -> buys NO duplicate Rags (leaves store!)
+    f_g.storeItems.remove(clk.ID)
+    p_g.InvList[1] = clk.ID
+    p_g.InvGrid[1] = clk.ID + 1
+    p_g._pGold = 30
+    cmd_g3 = tw.decide_town(f_g, mapper, mem_g, cfg)
+    assert cmd_g3 is None or cmd_g3.WhichOneof("command") != "buyItem"
+
+    # 2a. L3 Rogue (clvl 4, DEX 38) holding Morning Star (1-10) + Buckler (AC 4) + Short Bow (1-4) keeps Shield+1H
+    rm_l3 = EpsilonResourceManager()
+    f_l3 = _make_bot_frame(currlevel=3, px=10, py=10, hp=50, max_hp=53, hero_class=HeroClass.ROGUE)
+    p_l3 = f_l3.playerData[0]
+    p_l3._pLevel = 4
+    p_l3._pStrength = 30
+    p_l3._pDexterity = 38
+    p_l3.InvGrid[:] = [-1] * 40
+    mstar_l3 = data_pb2.ItemData(ID=511, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=1, _iMaxDam=10, _iMinStr=26, _iDurability=40, _iMaxDur=40, _iIdentified=True)
+    buck_l3 = data_pb2.ItemData(ID=512, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    sbow_l3 = data_pb2.ItemData(ID=513, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    f_l3.itemData.extend([mstar_l3, buck_l3, sbow_l3])
+    p_l3.InvBody[EquipSlot.LEFTHAND] = mstar_l3.ID
+    p_l3.InvBody[EquipSlot.RIGHTHAND] = buck_l3.ID
+    p_l3.InvList[0] = sbow_l3.ID
+    p_l3.InvGrid[0] = sbow_l3.ID + 1
+    assert rm_l3.maybe_maintain_equipment(f_l3, cfg, in_combat=False) is None
+
+    # 2b. L3 Rogue holding a high-raw-damage stunlocking Short War Bow (4-8, +50% dam) switches to Bow
+    rm_swb = EpsilonResourceManager()
+    f_swb = _make_bot_frame(currlevel=3, px=10, py=10, hp=50, max_hp=53, hero_class=HeroClass.ROGUE)
+    p_swb = f_swb.playerData[0]
+    p_swb._pLevel = 4
+    p_swb._pStrength = 30
+    p_swb._pDexterity = 38
+    p_swb.InvGrid[:] = [-1] * 40
+    mstar_swb = data_pb2.ItemData(ID=521, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=1, _iMaxDam=10, _iMinStr=26, _iDurability=40, _iMaxDur=40, _iIdentified=True)
+    buck_swb = data_pb2.ItemData(ID=522, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    swb = data_pb2.ItemData(ID=523, _itype=ItemType.BOW, _iName="Short War Bow", _iMinDam=4, _iMaxDam=8, _iPLDam=50, _iMagical=ItemQuality.MAGIC, _iDurability=55, _iMaxDur=55, _iIdentified=True)
+    f_swb.itemData.extend([mstar_swb, buck_swb, swb])
+    p_swb.InvBody[EquipSlot.LEFTHAND] = mstar_swb.ID
+    p_swb.InvBody[EquipSlot.RIGHTHAND] = buck_swb.ID
+    p_swb.InvList[0] = swb.ID
+    p_swb.InvGrid[0] = swb.ID + 1
+    cmd_swb = rm_swb.maybe_maintain_equipment(f_swb, cfg, in_combat=False)
+    assert cmd_swb is not None
+    acts_swb = [cmd_swb, *rm_swb.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == swb.ID for a in acts_swb)
+
+
+def test_rogue_v7_no_firebolt_melee_buckler_ac2_shaman_shortbow_and_mana_for_heal() -> None:
+    """Rogue v7 disables Firebolt caster mode, equips Buckler AC 2 on L2, ignores Short Bow for Shamans, blocks Mace->Dagger swaps, and drinks belt Mana potion in PM_GOTHIT when HEALING needs mana."""
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Shield+1H Rogue knowing Firebolt & Charged Bolt has can_cast=False and attacks in melee (not castMonster)
+    mapper1 = FogOfWarMapper()
+    combat1 = TacticalCombatController()
+    f1 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(8, 15):
+        for y in range(8, 15):
+            f1.dPiece.add(x=x, y=y, solid=False, type=1)
+    p1 = f1.playerData[0]
+    p1._pMemSpells = (1 << (SpellID.FIREBOLT - 1)) | (1 << (SpellID.CHARGED_BOLT - 1))
+    p1._pMana = display_to_raw_hp(28)
+    p1._pMaxMana = display_to_raw_hp(28)
+    mace1 = data_pb2.ItemData(ID=601, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=32, _iMaxDur=32, _iIdentified=True)
+    sh1 = data_pb2.ItemData(ID=602, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f1.itemData.extend([mace1, sh1])
+    p1.InvBody[EquipSlot.LEFTHAND] = mace1.ID
+    p1.InvBody[EquipSlot.RIGHTHAND] = sh1.ID
+    f1.monsterData.add(index=1, name="Skeleton", x=11, y=10)
+    assert combat1._has_ranged_option(f1, p1, items_by_id={601: mace1, 602: sh1}) == (False, False)
+    mem1 = mapper1.update(f1)
+    cmd1 = combat1.decide_combat(f1, mapper1, mem1, cfg)
+    assert cmd1 is not None and cmd1.WhichOneof("command") == "attackMonster"
+
+    # 2. L2 Rogue with Buckler (AC 2) + Sabre (1-8) + Short Bow (1-4) switches to Sabre + Buckler
+    rm2 = EpsilonResourceManager()
+    f2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    p2 = f2.playerData[0]
+    p2._pLevel = 3
+    p2._pStrength = 22
+    p2._pDexterity = 40
+    p2.InvGrid[:] = [-1] * 40
+    sbow2 = data_pb2.ItemData(ID=611, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=21, _iMaxDur=30, _iIdentified=True)
+    sabre2 = data_pb2.ItemData(ID=612, _itype=ItemType.SWORD, _iName="Sabre", _iMinDam=1, _iMaxDam=8, _iMinStr=17, _iDurability=45, _iMaxDur=45, _iIdentified=True)
+    buck2 = data_pb2.ItemData(ID=613, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=2, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f2.itemData.extend([sbow2, sabre2, buck2])
+    p2.InvBody[EquipSlot.LEFTHAND] = sbow2.ID
+    p2.InvList[0] = sabre2.ID
+    p2.InvList[1] = buck2.ID
+    p2.InvGrid[0] = sabre2.ID + 1
+    p2.InvGrid[1] = buck2.ID + 1
+    cmd2 = rm2.maybe_maintain_equipment(f2, cfg, in_combat=False)
+    assert cmd2 is not None
+    acts2 = [cmd2, *rm2.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == sabre2.ID for a in acts2)
+
+    # 3. L2 Rogue with Mace + Buckler + Short Bow (1-4) seeing a Fallen Shaman stays on Mace + Buckler
+    rm3 = EpsilonResourceManager()
+    f3 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    p3 = f3.playerData[0]
+    p3._pLevel = 3
+    p3._pStrength = 25
+    p3._pDexterity = 40
+    p3.InvGrid[:] = [-1] * 40
+    mace3 = data_pb2.ItemData(ID=621, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iMinStr=16, _iDurability=20, _iMaxDur=32, _iIdentified=True)
+    buck3 = data_pb2.ItemData(ID=622, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=5, _iDurability=13, _iMaxDur=16, _iIdentified=True)
+    sbow3 = data_pb2.ItemData(ID=623, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=28, _iMaxDur=30, _iIdentified=True)
+    f3.itemData.extend([mace3, buck3, sbow3])
+    p3.InvBody[EquipSlot.LEFTHAND] = mace3.ID
+    p3.InvBody[EquipSlot.RIGHTHAND] = buck3.ID
+    p3.InvList[0] = sbow3.ID
+    p3.InvGrid[0] = sbow3.ID + 1
+    f3.monsterData.add(index=1, name="Fallen Shaman", x=14, y=10)
+    assert rm3.maybe_maintain_equipment(f3, cfg, in_combat=True, active_monsters=list(f3.monsterData)) is None
+
+    # 4. Shield Rogue with Mace (1-8) and Dagger (1-4) facing Scavenger on L2 does NOT swap to Dagger
+    rm4 = EpsilonResourceManager()
+    f4 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    p4 = f4.playerData[0]
+    p4._pLevel = 4
+    p4._pStrength = 25
+    p4._pDexterity = 40
+    p4.InvGrid[:] = [-1] * 40
+    mace4 = data_pb2.ItemData(ID=631, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iMinStr=16, _iDurability=18, _iMaxDur=32, _iIdentified=True)
+    buck4 = data_pb2.ItemData(ID=632, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=10, _iMaxDur=16, _iIdentified=True)
+    dag4 = data_pb2.ItemData(ID=633, _itype=ItemType.SWORD, _iName="Dagger", _iMinDam=1, _iMaxDam=4, _iDurability=12, _iMaxDur=16, _iIdentified=True)
+    f4.itemData.extend([mace4, buck4, dag4])
+    p4.InvBody[EquipSlot.LEFTHAND] = mace4.ID
+    p4.InvBody[EquipSlot.RIGHTHAND] = buck4.ID
+    p4.InvList[0] = dag4.ID
+    p4.InvGrid[0] = dag4.ID + 1
+    f4.monsterData.add(index=1, name="Scavenger", x=13, y=10)
+    assert rm4.maybe_maintain_equipment(f4, cfg, in_combat=True, active_monsters=list(f4.monsterData)) is None
+
+    # 5. Shield Rogue with HEALING memorized, 0 mana, 0 heal pots, PM_GOTHIT, and belt Potion of Mana drinks it
+    rm5 = EpsilonResourceManager()
+    f5 = _make_bot_frame(currlevel=2, px=10, py=10, hp=25, max_hp=49, hero_class=HeroClass.ROGUE)
+    p5 = f5.playerData[0]
+    from dait.constants import PlayerMode
+
+    p5._pmode = PlayerMode.PM_GOTHIT
+    p5._pMemSpells = 1 << (SpellID.HEALING - 1)
+    p5._pMana = 0
+    p5._pMaxMana = display_to_raw_hp(30)
+    sh5 = data_pb2.ItemData(ID=641, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=10, _iMaxDur=16, _iIdentified=True)
+    mpot = data_pb2.ItemData(ID=642, _itype=ItemType.MISC, _iMiscId=ItemMiscId.IMISC_MANA, _iName="Potion of Mana")
+    f5.itemData.extend([sh5, mpot])
+    p5.InvBody[EquipSlot.RIGHTHAND] = sh5.ID
+    p5.SpdList[0] = mpot.ID
+    f5.monsterData.add(index=1, name="Skeleton", x=11, y=10)
+    cmd5 = rm5.maybe_drink_potion(f5, cfg, active_monsters=list(f5.monsterData))
+    assert cmd5 is not None and cmd5.WhichOneof("command") == "useBeltItem" and cmd5.useBeltItem.slot == 0
+
+
+def test_rogue_v8_premelee_spell_sniping_longbow_l2_club_guard_and_griswold_robe() -> None:
+    """Rogue v8 snipes with spells when adj==0 (reserving Healing mana), keeps Long Bow on L2, blocks Sabre->Club swap, and buys Robe before Buckler when Buckler locks out Robe."""
+    from dait.constants import StoreOption
+    from examples.ironman_bot.town import TownWindowController
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1a. Shield+1H Rogue with Holy Bolt at dist==4, adj==0, ample mana -> casts/selects Holy Bolt while _has_ranged_option stays (False, False)
+    mapper1 = FogOfWarMapper()
+    combat1 = TacticalCombatController()
+    f1 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(8, 17):
+        for y in range(8, 15):
+            f1.dPiece.add(x=x, y=y, solid=False, type=1)
+    p1 = f1.playerData[0]
+    p1._pMemSpells = (1 << (SpellID.HOLY_BOLT - 1)) | (1 << (SpellID.HEALING - 1))
+    p1._pMana = display_to_raw_hp(25)
+    p1._pMaxMana = display_to_raw_hp(30)
+    mace1 = data_pb2.ItemData(ID=701, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=32, _iMaxDur=32, _iIdentified=True)
+    sh1 = data_pb2.ItemData(ID=702, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f1.itemData.extend([mace1, sh1])
+    p1.InvBody[EquipSlot.LEFTHAND] = mace1.ID
+    p1.InvBody[EquipSlot.RIGHTHAND] = sh1.ID
+    f1.monsterData.add(index=1, name="Skeleton", x=14, y=10)
+    assert combat1._has_ranged_option(f1, p1, items_by_id={701: mace1, 702: sh1}) == (False, False)
+    mem1 = mapper1.update(f1)
+    cmd1 = combat1.decide_combat(f1, mapper1, mem1, cfg)
+    assert cmd1 is not None and cmd1.WhichOneof("command") in {"setSpell", "castMonster"}
+    if cmd1.WhichOneof("command") == "setSpell":
+        assert cmd1.setSpell.spellID == SpellID.HOLY_BOLT
+        p1._pRSpell = SpellID.HOLY_BOLT
+        p1._pRsplType = SpellType.SPELL
+        cmd1b = combat1.decide_combat(f1, mapper1, mem1, cfg)
+        assert cmd1b is not None and cmd1b.WhichOneof("command") == "castMonster"
+
+    # 1b. With HEALING memorized, hp_pct < 0.85, and mana == 15 (< 7 + 12), Rogue reserves mana and does NOT cast
+    p1._pHitPoints = display_to_raw_hp(35)
+    p1._pMana = display_to_raw_hp(15)
+    cmd1_res = combat1.decide_combat(f1, mapper1, mem1, cfg)
+    assert cmd1_res is None or cmd1_res.WhichOneof("command") not in {"setSpell", "castMonster"}
+
+    # 1c. At dist == 1, Shield+1H Rogue attacks in melee (never drops shield block to cast)
+    f1_adj = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(8, 17):
+        for y in range(8, 15):
+            f1_adj.dPiece.add(x=x, y=y, solid=False, type=1)
+    p1a = f1_adj.playerData[0]
+    p1a._pMemSpells = (1 << (SpellID.HOLY_BOLT - 1)) | (1 << (SpellID.FIREBOLT - 1))
+    p1a._pMana = display_to_raw_hp(30)
+    p1a._pMaxMana = display_to_raw_hp(30)
+    f1_adj.itemData.extend([mace1, sh1])
+    p1a.InvBody[EquipSlot.LEFTHAND] = mace1.ID
+    p1a.InvBody[EquipSlot.RIGHTHAND] = sh1.ID
+    f1_adj.monsterData.add(index=1, name="Skeleton", x=11, y=10)
+    mem1a = mapper1.update(f1_adj)
+    cmd1a = combat1.decide_combat(f1_adj, mapper1, mem1a, cfg)
+    assert cmd1a is not None and cmd1a.WhichOneof("command") == "attackMonster"
+
+    # 2. L2 Rogue holding a stunlocking Composite Bow (3-6, +50% dam) + Sabre (1-8) + Buckler (AC 5) keeps Bow equipped
+    rm2 = EpsilonResourceManager()
+    f2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    p2 = f2.playerData[0]
+    p2._pLevel = 4
+    p2._pStrength = 25
+    p2._pDexterity = 40
+    p2.InvGrid[:] = [-1] * 40
+    lbow2 = data_pb2.ItemData(ID=711, _itype=ItemType.BOW, _iName="Composite Bow", _iMinDam=3, _iMaxDam=6, _iPLDam=50, _iMagical=ItemQuality.MAGIC, _iDurability=45, _iMaxDur=45, _iIdentified=True)
+    sabre2 = data_pb2.ItemData(ID=712, _itype=ItemType.SWORD, _iName="Sabre", _iMinDam=1, _iMaxDam=8, _iMinStr=17, _iDurability=45, _iMaxDur=45, _iIdentified=True)
+    buck2 = data_pb2.ItemData(ID=713, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=5, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f2.itemData.extend([lbow2, sabre2, buck2])
+    p2.InvBody[EquipSlot.LEFTHAND] = lbow2.ID
+    p2.InvList[0] = sabre2.ID
+    p2.InvList[1] = buck2.ID
+    p2.InvGrid[0] = sabre2.ID + 1
+    p2.InvGrid[1] = buck2.ID + 1
+    assert rm2.maybe_maintain_equipment(f2, cfg, in_combat=False) is None
+
+    # 3. Shield Rogue with Sabre (1-8) + Club (1-6, 20 dur) facing Skeleton on L1 does NOT swap to Club
+    rm3 = EpsilonResourceManager()
+    f3 = _make_bot_frame(currlevel=1, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p3 = f3.playerData[0]
+    p3._pLevel = 2
+    p3._pStrength = 20
+    p3._pDexterity = 35
+    p3.InvGrid[:] = [-1] * 40
+    sabre3 = data_pb2.ItemData(ID=721, _itype=ItemType.SWORD, _iName="Sabre", _iMinDam=1, _iMaxDam=8, _iMinStr=17, _iDurability=40, _iMaxDur=45, _iIdentified=True)
+    buck3 = data_pb2.ItemData(ID=722, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=5, _iDurability=14, _iMaxDur=16, _iIdentified=True)
+    club3 = data_pb2.ItemData(ID=723, _itype=ItemType.MACE, _iName="Club", _iMinDam=1, _iMaxDam=6, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    f3.itemData.extend([sabre3, buck3, club3])
+    p3.InvBody[EquipSlot.LEFTHAND] = sabre3.ID
+    p3.InvBody[EquipSlot.RIGHTHAND] = buck3.ID
+    p3.InvList[0] = club3.ID
+    p3.InvGrid[0] = club3.ID + 1
+    f3.monsterData.add(index=1, name="Skeleton", x=13, y=10)
+    assert rm3.maybe_maintain_equipment(f3, cfg, in_combat=True, active_monsters=list(f3.monsterData)) is None
+
+    # 4. Griswold L0 with gold=100, Buckler (30g, AC 5), Robe (75g, AC 6), Rags (5g, AC 2): buys Robe first
+    tw = TownWindowController()
+    mapper_g = FogOfWarMapper()
+    f_g = _make_bot_frame(currlevel=0, px=10, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    p_g = f_g.playerData[0]
+    p_g._pGold = 100
+    p_g.InvGrid[:] = [-1] * 40
+    buck = data_pb2.ItemData(ID=731, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=5, _iValue=30, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    robe = data_pb2.ItemData(ID=732, _itype=ItemType.LIGHT_ARMOR, _iName="Robe", _iAC=6, _iValue=75, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    rags = data_pb2.ItemData(ID=733, _itype=ItemType.LIGHT_ARMOR, _iName="Rags", _iAC=2, _iValue=5, _iDurability=6, _iMaxDur=6, _iIdentified=True)
+    f_g.itemData.extend([buck, robe, rags])
+    f_g.stextflag = 1
+    f_g.storeOption.append(StoreOption.BACK)
+    f_g.storeItems.extend([buck.ID, robe.ID, rags.ID])
+    mem_g = mapper_g.update(f_g)
+    cmd_g = tw.decide_town(f_g, mapper_g, mem_g, cfg)
+    assert cmd_g is not None and cmd_g.WhichOneof("command") == "buyItem" and cmd_g.buyItem.ID == robe.ID
+
+
+def test_rogue_v9_black_death_shield_guard_shaman_pullback_str26_and_club_prior() -> None:
+    """Rogue v9 keeps Shield vs BD+ranged or BD+Holy Bolt, overrides Healing reserve for BD Holy Bolt, pulls back from Shaman in 10 ticks, favors Short Sword over Club on fresh L2, and takes STR 26 at DEX 45."""
+    from dait.constants import StatCommand
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1a. Shield+1H Rogue facing Black Death + Corpse Bow does NOT drop Shield for Short Bow
+    rm1 = EpsilonResourceManager()
+    f1 = _make_bot_frame(currlevel=3, px=10, py=10, hp=53, max_hp=53, hero_class=HeroClass.ROGUE)
+    p1 = f1.playerData[0]
+    p1._pLevel = 5
+    p1._pStrength = 26
+    p1._pDexterity = 45
+    p1.InvGrid[:] = [-1] * 40
+    mstar = data_pb2.ItemData(ID=801, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=1, _iMaxDam=10, _iMinStr=26, _iDurability=35, _iMaxDur=40, _iIdentified=True)
+    buck = data_pb2.ItemData(ID=802, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=12, _iMaxDur=16, _iIdentified=True)
+    sbow = data_pb2.ItemData(ID=803, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=28, _iMaxDur=30, _iIdentified=True)
+    f1.itemData.extend([mstar, buck, sbow])
+    p1.InvBody[EquipSlot.LEFTHAND] = mstar.ID
+    p1.InvBody[EquipSlot.RIGHTHAND] = buck.ID
+    p1.InvList[0] = sbow.ID
+    p1.InvGrid[0] = sbow.ID + 1
+    f1.monsterData.add(index=1, name="Black Death", x=13, y=10)
+    f1.monsterData.add(index=2, name="Corpse Bow", x=15, y=10)
+    assert rm1.maybe_maintain_equipment(f1, cfg, in_combat=True, active_monsters=list(f1.monsterData)) is None
+
+    # 1b. Facing lone Black Death with Holy Bolt and mana==10 (even with HEALING & hp<0.85): stays Shield+1H and casts Holy Bolt
+    f1b = _make_bot_frame(currlevel=3, px=10, py=10, hp=35, max_hp=53, hero_class=HeroClass.ROGUE)
+    for x in range(8, 17):
+        for y in range(8, 15):
+            f1b.dPiece.add(x=x, y=y, solid=False, type=1)
+    p1b = f1b.playerData[0]
+    p1b._pLevel = 5
+    p1b._pStrength = 26
+    p1b._pDexterity = 45
+    p1b._pMemSpells = (1 << (SpellID.HOLY_BOLT - 1)) | (1 << (SpellID.HEALING - 1))
+    p1b._pMana = display_to_raw_hp(10)
+    p1b._pMaxMana = display_to_raw_hp(30)
+    p1b.InvGrid[:] = [-1] * 40
+    f1b.itemData.extend([mstar, buck, sbow])
+    p1b.InvBody[EquipSlot.LEFTHAND] = mstar.ID
+    p1b.InvBody[EquipSlot.RIGHTHAND] = buck.ID
+    p1b.InvList[0] = sbow.ID
+    p1b.InvGrid[0] = sbow.ID + 1
+    f1b.monsterData.add(index=1, name="Black Death", x=14, y=10)
+    assert rm1.maybe_maintain_equipment(f1b, cfg, in_combat=True, active_monsters=list(f1b.monsterData)) is None
+
+    mapper_bd = FogOfWarMapper()
+    combat_bd = TacticalCombatController()
+    mem_bd = mapper_bd.update(f1b)
+    cmd_bd = combat_bd.decide_combat(f1b, mapper_bd, mem_bd, cfg)
+    assert cmd_bd is not None and cmd_bd.WhichOneof("command") == "setSpell" and cmd_bd.setSpell.spellID == SpellID.HOLY_BOLT
+
+    # 2. Rogue Shaman stall pullback triggers at 10 ticks and sets _shaman_stall_ticks=6 when still <=6 tiles from Shaman
+    mapper_sh = FogOfWarMapper()
+    combat_sh = TacticalCombatController()
+    f_sh = _make_bot_frame(currlevel=2, px=19, py=12, hp=45, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(15, 26):
+        for y in range(10, 15):
+            solid = y in (10, 14) or (x >= 19 and y != 12)
+            f_sh.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    p_sh = f_sh.playerData[0]
+    mace_sh = data_pb2.ItemData(ID=811, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=32, _iMaxDur=32, _iIdentified=True)
+    sh_sh = data_pb2.ItemData(ID=812, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f_sh.itemData.extend([mace_sh, sh_sh])
+    p_sh.InvBody[EquipSlot.LEFTHAND] = mace_sh.ID
+    p_sh.InvBody[EquipSlot.RIGHTHAND] = sh_sh.ID
+    f_sh.monsterData.add(index=1, name="Fallen One", x=20, y=12)
+    f_sh.monsterData.add(index=2, name="Fallen Shaman", x=23, y=12)
+    mem_sh = mapper_sh.update(f_sh)
+    combat_sh._shaman_stall_pos = (19, 12)
+    combat_sh._shaman_stall_ticks = 15
+    cmd_sh = combat_sh.decide_combat(f_sh, mapper_sh, mem_sh, cfg)
+    assert cmd_sh is not None and cmd_sh.WhichOneof("command") == "move" and cmd_sh.move.targetX < 19
+    assert combat_sh._shaman_stall_ticks == 10
+
+    # 3. Fresh L2 floor (total < 4): Rogue holding Short Sword (2-6) does NOT swap to Club (1-6)
+    rm_p = EpsilonResourceManager()
+    f_p = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    p_p = f_p.playerData[0]
+    p_p._pLevel = 3
+    p_p._pStrength = 22
+    p_p._pDexterity = 40
+    p_p.InvGrid[:] = [-1] * 40
+    club_p = data_pb2.ItemData(ID=821, _itype=ItemType.MACE, _iName="Club", _iMinDam=1, _iMaxDam=6, _iDurability=20, _iMaxDur=20, _iIdentified=True)
+    ss_p = data_pb2.ItemData(ID=822, _itype=ItemType.SWORD, _iName="Short Sword", _iMinDam=2, _iMaxDam=6, _iMinStr=18, _iDurability=24, _iMaxDur=24, _iIdentified=True)
+    buck_p = data_pb2.ItemData(ID=823, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f_p.itemData.extend([club_p, ss_p, buck_p])
+    p_p.InvBody[EquipSlot.LEFTHAND] = ss_p.ID
+    p_p.InvBody[EquipSlot.RIGHTHAND] = buck_p.ID
+    p_p.InvList[0] = club_p.ID
+    p_p.InvGrid[0] = club_p.ID + 1
+    assert rm_p.maybe_maintain_equipment(f_p, cfg, in_combat=False) is None
+
+    # 4. Rogue stat allocation: DEX=45, STR=20 -> ADDSTR; DEX=40, STR=20 -> ADDDEX
+    km = KnapsackManager()
+    f_s1 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    ps1 = f_s1.playerData[0]
+    ps1._pBaseDex = 45
+    ps1._pDexterity = 45
+    ps1._pBaseStr = 20
+    ps1._pStrength = 20
+    ps1._pStatPts = 5
+    cs1 = km.maybe_allocate_stat(f_s1)
+    assert cs1 is not None and cs1.increaseStat.stat == StatCommand.ADDSTR
+
+    ps1._pBaseDex = 40
+    ps1._pDexterity = 40
+    cs2 = km.maybe_allocate_stat(f_s1)
+    assert cs2 is not None and cs2.increaseStat.stat == StatCommand.ADDDEX
+
+
+def test_rogue_v10_pre_engage_swap_hook_and_no_adj_heal_interrupt_loop() -> None:
+    """Rogue v10 runs pre-engage swaps & shield equips through IronmanExampleBot.decide(), never loops HEALING vs Uniques, and backs off after an interrupted adj HEALING cast."""
+    from dait.constants import PlayerMode
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Full IronmanExampleBot.decide(): Shield+1H Rogue approaching Scavenger at dist==3 swaps Morning Star -> Sabre
+    bot1 = IronmanExampleBot(config=cfg)
+    f1 = _make_bot_frame(currlevel=3, px=10, py=10, hp=53, max_hp=53, hero_class=HeroClass.ROGUE)
+    for x in range(8, 16):
+        for y in range(8, 13):
+            f1.dPiece.add(x=x, y=y, solid=False, type=1)
+    p1 = f1.playerData[0]
+    p1._pLevel = 5
+    p1._pStrength = 26
+    p1._pDexterity = 45
+    p1.InvGrid[:] = [-1] * 40
+    mstar = data_pb2.ItemData(ID=901, _itype=ItemType.MACE, _iName="Morning Star", _iMinDam=1, _iMaxDam=10, _iMinStr=26, _iDurability=35, _iMaxDur=40, _iIdentified=True)
+    sabre = data_pb2.ItemData(ID=902, _itype=ItemType.SWORD, _iName="Sabre", _iMinDam=1, _iMaxDam=8, _iMinStr=17, _iDurability=40, _iMaxDur=45, _iIdentified=True)
+    buck = data_pb2.ItemData(ID=903, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=14, _iMaxDur=16, _iIdentified=True)
+    f1.itemData.extend([mstar, sabre, buck])
+    p1.InvBody[EquipSlot.LEFTHAND] = mstar.ID
+    p1.InvBody[EquipSlot.RIGHTHAND] = buck.ID
+    p1.InvList[0] = sabre.ID
+    p1.InvGrid[0] = sabre.ID + 1
+    f1.monsterData.add(index=1, name="Scavenger", x=13, y=10)
+    cmds1 = bot1.decide(f1)
+    assert cmds1
+    all1 = [*cmds1, *bot1.resources.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == sabre.ID for a in all1)
+
+    # 2. Full IronmanExampleBot.decide(): Rogue holding Mace with empty RIGHTHAND & Buckler in bag equips Buckler at dist==3
+    bot2 = IronmanExampleBot(config=cfg)
+    f2 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(8, 16):
+        for y in range(8, 13):
+            f2.dPiece.add(x=x, y=y, solid=False, type=1)
+    p2 = f2.playerData[0]
+    p2._pLevel = 3
+    p2._pStrength = 25
+    p2._pDexterity = 40
+    p2.InvGrid[:] = [-1] * 40
+    mace2 = data_pb2.ItemData(ID=911, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=30, _iMaxDur=32, _iIdentified=True)
+    buck2 = data_pb2.ItemData(ID=912, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f2.itemData.extend([mace2, buck2])
+    p2.InvBody[EquipSlot.LEFTHAND] = mace2.ID
+    p2.InvList[0] = buck2.ID
+    p2.InvGrid[0] = buck2.ID + 1
+    f2.monsterData.add(index=1, name="Skeleton", x=13, y=10)
+    cmds2 = bot2.decide(f2)
+    assert cmds2
+    all2 = [*cmds2, *bot2.resources.pending_actions]
+    assert any(a.WhichOneof("command") == "putInCursor" and a.putInCursor.ID == buck2.ID for a in all2)
+
+    # 3a. Shield+1H Rogue at adj==1 against Unique Ashwing with HEALING & 0 pots does NOT castXY
+    rm3 = EpsilonResourceManager()
+    f3 = _make_bot_frame(currlevel=3, px=10, py=10, hp=25, max_hp=55, hero_class=HeroClass.ROGUE)
+    p3 = f3.playerData[0]
+    p3._pMemSpells = 1 << (SpellID.HEALING - 1)
+    p3._pRSpell = SpellID.HEALING
+    p3._pRsplType = SpellType.SPELL
+    p3._pMana = display_to_raw_hp(30)
+    p3._pMaxMana = display_to_raw_hp(35)
+    f3.itemData.extend([mstar, buck])
+    p3.InvBody[EquipSlot.LEFTHAND] = mstar.ID
+    p3.InvBody[EquipSlot.RIGHTHAND] = buck.ID
+    f3.monsterData.add(index=1, name="Ashwing the Unclean", unique=True, x=11, y=10)
+    cmd3u = rm3.maybe_drink_potion(f3, cfg, active_monsters=list(f3.monsterData))
+    assert cmd3u is None or cmd3u.WhichOneof("command") != "castXY"
+
+    # 3b. Interrupted adj==1 HEALING cast against normal Skeleton sets _heal_cast_interrupt_cd > 0 and blocks re-cast
+    rm4 = EpsilonResourceManager()
+    f4 = _make_bot_frame(currlevel=2, px=10, py=10, hp=22, max_hp=51, hero_class=HeroClass.ROGUE)
+    p4 = f4.playerData[0]
+    p4._pmode = PlayerMode.PM_STAND
+    p4._pMemSpells = 1 << (SpellID.HEALING - 1)
+    p4._pRSpell = SpellID.HEALING
+    p4._pRsplType = SpellType.SPELL
+    p4._pMana = display_to_raw_hp(30)
+    p4._pMaxMana = display_to_raw_hp(30)
+    f4.itemData.extend([mstar, buck])
+    p4.InvBody[EquipSlot.LEFTHAND] = mstar.ID
+    p4.InvBody[EquipSlot.RIGHTHAND] = buck.ID
+    f4.monsterData.add(index=1, name="Skeleton", x=11, y=10)
+    cmd4a = rm4.maybe_drink_potion(f4, cfg, active_monsters=list(f4.monsterData))
+    assert cmd4a is not None and cmd4a.WhichOneof("command") == "castXY"
+    assert rm4._last_heal_cast_adj_mana == 30
+    # Simulate cast interrupted: still PM_STAND with mana == 30
+    rm4._heal_cast_cooldown = 0
+    cmd4b = rm4.maybe_drink_potion(f4, cfg, active_monsters=list(f4.monsterData))
+    assert rm4._heal_cast_interrupt_cd > 0
+    assert cmd4b is None or cmd4b.WhichOneof("command") != "castXY"
+
+
+def test_rogue_v12_doorway_hold_shaman_breaker_corridor_guard_and_spare_buckler() -> None:
+    """Rogue v12 holds 1-tile doorways with Bow, rushes Shamans during the Fallen-flee window, steps sideways via Euclidean pullback when wall-backed, refuses to leave tight corridors into open rooms with 2+ non-Shaman aggro, and picks up a spare Buckler on L2."""
+    from examples.ironman_bot.inventory import KnapsackManager
+
+    cfg = BotConfig.for_devilutionx()
+
+    # 1. Bow Rogue in a 1-tile doorway choke with 1 adjacent Skeleton holds the doorway and attacks instead of abandoning it
+    mapper1 = FogOfWarMapper()
+    combat1 = TacticalCombatController()
+    f1 = _make_bot_frame(currlevel=1, px=15, py=10, hp=45, max_hp=45, hero_class=HeroClass.ROGUE)
+    for x in range(8, 20):
+        for y in range(8, 13):
+            solid = y in (8, 12) or (x <= 15 and y != 10)
+            f1.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    p1 = f1.playerData[0]
+    bow1 = data_pb2.ItemData(ID=951, _itype=ItemType.BOW, _iName="Short Bow", _iMinDam=1, _iMaxDam=4, _iDurability=30, _iMaxDur=30, _iIdentified=True)
+    f1.itemData.append(bow1)
+    p1.InvBody[EquipSlot.LEFTHAND] = bow1.ID
+    f1.monsterData.add(index=1, name="Skeleton", x=16, y=10)
+    mem1 = mapper1.update(f1)
+    for x in range(10, 16):
+        mem1.visited_tiles.add((x, 10))
+    cmd1 = combat1.decide_combat(f1, mapper1, mem1, cfg)
+    assert cmd1 is not None and cmd1.WhichOneof("command") == "attackMonster" and cmd1.attackMonster.index == 1
+    assert combat1.is_retreating is False
+
+    # 2a. Melee Shield+1H Rogue rushes Shaman at dist 4 even with 4 fleeing Fallen Ones at dist >= 4 right after a Fallen kill
+    mapper2 = FogOfWarMapper()
+    combat2 = TacticalCombatController()
+    f2a = _make_bot_frame(currlevel=2, px=15, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(10, 25):
+        for y in range(5, 16):
+            f2a.dPiece.add(x=x, y=y, solid=False, type=1)
+    p2a = f2a.playerData[0]
+    p2a._pExperience = 1000
+    mace2 = data_pb2.ItemData(ID=952, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=32, _iMaxDur=32, _iIdentified=True)
+    sh2 = data_pb2.ItemData(ID=953, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f2a.itemData.extend([mace2, sh2])
+    p2a.InvBody[EquipSlot.LEFTHAND] = mace2.ID
+    p2a.InvBody[EquipSlot.RIGHTHAND] = sh2.ID
+    f2a.monsterData.add(index=10, name="Fallen One", x=16, y=10)
+    f2a.monsterData.add(index=11, name="Fallen One", x=19, y=8)
+    f2a.monsterData.add(index=12, name="Fallen One", x=19, y=9)
+    f2a.monsterData.add(index=13, name="Fallen One", x=19, y=11)
+    f2a.monsterData.add(index=14, name="Fallen One", x=19, y=12)
+    f2a.monsterData.add(index=15, name="Fallen Shaman", x=19, y=10)
+    mem2 = mapper2.update(f2a)
+    combat2.decide_combat(f2a, mapper2, mem2, cfg)
+
+    f2b = _make_bot_frame(currlevel=2, px=15, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(10, 25):
+        for y in range(5, 16):
+            f2b.dPiece.add(x=x, y=y, solid=False, type=1)
+    p2b = f2b.playerData[0]
+    p2b._pExperience = 1085
+    f2b.itemData.extend([mace2, sh2])
+    p2b.InvBody[EquipSlot.LEFTHAND] = mace2.ID
+    p2b.InvBody[EquipSlot.RIGHTHAND] = sh2.ID
+    f2b.monsterData.add(index=11, name="Fallen One", x=19, y=8)
+    f2b.monsterData.add(index=12, name="Fallen One", x=19, y=9)
+    f2b.monsterData.add(index=13, name="Fallen One", x=19, y=11)
+    f2b.monsterData.add(index=14, name="Fallen One", x=19, y=12)
+    f2b.monsterData.add(index=15, name="Fallen Shaman", x=19, y=10)
+    mem2 = mapper2.update(f2b)
+    cmd2 = combat2.decide_combat(f2b, mapper2, mem2, cfg)
+    assert combat2._fallen_flee_window > 0
+    assert cmd2 is not None
+    if cmd2.WhichOneof("command") == "attackMonster":
+        assert cmd2.attackMonster.index == 15
+    else:
+        assert cmd2.WhichOneof("command") == "move" and cmd2.move.targetX > 15
+        assert combat2._last_target_index == 15
+
+    # 2b. Wall-backed Melee Rogue at (23,6) with Shaman at (23,11) steps sideways along the wall on _shaman_stall_ticks >= 8
+    mapper2b = FogOfWarMapper()
+    combat2b = TacticalCombatController()
+    f2w = _make_bot_frame(currlevel=2, px=23, py=6, hp=45, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(20, 27):
+        for y in range(5, 13):
+            solid = y == 5 or (y == 6 and x not in (22, 23, 24)) or (y == 7 and x != 23)
+            f2w.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    p2w = f2w.playerData[0]
+    f2w.itemData.extend([mace2, sh2])
+    p2w.InvBody[EquipSlot.LEFTHAND] = mace2.ID
+    p2w.InvBody[EquipSlot.RIGHTHAND] = sh2.ID
+    f2w.monsterData.add(index=21, name="Fallen One", x=23, y=7)
+    f2w.monsterData.add(index=22, name="Fallen Shaman", x=23, y=11)
+    mem2b = mapper2b.update(f2w)
+    combat2b._shaman_stall_pos = (23, 6)
+    combat2b._shaman_stall_ticks = 8
+    cmd2w = combat2b.decide_combat(f2w, mapper2b, mem2b, cfg)
+    assert cmd2w is not None and cmd2w.WhichOneof("command") == "move"
+    assert (cmd2w.move.targetX, cmd2w.move.targetY) in ((22, 6), (24, 6))
+
+    # 3. Melee Rogue in tight corridor (cur_open<=3) with 2 Fallen Ones + Shaman does NOT exit into open room (open_c>=4)
+    mapper3 = FogOfWarMapper()
+    combat3 = TacticalCombatController()
+    f3 = _make_bot_frame(currlevel=2, px=19, py=12, hp=45, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(15, 26):
+        for y in range(9, 16):
+            solid = y in (9, 15) or (x >= 19 and y != 12) or (x == 18 and y == 12)
+            f3.dPiece.add(x=x, y=y, solid=solid, type=10 if solid else 1)
+    p3 = f3.playerData[0]
+    mace3 = data_pb2.ItemData(ID=961, _itype=ItemType.MACE, _iName="Mace", _iMinDam=1, _iMaxDam=8, _iDurability=32, _iMaxDur=32, _iIdentified=True)
+    sh3 = data_pb2.ItemData(ID=962, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=16, _iMaxDur=16, _iIdentified=True)
+    f3.itemData.extend([mace3, sh3])
+    p3.InvBody[EquipSlot.LEFTHAND] = mace3.ID
+    p3.InvBody[EquipSlot.RIGHTHAND] = sh3.ID
+    f3.monsterData.add(index=1, name="Fallen One", x=20, y=12)
+    f3.monsterData.add(index=2, name="Fallen One", x=21, y=12)
+    f3.monsterData.add(index=3, name="Fallen Shaman", x=23, y=12)
+    mem3 = mapper3.update(f3)
+    combat3._shaman_stall_pos = (19, 12)
+    combat3._shaman_stall_ticks = 15
+    cmd3 = combat3.decide_combat(f3, mapper3, mem3, cfg)
+    assert cmd3 is None or cmd3.WhichOneof("command") != "move" or cmd3.move.targetX >= 19
+
+    # 4. L2 Rogue wearing a Buckler (14/16, max_dur=16) picks up a ground spare Buckler
+    km4 = KnapsackManager()
+    mapper4 = FogOfWarMapper()
+    f4 = _make_bot_frame(currlevel=2, px=10, py=10, hp=49, max_hp=49, hero_class=HeroClass.ROGUE)
+    for x in range(8, 15):
+        for y in range(8, 15):
+            f4.dPiece.add(x=x, y=y, solid=False, type=1)
+    p4 = f4.playerData[0]
+    p4.InvGrid[:] = [-1] * 40
+    eq_b = data_pb2.ItemData(ID=971, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=4, _iDurability=14, _iMaxDur=16, _iIdentified=True)
+    gr_b = data_pb2.ItemData(ID=972, _itype=ItemType.SHIELD, _iName="Buckler", _iAC=3, _iDurability=16, _iMaxDur=16, _iIdentified=True, _ix=11, _iy=10)
+    f4.itemData.extend([eq_b, gr_b])
+    p4.InvBody[EquipSlot.RIGHTHAND] = eq_b.ID
+    f4.groundItemID.append(gr_b.ID)
+    mem4 = mapper4.update(f4)
+    cmd4 = km4.maybe_pickup_loot(f4, mapper4, mem4, cfg)
+    assert cmd4 is not None and cmd4.WhichOneof("command") == "getItem" and cmd4.getItem.ID == gr_b.ID
+
+
+
+
+
 
 

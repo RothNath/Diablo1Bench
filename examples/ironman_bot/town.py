@@ -27,7 +27,7 @@ from dait.sdk import (
 )
 from examples.ironman_bot.config import BotConfig
 from examples.ironman_bot.mapper import FloorMemory, FogOfWarMapper
-from examples.ironman_bot.resources import effective_item_ac, find_free_grid_rect, item_grid_size
+from examples.ironman_bot.resources import effective_item_ac, find_free_grid_rect, is_two_handed_weapon, item_grid_size
 
 
 class TownWindowController:
@@ -287,6 +287,28 @@ class TownWindowController:
                     eq_shield_ac = max(eq_shield_ac, inv_ac)
             two_handed = cur_w is not None and cur_w._itype in {ItemType.BOW, ItemType.STAFF}
 
+            best_aff_body_price: int | None = None
+            if p._pClass == HeroClass.ROGUE and diff == 0 and not has_armor:
+                for sid_b in frame.storeItems:
+                    if sid_b in owned_set or sid_b not in items_by_id:
+                        continue
+                    sit_b = items_by_id[sid_b]
+                    if sit_b._itype not in {ItemType.LIGHT_ARMOR, ItemType.MEDIUM_ARMOR, ItemType.HEAVY_ARMOR}:
+                        continue
+                    price_b = int(sit_b._iValue)
+                    ac_b = int(sit_b._iAC) * (1.0 + max(0, int(sit_b._iPLAC)) / 100.0)
+                    if (
+                        price_b > 0
+                        and price_b <= avail_gold_for_gris
+                        and ac_b >= 5
+                        and sit_b._iMinStr <= p._pStrength
+                        and sit_b._iMinDex <= p._pDexterity
+                        and sit_b._iMinMag <= p._pMagic
+                        and _fits_in_inv(sit_b)
+                    ):
+                        if best_aff_body_price is None or price_b < best_aff_body_price:
+                            best_aff_body_price = price_b
+
             best_buy: tuple[float, int] | None = None
             for sid in frame.storeItems:
                 if sid in owned_set or sid not in items_by_id:
@@ -327,30 +349,43 @@ class TownWindowController:
                     eq_a = items_by_id.get(p.InvBody[6]) if len(p.InvBody) > 6 else None
                     ac = int(sit._iAC) * (1.0 + max(0, int(sit._iPLAC)) / 100.0)
                     eq_ac = (int(eq_a._iAC) * (1.0 + max(0, int(eq_a._iPLAC)) / 100.0)) if eq_a else 0.0
+                    eq_ac = max(eq_ac, float(eq_armor_ac))
                     sc_new = ac * 1.5 + _res_stat_score(sit)
-                    sc_eq = eq_ac * 1.5 + _res_stat_score(eq_a)
+                    sc_eq = max(eq_ac * 1.5 + _res_stat_score(eq_a), float(eq_armor_ac) * 1.5)
                     if (not has_armor and ac >= 1) or sc_new >= sc_eq + 6.0:
-                        gain = (sc_new - sc_eq) + (4.0 if not has_armor else 0.0)
+                        rogue_arm_bonus = 24.0 if (p._pClass == HeroClass.ROGUE and diff == 0 and not has_armor and ac >= 3) else 0.0
+                        gain = (sc_new - sc_eq) + (4.0 if not has_armor else 0.0) + rogue_arm_bonus
                 elif sit._itype == ItemType.HELM:
                     eq_h = items_by_id.get(p.InvBody[0]) if len(p.InvBody) > 0 else None
                     ac = int(sit._iAC) * (1.0 + max(0, int(sit._iPLAC)) / 100.0)
                     eq_ac = (int(eq_h._iAC) * (1.0 + max(0, int(eq_h._iPLAC)) / 100.0)) if eq_h else 0.0
+                    eq_ac = max(eq_ac, float(eq_helm_ac))
                     sc_new = ac * 1.4 + _res_stat_score(sit)
-                    sc_eq = eq_ac * 1.4 + _res_stat_score(eq_h)
+                    sc_eq = max(eq_ac * 1.4 + _res_stat_score(eq_h), float(eq_helm_ac) * 1.4)
                     if (not has_helm and ac >= 1) or sc_new >= sc_eq + 5.0:
                         gain = (sc_new - sc_eq) + (3.0 if not has_helm else 0.0)
                 elif sit._itype == ItemType.SHIELD and (
                     not two_handed
-                    or (diff >= 1 and is_fast_block and p._pClass in {HeroClass.ROGUE, HeroClass.SORCERER})
+                    or p._pClass == HeroClass.ROGUE
+                    or (diff >= 1 and is_fast_block and p._pClass == HeroClass.SORCERER)
                 ):
                     eq_sh_obj = items_by_id.get(p.InvBody[5]) if len(p.InvBody) > 5 else None
                     ac = int(sit._iAC) * (1.0 + max(0, int(sit._iPLAC)) / 100.0)
                     eq_ac = (int(eq_sh_obj._iAC) * (1.0 + max(0, int(eq_sh_obj._iPLAC)) / 100.0)) if eq_sh_obj else 0.0
+                    eq_ac = max(eq_ac, float(eq_shield_ac))
                     sc_new = ac * 1.3 + _res_stat_score(sit)
-                    sc_eq = eq_ac * 1.3 + _res_stat_score(eq_sh_obj)
+                    sc_eq = max(eq_ac * 1.3 + _res_stat_score(eq_sh_obj), float(eq_shield_ac) * 1.3)
                     eq_sh_name = ((eq_sh_obj._iIName or eq_sh_obj._iName) if eq_sh_obj else "").lower()
                     eq_has_fb = eq_sh_obj is not None and ("blocking" in eq_sh_name or "stormshield" in eq_sh_name)
-                    if is_fast_block and not eq_has_fb and not has_shield:
+                    if p._pClass == HeroClass.ROGUE and not has_shield and ac >= (1 if diff == 0 else 3):
+                        locks_out_body = (
+                            diff == 0
+                            and not has_armor
+                            and best_aff_body_price is not None
+                            and (avail_gold_for_gris - price < best_aff_body_price)
+                        )
+                        gain = ((20.0 if locks_out_body else 42.0) if diff == 0 else 24.0) + sc_new
+                    elif is_fast_block and not eq_has_fb and not has_shield:
                         gain = 25.0 + sc_new
                     elif is_fast_block and not eq_has_fb and ac >= max(6, eq_ac - 4):
                         gain = 20.0 + (sc_new - sc_eq)
@@ -368,8 +403,21 @@ class TownWindowController:
                     min_delta = 0.9 if (diff == 0 and eq_dam <= 3.0) else (0.0 if (spd_bonus > 0 and not cur_has_spd) else 2.0)
                     hit_bonus = max(0, int(sit._iPLToHit)) * 0.25
                     if dam >= eq_dam + min_delta or (spd_bonus >= 18.0 and not cur_has_spd):
-                        gain = (dam - eq_dam) * 14.0 + spd_bonus + hit_bonus + (10.0 if diff == 0 else 4.0)
-                elif sit._itype in {ItemType.SWORD, ItemType.MACE} and not two_handed and not body_armor_empty:
+                        gain = (dam - eq_dam) * (16.0 if diff == 0 else 14.0) + spd_bonus + hit_bonus + (46.0 if diff == 0 else 4.0)
+                elif sit._itype in {ItemType.SWORD, ItemType.MACE} and not is_two_handed_weapon(sit) and (
+                    (not two_handed and not body_armor_empty)
+                    or (
+                        p._pClass == HeroClass.ROGUE
+                        and two_handed
+                        and not any(
+                            iid in items_by_id
+                            and items_by_id[iid]._itype in {ItemType.SWORD, ItemType.MACE}
+                            and not is_two_handed_weapon(items_by_id[iid])
+                            for iid in p.InvList
+                            if iid >= 0
+                        )
+                    )
+                ):
                     # Prefer high-damage single-handed weapons so shield stays equipped
                     dam = _eff_dam(sit)
                     eq_dam = _eff_dam(cur_w)
@@ -378,7 +426,9 @@ class TownWindowController:
                         else (15.0 if "of speed" in lname else (8.0 if "of swiftness" in lname else 0.0))
                     )
                     hit_bonus = max(0, int(sit._iPLToHit)) * 0.25
-                    if dam >= eq_dam + 2.0 or (dam >= eq_dam and spd_bonus >= 15.0):
+                    if p._pClass == HeroClass.ROGUE and two_handed and diff == 0 and dam >= 4.0:
+                        gain = 18.0 + dam * 3.0 + spd_bonus + hit_bonus
+                    elif dam >= eq_dam + 2.0 or (dam >= eq_dam and spd_bonus >= 15.0):
                         gain = (dam - eq_dam) * 5.0 + spd_bonus + hit_bonus
                 if gain > 0.0 and (best_buy is None or gain > best_buy[0]):
                     best_buy = (gain, sit.ID)

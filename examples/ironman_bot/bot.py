@@ -12,6 +12,7 @@ from dait.constants import (
     DUR_INDESTRUCTIBLE,
     CursorId,
     EquipSlot,
+    HEALING_POTION_MISC_IDS,
     HeroClass,
     ItemMiscId,
     ItemQuality,
@@ -40,7 +41,11 @@ from examples.ironman_bot.combat import TacticalCombatController
 from examples.ironman_bot.config import BotConfig
 from examples.ironman_bot.inventory import KnapsackManager
 from examples.ironman_bot.mapper import FogOfWarMapper
-from examples.ironman_bot.resources import EpsilonResourceManager, _est_raw_item_stats
+from examples.ironman_bot.resources import (
+    EpsilonResourceManager,
+    _est_raw_item_stats,
+    is_two_handed_weapon,
+)
 from examples.ironman_bot.town import TownWindowController
 
 
@@ -629,15 +634,96 @@ class IronmanExampleBot:
             for sl in (EquipSlot.LEFTHAND, EquipSlot.HEAD, EquipSlot.BODY, EquipSlot.RIGHTHAND)
         )
         warrior_pre_engage_swap = (
-            p._pClass == HeroClass.WARRIOR
+            p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}
             and not in_immediate_melee
             and bool(active_monsters)
             and p.HoldItem < 0
             and self.resources.has_warrior_type_mismatch(frame, items_by_id, active_monsters)
         )
-        if in_immediate_melee or warrior_pre_engage_repair or warrior_pre_engage_swap or any_broken_def or ((p._pClass == HeroClass.SORCERER or holding_non_sorc_staff) and bool(active_monsters)):
+        rh_id_pe = p.InvBody[EquipSlot.RIGHTHAND] if len(p.InvBody) > EquipSlot.RIGHTHAND else -1
+        rh_it_pe = items_by_id.get(rh_id_pe)
+        rogue_missing_shield = (
+            p._pClass == HeroClass.ROGUE
+            and lh_it is not None
+            and lh_it._itype in {ItemType.SWORD, ItemType.MACE}
+            and not is_two_handed_weapon(lh_it)
+            and (rh_it_pe is None or rh_it_pe._itype != ItemType.SHIELD)
+            and any(
+                iid >= 0 and iid in items_by_id and items_by_id[iid]._itype == ItemType.SHIELD
+                for iid in p.InvList
+            )
+        )
+        rogue_needs_ms = (
+            p._pClass == HeroClass.ROGUE
+            and not bool(p.pManaShield)
+            and bool(int(p._pMemSpells) & (1 << (SpellID.MANA_SHIELD - 1)))
+            and raw_to_display_hp(p._pMana) >= 20
+            and self.resources._heal_cast_cooldown == 0
+        )
+        rogue_belt_low = (
+            p._pClass == HeroClass.ROGUE
+            and self.config.restock_belt_from_inventory
+            and sum(
+                1
+                for v in p.SpdList
+                if v >= 0 and v in items_by_id and items_by_id[v]._iMiscId in HEALING_POTION_MISC_IDS
+            ) < 2
+            and any(
+                iid >= 0 and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
+                for iid in p.InvList
+            )
+        )
+        _rogue_has_both_modes = (
+            p._pClass == HeroClass.ROGUE
+            and (
+                (lh_it is not None and lh_it._itype == ItemType.BOW)
+                or any(
+                    iid >= 0 and iid in items_by_id and items_by_id[iid]._itype == ItemType.BOW
+                    for iid in p.InvList
+                )
+            )
+            and (
+                (rh_it_pe is not None and rh_it_pe._itype == ItemType.SHIELD)
+                or any(
+                    iid >= 0 and iid in items_by_id and items_by_id[iid]._itype == ItemType.SHIELD
+                    for iid in p.InvList
+                )
+            )
+            and (
+                (lh_it is not None and lh_it._itype in {ItemType.SWORD, ItemType.MACE} and not is_two_handed_weapon(lh_it))
+                or any(
+                    iid >= 0
+                    and iid in items_by_id
+                    and items_by_id[iid]._itype in {ItemType.SWORD, ItemType.MACE}
+                    and not is_two_handed_weapon(items_by_id[iid])
+                    for iid in p.InvList
+                )
+            )
+        )
+        rogue_tactical_swap_check = (
+            _rogue_has_both_modes
+            and (
+                self.resources._rogue_mode_swap_cd == 0
+                or any(
+                    any(k in (m.name or "").lower() for k in ("black death", "shaman", "archer", "bow", "viper", "acid", "spitter", "succub", "witch"))
+                    for m in active_monsters
+                )
+            )
+        )
+        rogue_pre_engage_maint = (
+            p._pClass == HeroClass.ROGUE
+            and not in_immediate_melee
+            and bool(active_monsters)
+            and p.HoldItem < 0
+            and (rogue_missing_shield or rogue_needs_ms or rogue_belt_low or rogue_tactical_swap_check)
+        )
+        if in_immediate_melee or warrior_pre_engage_repair or warrior_pre_engage_swap or rogue_pre_engage_maint or any_broken_def or ((p._pClass == HeroClass.SORCERER or holding_non_sorc_staff) and bool(active_monsters)):
             emerg_eq = self.resources.maybe_maintain_equipment(
-                frame, self.config, in_combat=(in_immediate_melee or bool(near_repair_threat) or ranged_threat_vis), items_by_id=items_by_id, active_monsters=active_monsters
+                frame,
+                self.config,
+                in_combat=(in_immediate_melee or bool(near_repair_threat) or ranged_threat_vis or rogue_pre_engage_maint),
+                items_by_id=items_by_id,
+                active_monsters=active_monsters,
             )
             if emerg_eq is not None:
                 self._stalled_ticks = 0

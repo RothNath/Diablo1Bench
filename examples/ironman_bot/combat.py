@@ -34,6 +34,7 @@ HIGH_PRIORITY_MOB_SUBSTRS: tuple[str, ...] = (
     "shaman",
     "spitter",
     "archer",
+    "viper",
     "succub",
     "advocate",
     "mage",
@@ -163,6 +164,8 @@ class TacticalCombatController:
         self._shaman_stall_ticks: int = 0
         self._shaman_stall_retreat_ticks: int = 0
         self._archer_los_break_cd: int = 0
+        self._fallen_flee_window: int = 0
+        self._prev_fallen_indices: set[int] = set()
 
     def _local_player(self, frame: game_pb2.FrameUpdate):
         for p in frame.playerData:
@@ -294,10 +297,72 @@ class TacticalCombatController:
                 it = items_by_id.get(p.InvBody[slot])
                 if it is not None and it._itype == ItemType.BOW and (it._iDurability > 0 or it._iMaxDur == 255):
                     has_bow = True
-        if p._pClass == HeroClass.WARRIOR:
+        if p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}:
             return has_bow, False
         can_cast_spell = self._ranged_spell_choice(p, items_by_id=items_by_id) is not None
         return has_bow, can_cast_spell
+
+    def _rogue_premelee_spell_choice(
+        self,
+        p,
+        *,
+        items_by_id: dict[int, data_pb2.ItemData],
+        target,
+        nearby_pack: int,
+        target_dist: int,
+        has_bow: bool,
+        hp_pct: float,
+        heal_pots_left: int,
+        ranged_visible: int,
+    ) -> tuple[int, int] | None:
+        """Select an offensive Rogue spell when safe without enabling Sorcerer kiting."""
+        if p._pClass != HeroClass.ROGUE or target is None or target_dist > 7 or ranged_visible >= 2:
+            return None
+        if not has_bow and target_dist <= 1:
+            return None
+        choice = self._ranged_spell_choice(
+            p,
+            items_by_id=items_by_id,
+            target=target,
+            nearby_pack=nearby_pack,
+            target_dist=target_dist,
+        )
+        if choice is None or choice[1] != int(SpellType.SPELL):
+            return None
+        sp_id, sp_type = choice
+        sp_cost = _SPELL_MANA_COSTS.get(sp_id, 6)
+        mana = raw_to_display_hp(p._pMana)
+        mem_mask = int(p._pMemSpells)
+        has_heal_mem = bool(mem_mask & (1 << (SpellID.HEALING - 1)))
+        has_ms_mem = bool(mem_mask & (1 << (SpellID.MANA_SHIELD - 1)))
+        if has_ms_mem and not bool(p.pManaShield):
+            reserve = 20
+        elif has_heal_mem and (hp_pct < 0.85 or heal_pots_left <= 3):
+            reserve = 12
+        else:
+            reserve = 0
+        if sp_id == int(SpellID.HOLY_BOLT) and BLACK_DEATH_SUBSTR in (target.name or "").lower():
+            reserve = 0
+        if mana < sp_cost + reserve:
+            return None
+        if has_bow:
+            lh_it = (
+                items_by_id.get(p.InvBody[EquipSlot.LEFTHAND])
+                if len(p.InvBody) > EquipSlot.LEFTHAND
+                else None
+            )
+            bow_max = int(lh_it._iMaxDam) if lh_it is not None else 4
+            if sp_id == int(SpellID.HOLY_BOLT):
+                pass
+            elif sp_id in {int(SpellID.FIREBALL), int(SpellID.CHAIN_LIGHTNING), int(SpellID.LIGHTNING)} and (
+                nearby_pack >= 2 or bool(target.unique)
+            ):
+                pass
+            elif sp_id in {int(SpellID.FIREBOLT), int(SpellID.CHARGED_BOLT)} and bow_max <= 5:
+                pass
+            else:
+                return None
+        return (sp_id, sp_type)
 
     def _is_butcher_ready(
         self,
@@ -382,6 +447,8 @@ class TacticalCombatController:
         self._rogue_door_blind_shots = 0
         self._rogue_door_shot_cd = 0
         self._rogue_door_cooldown = 0
+        self._fallen_flee_window = 0
+        self._prev_fallen_indices.clear()
 
     def _find_rogue_door_pullback(
         self,
@@ -415,7 +482,7 @@ class TacticalCombatController:
 
         best: tuple[int, int] | None = None
         best_score: tuple[int, int, int] = (999, 999, 999)
-        for dist in (2, 3, 4):
+        for dist in (2, 3, 4, 5):
             cx, cy = dx_d + sdx * dist, dy_d + sdy * dist
             # Prefer straight along the axis, then slight 1-tile lateral offset if straight is blocked
             for lat in (0, 1, -1):
@@ -430,7 +497,7 @@ class TacticalCombatController:
                     continue
                 if any(max(abs(mx - tx), abs(my - ty)) <= 1 for mx, my in monster_positions):
                     continue
-                score = (abs(lat), abs(dist - 3), max(abs(tx - px), abs(ty - py)))
+                score = (abs(lat), abs(dist - 4), max(abs(tx - px), abs(ty - py)))
                 if score < best_score:
                     best_score = score
                     best = cand
@@ -482,6 +549,8 @@ class TacticalCombatController:
             self._retreat_dest_floor = floor_key
             self._retreat_dest_counts.clear()
             self._archer_los_break_cd = 0
+            self._fallen_flee_window = 0
+            self._prev_fallen_indices.clear()
         for mid in list(self._ignored_monsters):
             if self._ignored_monsters[mid] <= 1:
                 self._ignored_monsters.pop(mid, None)
@@ -500,6 +569,7 @@ class TacticalCombatController:
         self._rogue_door_shot_cd = max(0, self._rogue_door_shot_cd - 1)
         self._shaman_stall_retreat_ticks = max(0, self._shaman_stall_retreat_ticks - 1)
         self._archer_los_break_cd = max(0, self._archer_los_break_cd - 1)
+        self._fallen_flee_window = max(0, self._fallen_flee_window - 1)
 
         p = self._local_player(frame)
         if p is None:
@@ -514,7 +584,8 @@ class TacticalCombatController:
         if self._retreat_xp_mark >= 0 and xp_now > self._retreat_xp_mark:
             self._retreat_dest_counts.clear()
         self._retreat_xp_mark = xp_now
-        if xp_now > self._last_combat_xp:
+        xp_gained_this_call = xp_now > self._last_combat_xp
+        if xp_gained_this_call:
             self._last_combat_xp = xp_now
             self._swings_on_target = 0
         for mid in list(self._pulled_monster_memory):
@@ -534,6 +605,19 @@ class TacticalCombatController:
             self._swings_on_target = 0
             self._stalemate_avoid.clear()
             return None
+
+        _fallen_non_shaman_substrs = ("fallen", "carver", "devil kin", "dark one")
+        active_ids = {m.index for m in active_monsters}
+        cur_fallen_close = {
+            m.index
+            for m in active_monsters
+            if "shaman" not in (m.name or "").lower()
+            and any(sub in (m.name or "").lower() for sub in _fallen_non_shaman_substrs)
+            and max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 6
+        }
+        if xp_gained_this_call and any(fid not in active_ids for fid in self._prev_fallen_indices):
+            self._fallen_flee_window = 4 if config.wait_while_busy else 18
+        self._prev_fallen_indices = cur_fallen_close
 
         # Always engage adjacent monsters (and non-boss monsters at dist<=2) even if previously ignored for chase stalling
         _boss_skip_substrs = ("butcher", "leoric", "skeleton king")
@@ -608,13 +692,44 @@ class TacticalCombatController:
             any(sub in (m.name or "").lower() for sub in ("fallen", "carver", "devil kin", "dark one"))
             for m in adjacent_monsters
         )
-        if not has_ranged and shaman_nearby and in_funnel and len(adjacent_monsters) <= 1 and _resurrectable_adj:
+        _rogue_shaman_los_clear = False
+        if p._pClass == HeroClass.ROGUE and has_bow:
+            for m_sh in active_monsters:
+                if "shaman" not in (m_sh.name or "").lower():
+                    continue
+                sx_s, sy_s = int(m_sh.x), int(m_sh.y)
+                sd_s = max(abs(sx_s - px), abs(sy_s - py))
+                if sd_s > 7 or not mapper.has_missile_los(mem, (px, py), (sx_s, sy_s)):
+                    continue
+                if sd_s <= 1:
+                    _rogue_shaman_los_clear = True
+                    break
+                dx_s, dy_s = sx_s - px, sy_s - py
+                inv_s = 1.0 / float(sd_s)
+                if not any(
+                    (int(round(px + dx_s * (step_i * inv_s))), int(round(py + dy_s * (step_i * inv_s)))) in monster_positions
+                    for step_i in range(1, sd_s)
+                ):
+                    _rogue_shaman_los_clear = True
+                    break
+        _shaman_stall_ok = (
+            shaman_nearby
+            and in_funnel
+            and len(adjacent_monsters) <= 1
+            and _resurrectable_adj
+            and (
+                (not has_ranged)
+                or (p._pClass == HeroClass.ROGUE and has_bow and not _rogue_shaman_los_clear)
+            )
+        )
+        shaman_stall_thresh = (8 if config.wait_while_busy else 16) if p._pClass == HeroClass.ROGUE else 24
+        if _shaman_stall_ok:
             if self._shaman_stall_pos == (px, py):
                 self._shaman_stall_ticks += 1
             else:
                 self._shaman_stall_pos = (px, py)
                 self._shaman_stall_ticks = 0
-            if self._shaman_stall_ticks >= 24:
+            if self._shaman_stall_ticks >= shaman_stall_thresh:
                 shaman_mobs = [
                     m for m in active_monsters
                     if "shaman" in (m.name or "").lower()
@@ -623,7 +738,7 @@ class TacticalCombatController:
                 if shaman_mobs:
                     sx_avg = sum(int(m.x) for m in shaman_mobs) / float(len(shaman_mobs))
                     sy_avg = sum(int(m.y) for m in shaman_mobs) / float(len(shaman_mobs))
-                    cur_sdist = max(abs(px - sx_avg), abs(py - sy_avg))
+                    cur_sdist2 = (px - sx_avg) ** 2 + (py - sy_avg) ** 2
                     cur_open = mapper.open_neighbor_count(mem, px, py)
                     hp_pct_s = raw_to_display_hp(p._pHitPoints) / float(max(1, raw_to_display_hp(p._pMaxHP)))
                     non_shaman_aggro = [
@@ -638,13 +753,21 @@ class TacticalCombatController:
                             continue
                         if not mapper.is_diag_clear(mem, px, py, dx, dy, monster_positions):
                             continue
-                        cand_sdist = max(abs(nx - sx_avg), abs(ny - sy_avg))
-                        if cand_sdist <= cur_sdist:
+                        cand_sdist2 = (nx - sx_avg) ** 2 + (ny - sy_avg) ** 2
+                        if cand_sdist2 <= cur_sdist2 + 1e-6:
                             continue
                         adj_c = sum(1 for mx, my in monster_positions if max(abs(mx - nx), abs(my - ny)) <= 1)
                         if adj_c >= 2:
                             continue
                         open_c = mapper.open_neighbor_count(mem, nx, ny)
+                        if (
+                            p._pClass == HeroClass.ROGUE
+                            and cur_open <= 3
+                            and open_c >= 4
+                            and not mapper.is_behind_doorway_funnel(mem, nx, ny, monster_positions)
+                            and len(non_shaman_aggro) >= 2
+                        ):
+                            continue
                         if (
                             cur_open <= 2
                             and open_c >= 4
@@ -674,11 +797,18 @@ class TacticalCombatController:
                             continue
                         is_chk_c = 1 if mapper.is_doorway_choke(mem, nx, ny) else 0
                         vis_c = 1 if cand in mem.visited_tiles else 0
-                        key = (is_chk_c, -adj_c, -open_c, cand_sdist, vis_c)
+                        key = (is_chk_c, -adj_c, -open_c, cand_sdist2, vis_c)
                         if key > best_key:
                             best_key = key
                             best_pull = cand
-                    self._shaman_stall_ticks = 0
+                    if (
+                        best_pull is not None
+                        and p._pClass == HeroClass.ROGUE
+                        and max(abs(best_pull[0] - sx_avg), abs(best_pull[1] - sy_avg)) <= 6.0
+                    ):
+                        self._shaman_stall_ticks = 10
+                    else:
+                        self._shaman_stall_ticks = 0
                     if best_pull is not None:
                         self._shaman_stall_retreat_ticks = 30
                         self.is_retreating = True
@@ -871,7 +1001,7 @@ class TacticalCombatController:
         _sh_id_c = p.InvBody[EquipSlot.RIGHTHAND] if len(p.InvBody) > EquipSlot.RIGHTHAND else -1
         _sh_it_c = items_by_id.get(_sh_id_c) if (_sh_id_c >= 0 and items_by_id is not None) else None
         has_active_shield = (
-            p._pClass == HeroClass.WARRIOR
+            p._pClass in {HeroClass.WARRIOR, HeroClass.ROGUE}
             and _sh_it_c is not None
             and _sh_it_c._itype == ItemType.SHIELD
             and (_sh_it_c._iMaxDur == DUR_INDESTRUCTIBLE or _sh_it_c._iMaxDur <= 0 or _sh_it_c._iDurability > 0)
@@ -970,7 +1100,7 @@ class TacticalCombatController:
             )
         )
         _ranged_pull_substrs = (
-            "archer", "bow", "spitter", "acid", "succub", "witch",
+            "archer", "bow", "viper", "spitter", "acid", "succub", "witch",
             "advocate", "mage", "cabalist", "magistrate", "counsellor",
             "shaman", "lightning demon",
         )
@@ -992,14 +1122,61 @@ class TacticalCombatController:
             "shaman" in m.name.lower() and open_path_len.get(m.index, 99) <= 11
             for m in candidate_monsters
         )
+        _all_fallen_or_shaman = (
+            bool(reachable_aggro)
+            and all(
+                any(
+                    sub in (m.name or "").lower()
+                    for sub in ("fallen", "carver", "devil kin", "dark one", "shaman")
+                )
+                for m in reachable_aggro
+            )
+            and not any(m.unique for m in reachable_aggro)
+        )
+        _ranged_non_shaman = sum(
+            1
+            for m in active_monsters
+            if "shaman" not in (m.name or "").lower()
+            and any(
+                sub in (m.name or "").lower()
+                for sub in (
+                    "archer", "bow", "viper", "spitter", "acid", "succub",
+                    "witch", "advocate", "mage", "counsel", "magistrate",
+                )
+            )
+            and max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 8
+        )
+        _shaman_open_dist = min(
+            (open_path_len.get(m.index, 99) for m in candidate_monsters if "shaman" in (m.name or "").lower()),
+            default=99,
+        )
+        _close_fallen_d2 = any(
+            "shaman" not in (m.name or "").lower()
+            and max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 2
+            for m in reachable_aggro
+        )
+        fallen_flee_shaman_rush = (
+            self._fallen_flee_window > 0
+            and len(adjacent_monsters) == 0
+            and hp_pct >= 0.45
+            and _all_fallen_or_shaman
+            and _ranged_non_shaman == 0
+            and _shaman_open_dist <= 7
+            and not _close_fallen_d2
+        )
         can_rush_shaman = (
             not has_ranged
             and has_nearby_shaman
             and hp_pct >= 0.45
-            and len(reachable_aggro) <= 3
             and (
-                len(adjacent_monsters) == 0
-                or (len(adjacent_monsters) == 1 and len(reachable_nearby) <= 2)
+                (
+                    len(reachable_aggro) <= 3
+                    and (
+                        len(adjacent_monsters) == 0
+                        or (len(adjacent_monsters) == 1 and len(reachable_nearby) <= 2)
+                    )
+                )
+                or fallen_flee_shaman_rush
             )
         )
         pull_deeper_corridor = (
@@ -1119,7 +1296,7 @@ class TacticalCombatController:
                             if self._retreat_stall_ticks <= retreat_stall_limit:
                                 dest_repeats = self._retreat_dest_counts.get(choke_tile, 0) + 1
                                 self._retreat_dest_counts[choke_tile] = dest_repeats
-                                if dest_repeats >= 3:
+                                if dest_repeats >= (6 if p._pClass == HeroClass.ROGUE else 3):
                                     self._retreat_cooldown = 40
                                     self._escape_cooldown = 20
                                     self._active_choke_goal = None
@@ -1195,6 +1372,11 @@ class TacticalCombatController:
 
         # Rogue doorway pullback & firing-through-doorway ambush (with timeout + blind wake-up shots into the dark)
         if p._pClass == HeroClass.ROGUE and has_bow and config.use_doorway_kiting:
+            ranged_pack_no_melee = ranged_visible >= 2 and not any(
+                max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 5
+                and not any(sub in (m.name or "").lower() for sub in _ranged_pull_substrs)
+                for m in reachable_aggro
+            )
             # Cancel ambush if an enemy gets adjacent or cooldown is active
             if adjacent_monsters:
                 if self._rogue_door_ambush is not None:
@@ -1261,6 +1443,7 @@ class TacticalCombatController:
                 and not adjacent_monsters
                 and los_ranged_targets
                 and not in_tight_choke
+                and not ranged_pack_no_melee
             ):
                 # Rogue stepped through a doorway and spotted an enemy: check for a doorway behind her to back through
                 nearest_m = min(
@@ -1302,6 +1485,7 @@ class TacticalCombatController:
                 and not adjacent_monsters
                 and mapper.is_true_doorway(mem, px, py)
                 and (los_ranged_targets or reachable_aggro)
+                and not ranged_pack_no_melee
             ):
                 # Standing right in the doorway and sees an enemy: back up through it and fire through!
                 m_ref = min(
@@ -1323,6 +1507,11 @@ class TacticalCombatController:
                         return cmd_move(p_back[1][0], p_back[1][1])
 
         # Hold an already-occupied doorway choke while monsters visibly close in
+        heal_pots_left = sum(
+            1
+            for iid in list(p.SpdList) + list(p.InvList)
+            if iid >= 0 and items_by_id is not None and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
+        )
         ranged_los_count = sum(
             1
             for m in reachable_aggro
@@ -1389,6 +1578,51 @@ class TacticalCombatController:
                         self._preswing_streak += 1
                         self._moves_since_attack = 0
                         return cmd_attack_xy(preswing[0], preswing[1])
+                if not has_ranged and p._pClass == HeroClass.ROGUE:
+                    snipe_cands = [
+                        (max(abs(int(m.x) - px), abs(int(m.y) - py)), int(m.index), m)
+                        for m in active_monsters
+                        if 2 <= max(abs(int(m.x) - px), abs(int(m.y) - py)) <= 7
+                        and mapper.has_missile_los(mem, (px, py), (int(m.x), int(m.y)))
+                        and not _ray_blocked_by_mob(int(m.x), int(m.y))
+                    ]
+                    if snipe_cands:
+                        snipe_cands.sort(
+                            key=lambda item: (
+                                0
+                                if (
+                                    BLACK_DEATH_SUBSTR in (item[2].name or "").lower()
+                                    or any(sub in (item[2].name or "").lower() for sub in HIGH_PRIORITY_MOB_SUBSTRS)
+                                )
+                                else 1,
+                                item[0],
+                                item[1],
+                            )
+                        )
+                        d_snipe, _, m_snipe = snipe_cands[0]
+                        snipe_pack = sum(
+                            1
+                            for m in candidate_monsters
+                            if max(abs(int(m.x) - int(m_snipe.x)), abs(int(m.y) - int(m_snipe.y))) <= 3
+                        )
+                        snipe_choice = self._rogue_premelee_spell_choice(
+                            p,
+                            items_by_id=items_by_id,
+                            target=m_snipe,
+                            nearby_pack=snipe_pack,
+                            target_dist=d_snipe,
+                            has_bow=False,
+                            hp_pct=hp_pct,
+                            heal_pots_left=heal_pots_left,
+                            ranged_visible=ranged_visible,
+                        )
+                        if snipe_choice is not None:
+                            sp_id, sp_type = snipe_choice
+                            if p._pRSpell != sp_id or p._pRsplType != sp_type:
+                                return cmd_set_spell(sp_id, sp_type)
+                            self._last_target_index = m_snipe.index
+                            self._moves_since_attack = 0
+                            return cmd_cast_monster(m_snipe.index)
                 return None
 
         if adjacent_monsters:
@@ -1402,11 +1636,6 @@ class TacticalCombatController:
         _lh_id_cb = p.InvBody[EquipSlot.LEFTHAND] if len(p.InvBody) > EquipSlot.LEFTHAND else -1
         _lh_item_cb = items_by_id.get(_lh_id_cb) if (_lh_id_cb >= 0 and items_by_id is not None) else None
         _lh_max_dam_cb = int(_lh_item_cb._iMaxDam) if _lh_item_cb is not None else 0
-        heal_pots_left = sum(
-            1
-            for iid in list(p.SpdList) + list(p.InvList)
-            if iid >= 0 and items_by_id is not None and iid in items_by_id and items_by_id[iid]._iMiscId in HEALING_POTION_MISC_IDS
-        )
         rogue_undergeared_l1 = (
             p._pClass == HeroClass.ROGUE
             and has_bow
@@ -1448,7 +1677,7 @@ class TacticalCombatController:
         # wait briefly so their chase AI pulls them around the corner 1-by-1.
         if (not has_ranged or ((has_bow or p._pClass == HeroClass.SORCERER) and not los_ranged_targets)) and not adjacent_monsters and self._corner_ambush_ticks > 0:
             _ranged_substrs_ambush = (
-                "archer", "bow", "spitter", "acid", "succub", "witch",
+                "archer", "bow", "viper", "spitter", "acid", "succub", "witch",
                 "advocate", "mage", "cabalist", "magistrate", "counsellor",
                 "shaman", "lightning demon",
             )
@@ -1497,7 +1726,7 @@ class TacticalCombatController:
         # straight corridors/doorway mouths for strict 0-LoS cover) or with 1 non-ranged melee mob adjacent
         # so melee mobs follow around the corner and archers switch to chase AI.
         _ranged_substrs_los = (
-            "archer", "bow", "spitter", "acid", "succub", "witch",
+            "archer", "bow", "viper", "spitter", "acid", "succub", "witch",
             "advocate", "mage", "cabalist", "magistrate", "counsellor",
             "shaman", "lightning demon",
         )
@@ -1660,11 +1889,11 @@ class TacticalCombatController:
                     self._archer_los_break_cd = 12 if (ranged_visible >= 2 and hp_pct < 0.65) else 32
 
         # 2-tick worst-case burst stop-loss gate: disengage before eating fatal multi-mob burst
-        # (Disabled for Shield Warrior: PM_WALK drops shield block to 0% and triggers chain PM_GOTHIT)
+        # (Disabled for Shield Warrior/Rogue: PM_WALK drops shield block to 0% and triggers chain PM_GOTHIT)
         if (
             frame.currlevel >= 5
             and self._bd_kite_cooldown == 0
-            and not (p._pClass == HeroClass.WARRIOR and has_active_shield)
+            and not has_active_shield
             and (len(adjacent_monsters) >= 1 or (not has_ranged and ranged_visible >= 2))
             and not (in_door_gap and len(adjacent_monsters) <= 1)
         ):
@@ -1927,7 +2156,22 @@ class TacticalCombatController:
                 bd_prio = 2
             stalemate_prio = 1 if m.index in self._stalemate_avoid else 0
             boss_prio = 0 if (is_boss_fight and m.unique) else 1
-            caster_prio = 0 if (_is_high_priority_caster(m) and eff_dist <= 5) else 1
+            caster_prio = (
+                0
+                if (
+                    _is_high_priority_caster(m)
+                    and (
+                        eff_dist <= 5
+                        or (
+                            (has_bow or p._pClass == HeroClass.ROGUE)
+                            and dist <= 7
+                            and mapper.has_missile_los(mem, (px, py), (int(m.x), int(m.y)))
+                            and not _ray_blocked_by_mob(int(m.x), int(m.y))
+                        )
+                    )
+                )
+                else 1
+            )
             focus_prio = 0 if m.index == self._last_target_index else 1
             return (bd_prio, stalemate_prio, boss_prio, caster_prio, eff_dist, focus_prio, m.index)
 
@@ -2023,7 +2267,8 @@ class TacticalCombatController:
         )
         t_lname = (target.name or "").lower()
         if (
-            p._pClass == HeroClass.SORCERER
+            p._pClass in {HeroClass.SORCERER, HeroClass.ROGUE}
+            and (p._pClass != HeroClass.ROGUE or len(adjacent_monsters) <= 1)
             and self._stone_curse_cooldown == 0
             and bool(int(p._pMemSpells) & (1 << (SpellID.STONE_CURSE - 1)))
             and raw_to_display_hp(p._pMana) >= 50
@@ -2091,31 +2336,26 @@ class TacticalCombatController:
 
         if (
             p._pClass == HeroClass.ROGUE
-            and has_bow
             and tdist <= 7
-            and bool(int(p._pMemSpells) & (1 << (SpellID.HOLY_BOLT - 1)))
+            and (len(adjacent_monsters) == 0 or has_bow)
             and mapper.has_missile_los(mem, (px, py), (int(target.x), int(target.y)))
             and not _ray_blocked_by_mob(int(target.x), int(target.y))
-            and any(
-                sub in t_lname
-                for sub in (
-                    "leoric", "skeleton king", BLACK_DEATH_SUBSTR, "skeleton",
-                    "zombie", "ghoul", "rotting", "corpse", "burning dead",
-                    "horror", "lich", "knight", "lord",
-                )
-            )
-            and (
-                "leoric" in t_lname
-                or "skeleton king" in t_lname
-                or BLACK_DEATH_SUBSTR in t_lname
-                or target.unique
-            )
         ):
-            has_heal_mem = bool(int(p._pMemSpells) & (1 << (SpellID.HEALING - 1)))
-            hb_mana_reserve = 12 if (has_heal_mem and (hp_pct < 0.85 or heal_pots_left <= 2)) else 0
-            if raw_to_display_hp(p._pMana) >= 7 + hb_mana_reserve:
-                if p._pRSpell != SpellID.HOLY_BOLT or p._pRsplType != SpellType.SPELL:
-                    return cmd_set_spell(SpellID.HOLY_BOLT, SpellType.SPELL)
+            rogue_sp = self._rogue_premelee_spell_choice(
+                p,
+                items_by_id=items_by_id,
+                target=target,
+                nearby_pack=nearby_pack,
+                target_dist=tdist,
+                has_bow=has_bow,
+                hp_pct=hp_pct,
+                heal_pots_left=heal_pots_left,
+                ranged_visible=ranged_visible,
+            )
+            if rogue_sp is not None:
+                sp_id, sp_type = rogue_sp
+                if p._pRSpell != sp_id or p._pRsplType != sp_type:
+                    return cmd_set_spell(sp_id, sp_type)
                 self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
                 self._last_target_index = target.index
                 self._moves_since_attack = 0
@@ -2151,7 +2391,7 @@ class TacticalCombatController:
             tname_l = (target.name or "").lower()
             is_ranged_kiter = any(
                 sub in tname_l
-                for sub in ("archer", "bow", "spitter", "acid", "succub", "witch", "advocate", "shaman")
+                for sub in ("archer", "bow", "viper", "spitter", "acid", "succub", "witch", "advocate", "shaman")
             )
             if not is_ranged_kiter and BLACK_DEATH_SUBSTR not in tname_l:
                 preswing = self._find_melee_preswing_tile(mem, px, py, [target], monster_positions)
@@ -2166,7 +2406,7 @@ class TacticalCombatController:
         # Kiter corner-pinning: angle around ranged kiters to herd them into walls/corners
         if not has_ranged and 2 <= tdist <= 5:
             tname_pin = (target.name or "").lower()
-            if any(sub in tname_pin for sub in ("archer", "bow", "spitter", "acid", "succub", "witch", "advocate", "shaman")):
+            if any(sub in tname_pin for sub in ("archer", "bow", "viper", "spitter", "acid", "succub", "witch", "advocate", "shaman")):
                 pin_step = self._find_kiter_pin_step(mapper, mem, px, py, int(target.x), int(target.y), monster_positions)
                 if pin_step is not None:
                     self._bd_kite_cooldown = max(0, self._bd_kite_cooldown - 1)
@@ -2278,7 +2518,7 @@ class TacticalCombatController:
                     for step in path[1 : min(len(path), 4)]
                 )
             )
-            _kiter_substrs = ("archer", "bow", "spitter", "acid", "succub", "witch", "advocate", "shaman")
+            _kiter_substrs = ("archer", "bow", "viper", "spitter", "acid", "succub", "witch", "advocate", "shaman")
             straight_kiter_charge = (
                 not has_ranged
                 and not adjacent_monsters
@@ -2482,7 +2722,13 @@ class TacticalCombatController:
                     if is_td:
                         choke_bonus = 14.0
                     elif open_neighbors <= 2:
-                        choke_bonus = -28.0
+                        if mapper is not None and any(
+                            mapper.is_true_doorway(mem, cand[0] + ox, cand[1] + oy)
+                            for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                        ):
+                            choke_bonus = 6.0
+                        else:
+                            choke_bonus = -28.0
                     room_bonus = 0.0 if is_td else open_r2 * 0.45
                 score = (
                     min_dist * 4.0

@@ -1774,6 +1774,9 @@ class InteractiveDAPIServer:
                         total_t = self._attack_action_ticks(is_bow=True, use_spell=False)
                         self._action_ticks_left = total_t
                         self._attack_hit_tick = max(1, total_t // 2)
+                    else:
+                        if self.rng.random() < (1.0 / 40.0):
+                            self._wear_slot(EquipSlot.LEFTHAND)
             elif (not is_bow) and max(abs(tx - self.px), abs(ty - self.py)) <= 1:
                 self._pending_attack_target = None
                 self._pending_attack_xy = (tx, ty)
@@ -2554,6 +2557,9 @@ class InteractiveDAPIServer:
         else:
             if is_bow:
                 target = self._find_ray_blocker(fmap, target)
+                # DevilutionX / Jarulf 3.7.1: bows lose 1 durability at 1/40 chance on fire (hit or miss)
+                if self.rng.random() < (1.0 / 40.0):
+                    self._wear_slot(EquipSlot.LEFTHAND)
             pl_hit = 0
             total_dex_hit = self.base_dex
             for iid_h in self.inv_body:

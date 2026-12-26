@@ -441,3 +441,50 @@ def test_unidentified_cursed_item_affixes_inactive_until_identified() -> None:
     assert sim._total_str() == base_str - 10
     assert sim._total_dex() == base_dex - 5
     assert sum(it.pl_fr for it in sim._iter_active_equipped()) == base_fr - 20
+
+
+def test_sim_bow_durability_wear_matches_devilutionx() -> None:
+    """DevilutionX / Jarulf 3.7.1: bows wear 1 durability at 1/40 chance per fired arrow (hit or miss)."""
+    from dait.constants import DUR_INDESTRUCTIBLE
+    from dait.simulator.interactive_sim import _SimMonster
+
+    sim = InteractiveDAPIServer(seed=77, hero_class=HeroClass.ROGUE, max_ticks=500)
+    sim.start_sync()
+    sim._descend_to(1)
+    fmap = sim._current_floor()
+    fmap.monsters.clear()
+    # Find a clear 4-tile horizontal LOS line from player
+    for dx in range(1, 5):
+        fmap.solid.discard((sim.px + dx, sim.py))
+    dummy = _SimMonster(
+        index=950, name="Skeleton", x=sim.px + 4, y=sim.py, hp=5000, max_hp=5000, min_dam=1, max_dam=2, xp=10
+    )
+    fmap.monsters.append(dummy)
+    fmap.rebuild_spatial_index()
+
+    bow = sim.items[sim.inv_body[EquipSlot.LEFTHAND]]
+    assert bow.itype == ItemType.BOW
+    bow.durability = 30
+    bow.max_dur = 30
+
+    for _ in range(400):
+        sim._resolve_player_attack(fmap, dummy, is_bow=True, use_spell=False)
+    lost = 30 - bow.durability
+    assert bow.durability < 30
+    assert 3 <= lost <= 22
+
+    # Indestructible bow never wears
+    bow.durability = DUR_INDESTRUCTIBLE
+    bow.max_dur = DUR_INDESTRUCTIBLE
+    for _ in range(200):
+        sim._resolve_player_attack(fmap, dummy, is_bow=True, use_spell=False)
+    assert bow.durability == DUR_INDESTRUCTIBLE
+
+    # Broken (0-durability) bow contributes no weapon damage (unarmed only)
+    bow.max_dur = 30
+    bow.durability = 0
+    broken_min, broken_max, _ = sim._player_stats()
+    sim.inv_body[EquipSlot.LEFTHAND] = -1
+    unarmed_min, unarmed_max, _ = sim._player_stats()
+    assert (broken_min, broken_max) == (unarmed_min, unarmed_max)
+
