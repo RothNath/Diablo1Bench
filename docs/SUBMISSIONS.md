@@ -14,7 +14,7 @@ auto-merged and published to the leaderboard.
 ## Workflow
 
 1. Develop and train your agent on the simulator (`dait play-llm` / `dait play-expert --backend sim`).
-2. Download the official prebuilt **DevilutionX + DAPI** binary for Linux or Windows from the
+2. Download the official prebuilt **DevilutionX + DAPI** binary for Linux, Windows, or macOS (Apple Silicon) from the
    [`engine-v1-dapi`](https://github.com/RothNath/Diablo1Bench/releases/tag/engine-v1-dapi) release
    (see [`docs/DEVILUTIONX_SETUP.md`](DEVILUTIONX_SETUP.md)) and run through `dait proxy` /
    `dait play-llm` / `dait play-expert` with attestation flags

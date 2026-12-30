@@ -8,18 +8,27 @@
 
 ### Option A: Download Prebuilt Official Binaries (Recommended for Protocol v1)
 
-Protocol `v1` pins the exact SHA-256 hashes of the official prebuilt Linux (`x86_64`) and Windows (`x64`) binaries (containing **zero copyrighted Diablo assets**). Download the archive for your OS from the [`engine-v1-dapi`](https://github.com/RothNath/Diablo1Bench/releases/tag/engine-v1-dapi) GitHub Release:
+Protocol `v1` pins the exact SHA-256 hashes of the official prebuilt Linux (`x86_64`), Windows (`x64`), and macOS (Apple Silicon `arm64`) binaries (containing **zero copyrighted Diablo assets**). Download the archive for your OS from the [`engine-v1-dapi`](https://github.com/RothNath/Diablo1Bench/releases/tag/engine-v1-dapi) GitHub Release:
 
 - **Linux (`x86_64`, Ubuntu 24.04):** `devilutionx-dapi-linux-x86_64.tar.gz` (`sha256: 2f3436b6609cbbb7a7f83a5051855ad320419d5098085e8072d4caae19599862`)
 - **Windows (`x64`, static):** `devilutionx-dapi-windows-x64.zip` (`sha256: ffc77c229c23e72c159a36c3c03407048a2ad866f879ad7742d1e1cd5837b4f5`)
+- **macOS (Apple Silicon `arm64`, standalone `.app`):** `devilutionx-dapi-macos-arm64.tar.gz` (`sha256: 25caaa89838b21f7a80c5b823e2b429907034432a5e4a70d67bce5c00764ad09`)
 
-Extract the archive (keeping the bundled non-copyrighted `assets/` folder next to `devilutionx` / `devilutionx.exe`) and supply your own legally obtained retail `DIABDAT.MPQ`.
+Extract the archive (keeping the bundled non-copyrighted `assets/` folder next to `devilutionx` / `devilutionx.exe`, or keeping `devilutionx.app` intact on macOS) and supply your own legally obtained retail `DIABDAT.MPQ`.
 
 On Ubuntu 24.04, install the runtime shared libraries required by the prebuilt Linux binary:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   libsdl2-2.0-0 libsodium23 libprotobuf-lite32t64 libpng16-16t64 libbz2-1.0
+```
+
+On macOS (Apple Silicon), the `.app` bundle is ad-hoc signed with all `.dylib`s bundled inside `Contents/Frameworks/`. Clear Gatekeeper quarantine once after extracting, and pass the inner Mach-O binary to `--engine-binary`:
+
+```bash
+xattr -dr com.apple.quarantine devilutionx.app
+# Pass this path to dait:
+# --engine-binary /path/to/devilutionx.app/Contents/MacOS/devilutionx
 ```
 
 ### Option B: Clone & Build from Source (`NiteKat/devilutionX` PR `#7983`)
