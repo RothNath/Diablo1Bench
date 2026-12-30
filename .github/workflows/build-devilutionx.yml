@@ -59,6 +59,10 @@ jobs:
           cp devilutionX/build/devilutionx dist/linux/
           if [ -f devilutionX/build/devilutionx.mpq ]; then
             cp devilutionX/build/devilutionx.mpq dist/linux/
+          elif [ -d devilutionX/build/assets ]; then
+            cp -r devilutionX/build/assets dist/linux/assets
+          else
+            cp -r devilutionX/assets dist/linux/assets
           fi
           sha256sum dist/linux/devilutionx | awk '{print $1 "  devilutionx (linux-x86_64)"}' > dist/linux-binary.sha256
           tar -czf dist/devilutionx-dapi-linux-x86_64.tar.gz -C dist/linux .
@@ -111,6 +115,12 @@ jobs:
             Copy-Item devilutionX/build/Release/devilutionx.mpq dist/windows/
           } elseif (Test-Path devilutionX/build/devilutionx.mpq) {
             Copy-Item devilutionX/build/devilutionx.mpq dist/windows/
+          } elseif (Test-Path devilutionX/build/Release/assets) {
+            Copy-Item -Recurse devilutionX/build/Release/assets dist/windows/assets
+          } elseif (Test-Path devilutionX/build/assets) {
+            Copy-Item -Recurse devilutionX/build/assets dist/windows/assets
+          } else {
+            Copy-Item -Recurse devilutionX/assets dist/windows/assets
           }
           $hash = (Get-FileHash -Algorithm SHA256 dist/windows/devilutionx.exe).Hash.ToLower()
           "$hash  devilutionx.exe (windows-x64)" | Set-Content -Encoding utf8 dist/windows-binary.sha256

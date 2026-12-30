@@ -51,11 +51,19 @@ def _xdotool_type(display: str, text: str, delay: float = 0.25) -> None:
     time.sleep(delay)
 
 
-def _navigate_to_loopback_tristram(display: str) -> bool:
+CLASS_KEY_STEPS: dict[str, list[str]] = {
+    "warrior": ["Return"],
+    "rogue": ["Down", "Return"],
+    "sorcerer": ["Down", "Down", "Return"],
+}
+
+
+def _navigate_to_loopback_tristram(display: str, hero_class: str = "warrior") -> bool:
     time.sleep(1.5)
     _xdotool(display, "Down", "Return", delay=0.55)
     _xdotool(display, "Down", "Down", "Return", delay=0.55)
-    _xdotool(display, "Return", "Return", delay=0.45)
+    # Empty save_dir skips Hero List directly to Choose Class.
+    _xdotool(display, *CLASS_KEY_STEPS[hero_class], delay=0.45)
     _xdotool_type(display, "Runner", delay=0.25)
     _xdotool(display, "Return", delay=0.55)
     _xdotool(display, "Return", delay=0.45)
@@ -70,6 +78,7 @@ def _navigate_to_loopback_tristram(display: str) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Quiet live DevilutionX + DAPI scratch run.")
+    parser.add_argument("--hero-class", choices=["warrior", "rogue", "sorcerer"], default="warrior")
     parser.add_argument("--max-ticks", type=int, default=60000)
     parser.add_argument("--server-tps", type=int, default=255)
     parser.add_argument("--timeout", type=int, default=600)
@@ -122,7 +131,7 @@ def main() -> None:
             stderr=subprocess.STDOUT,
         )
 
-        if not _navigate_to_loopback_tristram(display):
+        if not _navigate_to_loopback_tristram(display, ns.hero_class):
             print(f"FAIL: DevilutionX failed to reach Tristram (log: {run_tmp / 'devilutionx.log'})")
             sys.exit(1)
 

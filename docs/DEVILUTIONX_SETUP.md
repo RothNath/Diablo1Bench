@@ -13,7 +13,14 @@ Protocol `v1` pins the exact SHA-256 hashes of the official prebuilt Linux (`x86
 - **Linux (`x86_64`, Ubuntu 24.04):** `devilutionx-dapi-linux-x86_64.tar.gz` (`sha256: 2f3436b6609cbbb7a7f83a5051855ad320419d5098085e8072d4caae19599862`)
 - **Windows (`x64`, static):** `devilutionx-dapi-windows-x64.zip` (`sha256: 0d8533f972124e0ea98e40a0a71fc70dc003a5b39bf8b2f2a9b4f58c39994a30`)
 
-Extract the archive and supply your own legally obtained retail `DIABDAT.MPQ`.
+Extract the archive (keeping the bundled non-copyrighted `assets/` folder next to `devilutionx` / `devilutionx.exe`) and supply your own legally obtained retail `DIABDAT.MPQ`.
+
+On Ubuntu 24.04, install the runtime shared libraries required by the prebuilt Linux binary:
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  libsdl2-2.0-0 libsodium23 libprotobuf-lite32t64 libpng16-16t64 libbz2-1.0
+```
 
 ### Option B: Clone & Build from Source (`NiteKat/devilutionX` PR `#7983`)
 
