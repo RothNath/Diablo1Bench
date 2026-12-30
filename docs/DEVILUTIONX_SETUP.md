@@ -11,7 +11,7 @@
 Protocol `v1` pins the exact SHA-256 hashes of the official prebuilt Linux (`x86_64`) and Windows (`x64`) binaries (containing **zero copyrighted Diablo assets**). Download the archive for your OS from the [`engine-v1-dapi`](https://github.com/RothNath/Diablo1Bench/releases/tag/engine-v1-dapi) GitHub Release:
 
 - **Linux (`x86_64`, Ubuntu 24.04):** `devilutionx-dapi-linux-x86_64.tar.gz` (`sha256: 2f3436b6609cbbb7a7f83a5051855ad320419d5098085e8072d4caae19599862`)
-- **Windows (`x64`, static):** `devilutionx-dapi-windows-x64.zip` (`sha256: 0d8533f972124e0ea98e40a0a71fc70dc003a5b39bf8b2f2a9b4f58c39994a30`)
+- **Windows (`x64`, static):** `devilutionx-dapi-windows-x64.zip` (`sha256: ffc77c229c23e72c159a36c3c03407048a2ad866f879ad7742d1e1cd5837b4f5`)
 
 Extract the archive (keeping the bundled non-copyrighted `assets/` folder next to `devilutionx` / `devilutionx.exe`) and supply your own legally obtained retail `DIABDAT.MPQ`.
 
