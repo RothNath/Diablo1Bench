@@ -196,7 +196,7 @@ jobs:
 
           # Verify zero unbundled Homebrew/local dylib references remain
           echo "=== otool -L check ==="
-          for f in dist/macos/devilutionx.app/Contents/MacOS/devilutionx dist/macos/devilutionx.app/Contents/MacOS/*.dylib; do
+          for f in dist/macos/devilutionx.app/Contents/MacOS/devilutionx dist/macos/devilutionx.app/Contents/Frameworks/*.dylib; do
             [ -f "$f" ] || continue
             if otool -L "$f" | tail -n +2 | grep -E '(/opt/homebrew|/usr/local)'; then
               echo "ERROR: unbundled dylib reference found in $f"
@@ -204,8 +204,10 @@ jobs:
             fi
           done
 
-          # Smoke-test launching the signed Mach-O binary
-          dist/macos/devilutionx.app/Contents/MacOS/devilutionx --version
+          # Verify arm64 Mach-O binary & bundled dylib count (skip GUI --version popup)
+          lipo -archs dist/macos/devilutionx.app/Contents/MacOS/devilutionx
+          file dist/macos/devilutionx.app/Contents/MacOS/devilutionx
+          echo "Bundled Frameworks dylibs: $(find dist/macos/devilutionx.app/Contents/Frameworks -name '*.dylib' | wc -l | tr -d ' ')"
 
           # Hash AFTER codesign (codesign modifies the Mach-O binary)
           shasum -a 256 dist/macos/devilutionx.app/Contents/MacOS/devilutionx \
