@@ -277,6 +277,50 @@ def test_observer_closed_vs_open_door_devilutionx_wire() -> None:
     assert by_idx[109]["door_state"] == 1
 
 
+def test_observer_ac_and_item_durability() -> None:
+    from dait.constants import DUR_INDESTRUCTIBLE, ItemType
+    from dait.llm.observer import DirectPlayMemory, build_observation_dict, fmt_item
+    from dait.proto import data_pb2
+    from dait.simulator.interactive_sim import _SimItem
+
+    # Simulator sets total AC in _pArmorClass and leaves _pIAC = 0
+    f_sim = _make_frame(px=65, py=53)
+    f_sim.playerData[0]._pArmorClass = 7
+    f_sim.playerData[0]._pIAC = 0
+    mem_sim = DirectPlayMemory()
+    mem_sim.update(f_sim)
+    assert build_observation_dict(f_sim, mem_sim)["hero"]["ac"] == 7
+
+    # Live DevilutionX splits base AC (_pArmorClass) and item AC (_pIAC)
+    f_dx = _make_frame(px=65, py=53)
+    f_dx.playerData[0]._pArmorClass = 4
+    f_dx.playerData[0]._pIAC = 3
+    mem_dx = DirectPlayMemory()
+    mem_dx.update(f_dx)
+    assert build_observation_dict(f_dx, mem_dx)["hero"]["ac"] == 7
+
+    # fmt_item omits durability for MISC/GOLD/RING/AMULET, shows normal & IND otherwise
+    pot = data_pb2.ItemData(ID=1, _iName="Potion of Healing", _itype=ItemType.MISC, _iDurability=30, _iMaxDur=30)
+    gold = data_pb2.ItemData(ID=2, _iName="Gold", _itype=ItemType.GOLD, _iValue=100, _iDurability=30, _iMaxDur=30)
+    ring = data_pb2.ItemData(ID=3, _iName="Ring", _itype=ItemType.RING, _iDurability=30, _iMaxDur=30)
+    amulet = data_pb2.ItemData(ID=4, _iName="Amulet", _itype=ItemType.AMULET, _iDurability=30, _iMaxDur=30)
+    shield = data_pb2.ItemData(ID=5, _iName="Buckler", _itype=ItemType.SHIELD, _iAC=3, _iDurability=16, _iMaxDur=16)
+    ind_sword = data_pb2.ItemData(
+        ID=6, _iName="Sword", _itype=ItemType.SWORD, _iDurability=DUR_INDESTRUCTIBLE, _iMaxDur=DUR_INDESTRUCTIBLE
+    )
+
+    for non_dur in (pot, gold, ring, amulet):
+        assert "dur=" not in fmt_item(non_dur)
+    assert "dur=16/16" in fmt_item(shield)
+    assert "dur=IND" in fmt_item(ind_sword)
+
+    # Simulator items zero durability on non-durable types
+    sim_pot = _SimItem(id=1, name="Potion of Healing", itype=ItemType.MISC)
+    sim_gold = _SimItem(id=2, name="Gold", itype=ItemType.GOLD)
+    assert sim_pot.durability == 0 and sim_pot.max_dur == 0
+    assert sim_gold.durability == 0 and sim_gold.max_dur == 0
+
+
 def test_controller_spell_aliases() -> None:
     from dait.constants import SpellID
     from dait.llm.controller import _resolve_spell_id

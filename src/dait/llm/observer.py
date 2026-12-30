@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from dait.constants import (
+    DUR_INDESTRUCTIBLE,
     HERO_CLASS_NAMES,
     ItemMiscId,
     ItemQuality,
@@ -96,8 +97,11 @@ def fmt_item(it: Any) -> str:
         tags.append(f"dmg={it._iMinDam}-{it._iMaxDam}")
     if it._iAC > 0:
         tags.append(f"AC={it._iAC}")
-    if it._iMaxDur > 0:
-        tags.append(f"dur={it._iDurability}/{it._iMaxDur}")
+    if it._itype not in {ItemType.MISC, ItemType.GOLD, ItemType.RING, ItemType.AMULET}:
+        if it._iMaxDur == DUR_INDESTRUCTIBLE:
+            tags.append("dur=IND")
+        elif it._iMaxDur > 0:
+            tags.append(f"dur={it._iDurability}/{it._iMaxDur}")
     if it._iMaxCharges > 0:
         tags.append(f"chg={it._iCharges}/{it._iMaxCharges}")
     if it._iMiscId == ItemMiscId.IMISC_STAFF and it._iSpell > 0:
@@ -356,7 +360,7 @@ def build_observation_dict(
             "max_hp": max_hp,
             "mp": mp,
             "max_mp": max_mp,
-            "ac": int(p._pIAC),
+            "ac": int(p._pArmorClass) + int(p._pIAC),
             "str": int(p._pStrength),
             "mag": int(p._pMagic),
             "dex": int(p._pDexterity),

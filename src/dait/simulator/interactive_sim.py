@@ -118,6 +118,11 @@ class _SimItem:
     min_mag: int = 0
     iname: str = ""
 
+    def __post_init__(self) -> None:
+        if self.itype in {ItemType.MISC, ItemType.GOLD, ItemType.RING, ItemType.AMULET}:
+            self.durability = 0
+            self.max_dur = 0
+
     def to_proto(self, *, partial: bool = False) -> data_pb2.ItemData:
         p = data_pb2.ItemData()
         p.ID = self.id

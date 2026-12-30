@@ -150,7 +150,7 @@ The exported `leaderboard.html` renders clickable **Official Run Deaths** cards,
 ### 5. Re-analyze Any Saved Telemetry JSONL
 
 ```bash
-dait autopsy runs/demo/runs/<run_id>/telemetry.jsonl \
+dait autopsy runs/sim/<run_id>/telemetry.jsonl \
   --json-out autopsy.json \
   --md-out autopsy.md \
   --html-out autopsy.html
@@ -161,9 +161,9 @@ If sibling `death_snapshot.json` or `death_clip.{webm,mp4}` files exist in `<run
 ### 6. Verify, Inspect & Render Match Replays (`.dait.gz`)
 
 ```bash
-dait replay verify runs/demo/runs/<run_id>/replay.dait.gz --db runs/demo/ledger.sqlite
-dait replay inspect runs/demo/runs/<run_id>/replay.dait.gz --floor 1
-dait replay render runs/demo/runs/<run_id>/replay.dait.gz --db runs/demo/ledger.sqlite --out replay.html
+dait replay verify runs/sim/<run_id>/replay.dait.gz --db sim_ledger.sqlite
+dait replay inspect runs/sim/<run_id>/replay.dait.gz --floor 1
+dait replay render runs/sim/<run_id>/replay.dait.gz --db sim_ledger.sqlite --out replay.html
 ```
 
 ### 7. Attach to Real DevilutionX + DAPI
@@ -250,7 +250,7 @@ dait play-expert --backend sim --hero-class rogue --seed 101 --bot examples.iron
 
 ## Roadmap
 
-**Live Now (`Protocol v1` / `v0.5.0`):** Real DevilutionX + DAPI 11-rule enforcement, Nightmare Gate-Reopen, realistic fast training simulator, dual Track A/B starter baselines, and automated GitHub PR validation, scoring, auto-merge, and live leaderboard publishing.
+**Live Now (`Protocol v1` / `v0.5.1`):** Real DevilutionX + DAPI 11-rule enforcement, Nightmare Gate-Reopen, realistic fast training simulator, dual Track A/B starter baselines, and automated GitHub PR validation, scoring, auto-merge, and live leaderboard publishing.
 
 **Next Up (Protocol v1)**
 - **Reference Track A Direct API Runner & Multi-Model Suite:** Lightweight zero-heuristic API runner (sliding window + LLM scratchpad + `batch`) to benchmark frontier LLMs head-to-head on Track A.
