@@ -50,13 +50,16 @@ mkdir -p /tmp/dx_config /tmp/dx_save
 cp docker/official_diablo.ini /tmp/dx_config/diablo.ini
 chmod 0444 /tmp/dx_config/diablo.ini
 
-SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./build/devilutionx \
+# Desktop (Linux/Windows): launch with a window so you can click Multiplayer -> New Hero
+./build/devilutionx \
   --diablo \
   --data-dir /path/to/mpq \
   --config-dir /tmp/dx_config \
   --save-dir /tmp/dx_save \
   -n
 ```
+
+*(For headless Linux servers without a monitor, launch inside `Xvfb` as shown in Section 4 — see `scripts/dx_quiet.py` for an automated menu-navigation example. Avoid `SDL_VIDEODRIVER=dummy` unless automating input without a window.)*
 
 Start a **Multiplayer** game with a brand-new Level 1 Warrior, Rogue, or Sorcerer on Normal difficulty (`gameMode=1`, `gnDifficulty=0`, `currlevel=0`, empty stash).
 

@@ -109,7 +109,7 @@ Or omit `--bot` to listen on `--listen-port 1026` for any external TCP `DAPIClie
 ```bash
 dait play-expert --backend devilutionx \
   --agent-id ironman-bot \
-  --engine-host 127.0.0.1 --engine-port 1025 \
+  --engine-host 127.0.0.1 --engine-port 0 \
   --engine-binary /path/to/devilutionx \
   --diabdat-mpq /path/to/DIABDAT.MPQ \
   --config-ini docker/official_diablo.ini \

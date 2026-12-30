@@ -93,12 +93,13 @@ See [docs/RULESET.md](docs/RULESET.md) for complete FSM transition rules and edg
 
 ## Quickstart
 
-### 1. Install & Compile Upstream DAPI Schemas
+### 1. Install
 
 ```bash
-pip install -e ".[dev]"
-python3 scripts/compile_protos.py
+pip install -e .
 ```
+
+*(Compiled `*_pb2.py` schemas are already committed under `src/dait/proto/`. Install `pip install -e ".[dev]"` to run `pytest`, and only run `python3 scripts/compile_protos.py` if you modify `.proto` files.)*
 
 ### 2. Run the Full Verification Suite (No `DIABDAT.MPQ` Needed)
 
@@ -242,7 +243,7 @@ To stress-test the evaluator end-to-end against both the simulator and live head
 
 ```bash
 # Run the standalone Example Ironman Bot via Track B CLI on the simulator
-dait play-expert --backend sim --class rogue --seed 101 --bot examples.ironman_bot.run_bot:run_bot_async
+dait play-expert --backend sim --hero-class rogue --seed 101 --bot examples.ironman_bot.run_bot:run_bot_async
 ```
 
 ---
