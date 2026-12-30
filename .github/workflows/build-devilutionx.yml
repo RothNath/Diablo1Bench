@@ -148,7 +148,7 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS (arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     if: inputs.platforms == 'all' || inputs.platforms == 'macos-arm64'
     steps:
       - name: Install build dependencies (Homebrew)
