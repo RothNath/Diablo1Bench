@@ -127,14 +127,22 @@ def _render(data: dict, spec: ProtocolSpec) -> str:
     empty_msg = (
         "No submissions yet — official v1 submissions open January 1, 2027."
         if spec.status != "final"
-        else "No submissions yet — be the first to submit a verified 5-attempt run."
+        else "No submissions yet — open a GitHub PR to be auto-scored on this track."
     )
-    draft_banner = (
+    status_banner = (
         '<div class="banner"><strong>Official v1 submissions open January 1, 2027.</strong> '
         "Protocol is currently in pre-launch draft while final retail MPQ and engine hashes are pinned. "
         "Train on the fast simulator and test your DevilutionX + DAPI setup now.</div>"
         if spec.status != "final"
-        else ""
+        else '<div class="banner banner-open">'
+        '<div class="banner-body">'
+        "<strong>Public Submissions Open · Automated GitHub Scoring</strong><br>"
+        "Open a pull request with your packaged real-DevilutionX run (fork PRs welcome). "
+        "GitHub Actions validates hashes &amp; receipts, comments your score, auto-merges on pass, "
+        "and updates this leaderboard automatically."
+        "</div>"
+        f'<a class="cta" href="{repo}/blob/main/docs/SUBMISSIONS.md">Submit via GitHub PR &rarr;</a>'
+        "</div>"
     )
     llm_table = _render_table(llm_entries, show_model=True, empty_msg=empty_msg)
     expert_table = _render_table(expert_entries, show_model=False, empty_msg=empty_msg)
@@ -161,6 +169,11 @@ def _render(data: dict, spec: ProtocolSpec) -> str:
   a:hover {{ text-decoration: underline; }}
   .lead {{ color: var(--muted); margin: 1rem 0; max-width: 78ch; }}
   .banner {{ background: #261b17; border: 1px solid #6b3528; border-left: 4px solid var(--accent); padding: 0.85rem 1rem; border-radius: 6px; margin: 1rem 0 1.25rem; }}
+  .banner-open {{ background: #14211b; border: 1px solid rgba(62,168,107,0.45); border-left: 4px solid var(--ok); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; }}
+  .banner-body {{ flex: 1 1 360px; font-size: 0.93rem; }}
+  .banner-body strong {{ color: #6ee09c; }}
+  .cta {{ display: inline-block; background: var(--gold); color: #161311; font-weight: 700; font-size: 0.9rem; padding: 0.5rem 1rem; border-radius: 999px; white-space: nowrap; transition: filter 0.15s ease; }}
+  .cta:hover {{ filter: brightness(1.08); text-decoration: none; }}
   .rules {{ display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 1rem 0 1.5rem; }}
   .pill {{ background: var(--panel); border: 1px solid var(--border); border-radius: 999px; padding: 0.25rem 0.75rem; font-size: 0.84rem; color: var(--muted); }}
   .filters {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 1.25rem 0 0.5rem; }}
@@ -204,7 +217,7 @@ def _render(data: dict, spec: ProtocolSpec) -> str:
     training tool and is never scored.
   </p>
 
-  {draft_banner}
+  {status_banner}
 
   <div class="rules">
     <span class="pill">Score: Best Max Depth (L1–L48)</span>

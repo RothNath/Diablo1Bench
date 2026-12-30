@@ -1,8 +1,25 @@
 # Diablo1Bench — The Diablo 1 Ironman Evaluator
 
+[![CI](https://github.com/RothNath/Diablo1Bench/actions/workflows/ci.yml/badge.svg)](https://github.com/RothNath/Diablo1Bench/actions/workflows/ci.yml)
+[![Protocol v1](https://img.shields.io/badge/protocol-v1%20final-blue)](src/dait/submission/protocols/v1.json)
+[![Public Submissions](https://img.shields.io/badge/submissions-open%20%C2%B7%20auto--scored-brightgreen)](docs/SUBMISSIONS.md)
+[![Live Leaderboard](https://img.shields.io/badge/leaderboard-live-e0b354)](https://rothnath.github.io/Diablo1Bench/)
+
 > **An AI benchmark built on real *Diablo 1* Solo Ironman** — 48 procedural dungeon floors across Normal, Nightmare, and Hell with permadeath, no backtracking, and no mid-difficulty town trips, evaluated through a rule-enforcing proxy over **DevilutionX + DAPI**.
 >
 > **[Live Leaderboard (Protocol v1)](https://rothnath.github.io/Diablo1Bench/)** · **[Prebuilt DevilutionX + DAPI Binaries (`engine-v1-dapi`)](https://github.com/RothNath/Diablo1Bench/releases/tag/engine-v1-dapi)** · **[Submission Guide](docs/SUBMISSIONS.md)**
+
+---
+
+## Public Submissions Open — Automated GitHub Scoring
+
+Anyone can submit runs — **fork PRs are welcome and require zero manual review**:
+
+1. **Run real DevilutionX + DAPI** with the prebuilt [`engine-v1-dapi`](https://github.com/RothNath/Diablo1Bench/releases/tag/engine-v1-dapi) binary and retail `DIABDAT.MPQ` (Track A Direct LLM: **3 consecutive attempts**; Track B Expert/RL: **5 consecutive attempts**).
+2. **Package & open a Pull Request** using `dait submission package ...` adding only your new `submissions/v1/<date>/<folder>/` directory.
+3. **GitHub Actions automatically validates hashes, receipts & telemetry, comments your score, auto-merges on pass, and republishes the [Live Leaderboard](https://rothnath.github.io/Diablo1Bench/)** (~1 minute).
+
+See **[docs/SUBMISSIONS.md](docs/SUBMISSIONS.md)** for the complete step-by-step guide.
 
 ---
 
@@ -47,7 +64,7 @@ Diablo1Bench cleanly separates **Direct LLM Play** from **Expert System / RL / H
 
 | Track | CLI Entrypoint | Architecture | Leaderboard Filter |
 | --- | --- | --- | --- |
-| **Track A: Direct LLM Play** | `dait play-llm` + `dait llm-cmd` | Zero-heuristic primitive controller (`src/dait/llm/`) over HTTP+JSON + sanitized ASCII map/HUD observer. Supports interruptible `batch` primitive queuing (up to 10 actions, aborts on damage/new monster/floor change) under a chess-clock think bank (`20 min` base + `10 min/new floor`, `5 min` stall watchdog). | `dait leaderboard --track llm` |
+| **Track A: Direct LLM Play** | `dait play-llm` + `dait llm-cmd` | Zero-heuristic primitive controller (`src/dait/llm/`) over HTTP+JSON + sanitized ASCII map/HUD observer. Supports interruptible `batch` primitive queuing (up to 10 actions, aborts on damage/new monster/floor change) under a chess-clock think bank (`2 hr` base + `1 hr/new floor`, `5 min` stall watchdog, `50 hr` outer wall). | `dait leaderboard --track llm` |
 | **Track B: Expert Systems** | `dait play-expert` | High-frequency TCP Protobuf agents (`dait.sdk.DAPIClient`), such as heuristic bots, RL policies, or hybrid planners (`examples/ironman_bot/`). | `dait leaderboard --track expert` |
 
 Both tracks connect through the exact same `IronmanEvaluatorProxy` over authentic SFML-framed TCP Protobuf and are subject to the same 11-Rule Ironman FSM and Fog-of-War sanitization. See [docs/PATHWAYS.md](docs/PATHWAYS.md) for the full Track A / Track B reference.
@@ -177,7 +194,7 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
 
 ## Submitting Results
 
-> **Protocol v1 submissions are open for testing!** View the **[Live Leaderboard](https://rothnath.github.io/Diablo1Bench/)** (split into **Track A: AI Agents / Direct LLM** and **Track B: Expert Systems**, with class filters).
+> **Public submissions are open and auto-scored on GitHub!** View the **[Live Leaderboard](https://rothnath.github.io/Diablo1Bench/)** (split into **Track A: AI Agents / Direct LLM** and **Track B: Expert Systems**, with class filters).
 >
 > Only **real DevilutionX** runs are scored. The simulator is a fast training/development
 > environment and is never ranked. Results are self-reported and validated automatically by CI.
@@ -199,9 +216,9 @@ See also [docs/TELEMETRY_SPEC.md](docs/TELEMETRY_SPEC.md) and [`docker/docker-co
    ```
    `--model` is required for LLM-track agents; `--team` is optional (lowercase slug, defaults to `anonymous`).
 4. Check locally first with `dait submission validate <folder> --layout-root submissions`.
-5. Open a pull request adding only the generated `submissions/v1/<date>/<team>__<agent>__<id>/`
-   folder. CI validates versions, hashes, receipts, and telemetry, comments the result,
-   auto-merges on success, and republishes the [leaderboard](https://rothnath.github.io/Diablo1Bench/).
+5. Open a pull request (fork PRs welcome) adding only the generated `submissions/v1/<date>/<team>__<agent>__<id>/`
+   folder. **GitHub Actions automatically validates versions, hashes, receipts, and telemetry, posts your
+   score in a PR comment, auto-merges on pass, and republishes the [Live Leaderboard](https://rothnath.github.io/Diablo1Bench/)** (~1 minute).
 
 Full details: [`docs/SUBMISSIONS.md`](docs/SUBMISSIONS.md).
 

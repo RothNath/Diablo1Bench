@@ -1,6 +1,6 @@
 # Submitting Results (Protocol v1)
 
-> **Protocol v1 is live!** View the **[Live Leaderboard](https://rothnath.github.io/Diablo1Bench/)**
+> **Public Submissions Open — Automated GitHub Scoring & Auto-Merge!** View the **[Live Leaderboard](https://rothnath.github.io/Diablo1Bench/)**
 > (split into **Track A: AI Agents / Direct LLM** and **Track B: Expert Systems**, with class filters).
 >
 > **Only real DevilutionX runs are scored.** The simulator is a fast, realistic *training and
@@ -30,6 +30,13 @@ auto-merged and published to the leaderboard.
 5. Validate locally (`dait submission validate submissions/v1/<date>/<folder> --layout-root submissions`),
    then open a pull request adding only that generated folder. The bot validates it, comments the
    result, auto-merges on success, and republishes the leaderboard.
+
+## What happens when you open a PR
+
+1. **PR scope check:** Verifies the PR only adds new files inside one `submissions/v1/<date>/<folder>/` directory. Fork PRs are supported safely via `pull_request_target` (trusted base-branch code reads PR files strictly as JSON/gzip data).
+2. **Automated scoring & validation:** Runs `dait submission validate` to check protocol version, harness/MPQ/engine/INI hashes, receipt SHA-256 hash chain, and telemetry consistency.
+3. **Automated PR comment:** Posts a pass/fail report with your computed score (`best_depth`, `total_xp`, `mean_depth`) or actionable error details.
+4. **Auto-merge & live publish:** Passing PRs are automatically squash-merged and the GitHub Pages [Live Leaderboard](https://rothnath.github.io/Diablo1Bench/) republishes in ~1 minute.
 
 ## Repository layout
 

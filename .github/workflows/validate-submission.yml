@@ -57,6 +57,7 @@ jobs:
           git checkout pr -- submissions/
 
       - name: Validate
+        id: validate
         run: |
           set -o pipefail
           status=0
@@ -71,10 +72,38 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
         run: |
-          if [ -s report.txt ]; then body="$(cat report.txt)"; else body="Rejected before validation (see workflow log)."; fi
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          report_path = Path("report.txt")
+          body = report_path.read_text(encoding="utf-8").strip() if report_path.exists() else ""
+          if not body:
+              body = "Rejected before validation (see workflow log)."
+
+          if os.environ.get("VALIDATE_OUTCOME") == "success":
+              header = (
+                  "### Diablo1Bench Submission Check — PASSED ✅\n\n"
+                  "This PR is being **auto-merged**, and the "
+                  "[Live Leaderboard](https://rothnath.github.io/Diablo1Bench/) "
+                  "will republish automatically."
+              )
+          else:
+              header = (
+                  "### Diablo1Bench Submission Check — FAILED ❌\n\n"
+                  "See [`docs/SUBMISSIONS.md`](https://github.com/RothNath/Diablo1Bench/blob/main/docs/SUBMISSIONS.md) "
+                  "and re-check locally with `dait submission validate <folder> --layout-root submissions`."
+              )
+
+          fence = "```"
+          while fence in body:
+              fence += "`"
+          Path("comment.md").write_text(f"{header}\n\n{fence}\n{body}\n{fence}\n", encoding="utf-8")
+          PY
           gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }} \
-            --body "$(printf '### DAIT submission check\n```\n%s\n```' "$body")"
+            --body-file comment.md
 
       - name: Auto-merge
         if: success()
