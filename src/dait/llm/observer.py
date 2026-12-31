@@ -297,6 +297,58 @@ def _build_ascii_map(
     return lines, mob_entries, obj_entries, trig_entries, gitem_entries
 
 
+def _fmt_duration(seconds: float) -> str:
+    total = int(max(0.0, seconds))
+    if total >= 3600:
+        return f"{total // 3600}h{(total % 3600) // 60:02d}m"
+    if total >= 60:
+        return f"{total // 60}m{total % 60:02d}s"
+    return f"{total}s"
+
+
+def _fmt_increment(seconds: float) -> str:
+    total = int(max(0.0, seconds))
+    if total >= 3600 and total % 3600 == 0:
+        return f"{total // 3600}h"
+    if total >= 60 and total % 60 == 0:
+        return f"{total // 60}m"
+    return _fmt_duration(seconds)
+
+
+def format_clock_line(clock: dict[str, Any] | None) -> str | None:
+    """Format a compact one-line summary of proxy clock budgets for Track A."""
+    if not clock:
+        return None
+    parts: list[str] = []
+    if clock.get("think_remaining_s") is not None and clock.get("think_budget_s") is not None:
+        think_s = (
+            f"think={_fmt_duration(clock['think_remaining_s'])}"
+            f"/{_fmt_duration(clock['think_budget_s'])}"
+        )
+        per_flr = float(clock.get("think_per_floor_s") or 0.0)
+        if per_flr > 0:
+            think_s += f" (+{_fmt_increment(per_flr)}/floor)"
+        parts.append(think_s)
+    if clock.get("wall_remaining_s") is not None and clock.get("wall_budget_s") is not None:
+        parts.append(
+            f"wall={_fmt_duration(clock['wall_remaining_s'])}"
+            f"/{_fmt_duration(clock['wall_budget_s'])}"
+        )
+    stall_bits: list[str] = []
+    if clock.get("stall_wall_remaining_s") is not None:
+        stall_bits.append(_fmt_duration(clock["stall_wall_remaining_s"]))
+    if clock.get("stall_ticks_remaining") is not None:
+        stall_bits.append(f"{int(clock['stall_ticks_remaining'])}t")
+    if stall_bits:
+        parts.append("stall=" + "|".join(stall_bits))
+    if clock.get("in_town_window") and clock.get("town_ticks_remaining") is not None:
+        if clock.get("town_ticks_budget") is not None:
+            parts.append(f"town={int(clock['town_ticks_remaining'])}/{int(clock['town_ticks_budget'])}t")
+        else:
+            parts.append(f"town={int(clock['town_ticks_remaining'])}t")
+    return ("Clock: " + " | ".join(parts)) if parts else None
+
+
 def build_observation_dict(
     frame: game_pb2.FrameUpdate,
     memory: DirectPlayMemory,
@@ -305,12 +357,22 @@ def build_observation_dict(
     ticks: int = 0,
     events: list[str] | None = None,
     radius: int = 11,
+    clock: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a structured JSON-serializable observation from a sanitized frame."""
     memory.update(frame)
     p = get_local_player(frame)
     if p is None:
-        return {"turn": turn, "ticks": ticks, "alive": False, "events": list(events or []), "error": "No playerData"}
+        err: dict[str, Any] = {
+            "turn": turn,
+            "ticks": ticks,
+            "alive": False,
+            "events": list(events or []),
+            "error": "No playerData",
+        }
+        if clock is not None:
+            err["clock"] = dict(clock)
+        return err
 
     items_by_id = {int(it.ID): it for it in frame.itemData}
     hp = raw_to_display_hp(p._pHitPoints)
@@ -344,7 +406,7 @@ def build_observation_dict(
 
     grid_used = sum(1 for v in p.InvGrid if int(v) > 0)
 
-    return {
+    obs: dict[str, Any] = {
         "turn": turn,
         "ticks": ticks,
         "alive": not dead,
@@ -387,6 +449,9 @@ def build_observation_dict(
         "pack_cells_used": grid_used,
         "pack_cells_total": 40,
     }
+    if clock is not None:
+        obs["clock"] = dict(clock)
+    return obs
 
 
 def render_observation_text(
@@ -397,9 +462,12 @@ def render_observation_text(
     ticks: int = 0,
     events: list[str] | None = None,
     radius: int = 11,
+    clock: dict[str, Any] | None = None,
 ) -> str:
     """Render a compact, human/LLM-readable text observation from a sanitized frame."""
-    obs = build_observation_dict(frame, memory, turn=turn, ticks=ticks, events=events, radius=radius)
+    obs = build_observation_dict(
+        frame, memory, turn=turn, ticks=ticks, events=events, radius=radius, clock=clock
+    )
     if "error" in obs:
         return f"=== TURN {turn} | TICKS {ticks} | ERROR: {obs['error']} ==="
 
@@ -412,6 +480,9 @@ def render_observation_text(
         f"clvl={h['clvl']} XP={h['xp']} | HP={h['hp']}/{h['max_hp']} MP={h['mp']}/{h['max_mp']} AC={h['ac']} | "
         f"STR={h['str']} MAG={h['mag']} DEX={h['dex']} VIT={h['vit']} statPts={h['stat_pts']} Gold={h['gold']} ==="
     )
+    clock_line = format_clock_line(clock)
+    if clock_line:
+        out.append(clock_line)
     if not obs["alive"]:
         out.append("!!! PLAYER IS DEAD (PM_DEATH) !!!")
     if obs["events"]:

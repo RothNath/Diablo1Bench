@@ -569,7 +569,11 @@ def play_llm(
                 await proxy_task
             await asyncio.sleep(0.01)
 
-        controller = DirectPlayController(host="127.0.0.1", port=ev_proxy.bound_port)
+        controller = DirectPlayController(
+            host="127.0.0.1",
+            port=ev_proxy.bound_port,
+            clock_provider=ev_proxy.get_clock_snapshot,
+        )
         bridge = DirectPlayHTTPBridge(
             controller,
             host=bridge_host,

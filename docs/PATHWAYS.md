@@ -76,6 +76,8 @@ dait llm-cmd --url http://127.0.0.1:8765 quit
 
 Or via HTTP+JSON (`GET /health`, `GET /state`, `POST /action`, `POST /quit`):
 
+Each response (and the `dait llm-cmd` text HUD) includes a live `clock` snapshot (`Clock: ...`) showing remaining chess-clock think time, outer run wall cap, anti-stall watchdog (wall time and ticks), and active town-window tick budget.
+
 ```json
 POST http://127.0.0.1:8765/action
 {"action": "attack", "params": {"idx": 6, "ticks": 35, "stop_hp_pct": 0.35}}

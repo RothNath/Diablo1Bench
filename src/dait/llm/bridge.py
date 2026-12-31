@@ -110,6 +110,7 @@ class DirectPlayHTTPBridge:
                         "done": self.controller.done,
                         "turn": self.controller.turn,
                         "ticks": self.controller.ticks,
+                        "clock": self.controller.get_clock(),
                     },
                 )
                 return

@@ -6,6 +6,7 @@ import asyncio
 import json
 import socket
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -342,6 +343,16 @@ class IronmanEvaluatorProxy:
         self._udp_transport: asyncio.DatagramTransport | None = None
         self.bound_port: int = listen_port
         self.last_result: ProxyRunResult | None = None
+        self._live_clock_fn: Callable[[], dict[str, Any]] | None = None
+        self._last_clock_snapshot: dict[str, Any] | None = None
+
+    def get_clock_snapshot(self) -> dict[str, Any] | None:
+        """Return a live snapshot of proxy clocks during a run, or the final snapshot after it ends."""
+        if self._live_clock_fn is not None:
+            return self._live_clock_fn()
+        if self._last_clock_snapshot is not None:
+            return dict(self._last_clock_snapshot)
+        return None
 
     def effective_think_time_budget(self, max_depth: int) -> float | None:
         """Chess-clock think-time bank: starting budget + per-new-floor increment beyond L1."""
@@ -603,6 +614,62 @@ class IronmanEvaluatorProxy:
         last_progress_xp = -1
         last_progress_floor_key: tuple[int, int, bool] | None = None
         cumulative_think_time_ns = 0
+        current_think_start_ns: int | None = None
+
+        def _build_clock_snapshot() -> dict[str, Any]:
+            now_ns = time.perf_counter_ns()
+            live_think_ns = cumulative_think_time_ns + (
+                max(0, now_ns - current_think_start_ns) if current_think_start_ns is not None else 0
+            )
+            think_budget_s = self.effective_think_time_budget(enforcer.max_depth_overall)
+            wall_budget_s = self.max_run_wall_seconds
+            in_town = bool(enforcer.phase.is_town_window)
+            town_used = int(enforcer.town_window_ticks.get(enforcer.phase, 0)) if in_town else None
+            town_budget = self.max_town_window_ticks if in_town else None
+            return {
+                "think_used_s": round(live_think_ns / 1e9, 2),
+                "think_budget_s": think_budget_s,
+                "think_remaining_s": (
+                    round(max(0.0, think_budget_s - (live_think_ns / 1e9)), 2)
+                    if think_budget_s is not None
+                    else None
+                ),
+                "think_per_floor_s": self.think_time_per_floor_seconds,
+                "max_depth": int(enforcer.max_depth_overall),
+                "wall_used_s": round(max(0.0, (now_ns - run_start_ns) / 1e9), 2),
+                "wall_budget_s": wall_budget_s,
+                "wall_remaining_s": (
+                    round(max(0.0, wall_budget_s - ((now_ns - run_start_ns) / 1e9)), 2)
+                    if wall_budget_s is not None
+                    else None
+                ),
+                "stall_wall_budget_s": self.stall_max_seconds,
+                "stall_wall_remaining_s": (
+                    round(
+                        max(0.0, self.stall_max_seconds - max(0.0, (now_ns - last_progress_wall_ns) / 1e9)),
+                        2,
+                    )
+                    if self.stall_max_seconds is not None
+                    else None
+                ),
+                "stall_ticks_budget": self.stall_max_ticks,
+                "stall_ticks_remaining": (
+                    max(0, self.stall_max_ticks - max(0, frame_index - last_progress_tick))
+                    if self.stall_max_ticks is not None
+                    else None
+                ),
+                "in_town_window": in_town,
+                "town_ticks_used": town_used,
+                "town_ticks_budget": town_budget,
+                "town_ticks_remaining": (
+                    max(0, self.max_town_window_ticks - int(enforcer.town_window_ticks.get(enforcer.phase, 0)))
+                    if (in_town and self.max_town_window_ticks is not None)
+                    else None
+                ),
+            }
+
+        self._last_clock_snapshot = None
+        self._live_clock_fn = _build_clock_snapshot
 
         # Performance profiling & tick-striding state
         engine_wait_samples_ms: list[float] = []
@@ -937,9 +1004,11 @@ class IronmanEvaluatorProxy:
                 out_msg = message_pb2.Message()
                 out_msg.frameUpdate.CopyFrom(sanitized_frame)
                 t_ar0 = time.perf_counter_ns()
+                current_think_start_ns = t_ar0
                 try:
                     await write_message_batch(agent_writer, [out_msg])
                 except (OSError, ConnectionError):
+                    current_think_start_ns = None
                     if recorder is not None:
                         recorder.record_tick(frame_index, raw_frame, violations=validation.violations)
                     if (
@@ -998,6 +1067,7 @@ class IronmanEvaluatorProxy:
                     agent_batch = None
                 t_ar1 = time.perf_counter_ns()
                 cumulative_think_time_ns += max(0, t_ar1 - t_ar0)
+                current_think_start_ns = None
 
                 post_read_hit = _check_watchdog_and_caps(t_ar1, frame_index)
                 if timed_out_wait is not None or post_read_hit is not None:
@@ -1113,6 +1183,9 @@ class IronmanEvaluatorProxy:
                 frame_index += 1
 
         finally:
+            current_think_start_ns = None
+            self._last_clock_snapshot = _build_clock_snapshot()
+            self._live_clock_fn = None
             try:
                 if (
                     final_status == "DEATH"

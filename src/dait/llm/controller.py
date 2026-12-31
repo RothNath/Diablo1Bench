@@ -12,6 +12,7 @@ the caller (an LLM or human operator).
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Any
 
 from dait.constants import (
@@ -122,16 +123,30 @@ def _resolve_spell_id(spell: int | str) -> int:
 class DirectPlayController:
     """Zero-heuristic primitive-action controller for Track A Direct LLM Play."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 1026) -> None:
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 1026,
+        *,
+        clock_provider: Callable[[], dict[str, Any] | None] | None = None,
+    ) -> None:
         self.host = host
         self.port = int(port)
         self.client = DAPIClient()
         self.memory = DirectPlayMemory()
+        self.clock_provider = clock_provider
         self.frame: game_pb2.FrameUpdate | None = None
         self.turn: int = 0
         self.ticks: int = 0
         self.done: bool = False
         self._lock = asyncio.Lock()
+
+    def get_clock(self) -> dict[str, Any] | None:
+        """Return a fresh copy of the live clock snapshot if a provider is attached."""
+        if self.clock_provider is None:
+            return None
+        snap = self.clock_provider()
+        return dict(snap) if isinstance(snap, dict) else None
 
     async def connect(self, retries: int = 40, retry_delay: float = 0.05) -> dict[str, Any]:
         """Connect to the running `IronmanEvaluatorProxy` and receive Frame 0."""
@@ -181,19 +196,28 @@ class DirectPlayController:
         return nxt
 
     def _format_response(self, events: list[str] | None = None) -> dict[str, Any]:
+        clock = self.get_clock()
         if self.frame is None:
-            return {"ok": False, "done": True, "error": "Not connected", "text": "", "state": {}}
+            return {
+                "ok": False,
+                "done": True,
+                "error": "Not connected",
+                "clock": clock,
+                "text": "",
+                "state": {},
+            }
         state = build_observation_dict(
-            self.frame, self.memory, turn=self.turn, ticks=self.ticks, events=events
+            self.frame, self.memory, turn=self.turn, ticks=self.ticks, events=events, clock=clock
         )
         text = render_observation_text(
-            self.frame, self.memory, turn=self.turn, ticks=self.ticks, events=events
+            self.frame, self.memory, turn=self.turn, ticks=self.ticks, events=events, clock=clock
         )
         return {
             "ok": True,
             "done": self.done or (not state.get("alive", True)),
             "turn": self.turn,
             "ticks": self.ticks,
+            "clock": clock,
             "events": list(events or []),
             "text": text,
             "state": state,

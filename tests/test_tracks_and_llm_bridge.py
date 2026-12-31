@@ -154,20 +154,50 @@ async def test_direct_play_controller_and_http_bridge_e2e(tmp_path: Path) -> Non
                 await proxy_task
             await asyncio.sleep(0.01)
 
-        ctrl = DirectPlayController(host="127.0.0.1", port=ev_proxy.bound_port)
+        ctrl = DirectPlayController(
+            host="127.0.0.1",
+            port=ev_proxy.bound_port,
+            clock_provider=ev_proxy.get_clock_snapshot,
+        )
         bridge = DirectPlayHTTPBridge(ctrl, host="127.0.0.1", port=0, backend_label="simulator")
         try:
             init_obs = await ctrl.connect()
             assert init_obs["ok"] is True
             assert init_obs["state"]["hero"]["class"] == "Warrior"
+            assert init_obs["clock"] is not None
+            assert "Clock: " in init_obs["text"]
             bport = await bridge.start()
             base_url = f"http://127.0.0.1:{bport}"
 
-            # 1) GET /state via HTTP client
+            # 0) GET /health includes live clock snapshot
+            import json as _json
+            import urllib.request as _urllib_req
+
+            def _fetch_health() -> dict:
+                opener = _urllib_req.build_opener(_urllib_req.ProxyHandler({}))
+                with opener.open(f"{base_url}/health", timeout=10.0) as hresp:
+                    return _json.loads(hresp.read().decode("utf-8"))
+
+            health = await asyncio.to_thread(_fetch_health)
+            assert health["ok"] is True
+            assert health["clock"]["think_budget_s"] == 7200.0
+            assert health["clock"]["think_remaining_s"] > 0
+            assert health["clock"]["wall_budget_s"] > 0
+            assert health["clock"]["stall_wall_remaining_s"] > 0
+            assert health["clock"]["stall_ticks_remaining"] > 0
+
+            # 1) GET /state via HTTP client + verify live think clock ticks while waiting on agent
             st = await asyncio.to_thread(fetch_bridge_state, base_url)
             assert st["ok"] is True
             assert st["track"] == "llm"
             assert st["backend"] == "simulator"
+            assert st["clock"]["think_budget_s"] == 7200.0
+            assert st["state"]["clock"]["think_budget_s"] == 7200.0
+            assert "Clock: " in st["text"]
+            first_think_used = st["clock"]["think_used_s"]
+            await asyncio.sleep(0.06)
+            st2 = await asyncio.to_thread(fetch_bridge_state, base_url)
+            assert st2["clock"]["think_used_s"] > first_think_used
             px = st["state"]["hero"]["x"]
             py = st["state"]["hero"]["y"]
 
@@ -175,6 +205,9 @@ async def test_direct_play_controller_and_http_bridge_e2e(tmp_path: Path) -> Non
             w_res = await asyncio.to_thread(send_bridge_action, "wait", {"ticks": 3}, url=base_url)
             assert w_res["ok"] is True
             assert w_res["ticks"] >= 3
+            assert w_res["clock"] is not None
+            assert w_res["state"]["clock"] is not None
+            assert "Clock: " in w_res["text"]
 
             # 3) Damage Warrior's Short Sword directly in sim to verify Warrior Repair skill sequence
             sword_id = st["state"]["equipped"]["HAND_L"]["id"]
@@ -500,4 +533,74 @@ async def test_controller_batch_executes_and_interrupts_on_damage() -> None:
 
     with pytest.raises(ValueError, match="not allowed inside a batch"):
         await ctrl.execute_action("batch", {"actions": [{"action": "batch", "actions": []}]})
+
+
+def test_observer_clock_formatting() -> None:
+    from dait.llm.observer import (
+        DirectPlayMemory,
+        build_observation_dict,
+        format_clock_line,
+        render_observation_text,
+    )
+
+    frame = _make_frame(px=50, py=50)
+    mem = DirectPlayMemory()
+    mem.update(frame)
+
+    full_clock = {
+        "think_used_s": 0.0,
+        "think_budget_s": 7200.0,
+        "think_remaining_s": 7200.0,
+        "think_per_floor_s": 3600.0,
+        "max_depth": 1,
+        "wall_used_s": 0.0,
+        "wall_budget_s": 180000.0,
+        "wall_remaining_s": 180000.0,
+        "stall_wall_budget_s": 300.0,
+        "stall_wall_remaining_s": 300.0,
+        "stall_ticks_budget": 6000,
+        "stall_ticks_remaining": 6000,
+        "in_town_window": False,
+        "town_ticks_used": None,
+        "town_ticks_budget": None,
+        "town_ticks_remaining": None,
+    }
+    assert (
+        format_clock_line(full_clock)
+        == "Clock: think=2h00m/2h00m (+1h/floor) | wall=50h00m/50h00m | stall=5m00s|6000t"
+    )
+    obs_full = build_observation_dict(frame, mem, clock=full_clock)
+    assert obs_full["clock"] == full_clock
+    txt_full = render_observation_text(frame, mem, clock=full_clock)
+    assert "Clock: think=2h00m/2h00m (+1h/floor) | wall=50h00m/50h00m | stall=5m00s|6000t" in txt_full
+    assert "town=" not in txt_full
+
+    # Sub-hour/sub-minute durations + active town window
+    town_clock = {
+        "think_used_s": 65.0,
+        "think_budget_s": 180.0,
+        "think_remaining_s": 115.0,
+        "think_per_floor_s": 0.0,
+        "wall_remaining_s": 42.0,
+        "wall_budget_s": 300.0,
+        "stall_wall_remaining_s": 59.0,
+        "stall_ticks_remaining": 1200,
+        "in_town_window": True,
+        "town_ticks_used": 250,
+        "town_ticks_budget": 6000,
+        "town_ticks_remaining": 5750,
+    }
+    assert (
+        format_clock_line(town_clock)
+        == "Clock: think=1m55s/3m00s | wall=42s/5m00s | stall=59s|1200t | town=5750/6000t"
+    )
+    txt_town = render_observation_text(frame, mem, clock=town_clock)
+    assert "town=5750/6000t" in txt_town
+
+    # clock=None omits both dict key and text line
+    obs_none = build_observation_dict(frame, mem, clock=None)
+    assert "clock" not in obs_none
+    txt_none = render_observation_text(frame, mem, clock=None)
+    assert "Clock:" not in txt_none
+
 
