@@ -80,7 +80,9 @@
   ],
   "allowed_config_ini_sha256": [
     "da7e1ccac2b85597085bc033e77b60c39712c29f28400a30d3c2c19f7795033b",
-    "ff8f52f8ff399f4c8b273c7fd2742fe53dca1294ef8a1d5aee6b94cf37e0e406"
+    "ff8f52f8ff399f4c8b273c7fd2742fe53dca1294ef8a1d5aee6b94cf37e0e406",
+    "376dc4dd0cdc374ed4dc58f9ad105806ef2c89a325fed863b0ab0074ef92f9c0",
+    "59e214b716766d66c5e38823e61d44318f8d7158d54b3ec504d3329aa307c724"
   ],
   "limits": {
     "max_submission_bytes": 52428800,

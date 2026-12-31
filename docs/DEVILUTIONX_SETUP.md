@@ -75,6 +75,8 @@ chmod 0444 /tmp/dx_config/diablo.ini
   -n
 ```
 
+*(Tip for **OBS / streaming**: `official_diablo.ini` sets `Upscale=0` (software surface), so OBS Game Capture cannot hook it — use **Window Capture** with **Windows 10 (1903 and up)**, or swap in **`docker/official_diablo_upscale.ini`** (identical except `Upscale=1`, allowlisted in Protocol `v1`), which enables hardware-accelerated SDL2 rendering for Game Capture and resizable windows.)*
+
 *(For headless Linux servers without a monitor, launch inside `Xvfb` as shown in Section 4 — see `scripts/dx_quiet.py` for an automated menu-navigation example. Avoid `SDL_VIDEODRIVER=dummy` unless automating input without a window.)*
 
 Start a **Multiplayer** game with a brand-new Level 1 Warrior, Rogue, or Sorcerer on Normal difficulty (`gameMode=1`, `gnDifficulty=0`, `currlevel=0`, empty stash).
