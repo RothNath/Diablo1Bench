@@ -284,9 +284,9 @@ async def test_e2e_tick_striding_early_interrupts_server_tps_and_timing_profile(
                     break
                 seen_levels.append(fr.currlevel)
                 cmds = [cmd_move(26, 26)]
-                # Client attempts out-of-range SetFPS(1024) -> MUST be blocked by IronmanEnforcer while server_tps=100 is injected
+                # Client attempts slow-mo SetFPS(10) -> MUST be blocked by IronmanEnforcer while server_tps=100 is injected
                 if len(seen_levels) == 1:
-                    cmds.append(cmd_set_fps(1024))
+                    cmds.append(cmd_set_fps(10))
                 try:
                     await client.send_commands(cmds)
                 except (OSError, ConnectionError):
@@ -315,6 +315,96 @@ async def test_e2e_tick_striding_early_interrupts_server_tps_and_timing_profile(
     vrep = verify_replay(res.replay_path, ledger_path=ledger_path)
     assert vrep.verified is True and vrep.ledger_match is True
     assert vrep.total_ticks == 13
+
+
+@pytest.mark.asyncio
+async def test_e2e_client_set_fps_above_255_clamped_to_255(tmp_path: Path) -> None:
+    from dait.constants import HeroClass, PlayerMode, display_to_raw_hp
+    from dait.proto import game_pb2, message_pb2
+    from dait.protocol.framing import read_message_batch, write_message_batch
+    from dait.sdk import DAPIClient, cmd_set_fps
+
+    def _mk(hp: int) -> game_pb2.FrameUpdate:
+        f = game_pb2.FrameUpdate()
+        f.player = 0
+        f.gameMode = 1
+        f.currlevel = 0
+        f.cursor = 1
+        p = f.playerData.add()
+        p.pnum = 0
+        p._pClass = HeroClass.WARRIOR
+        p._pLevel = 1
+        p._px, p._py = 25, 25
+        p._pfutx, p._pfuty = 25, 25
+        p._pmode = PlayerMode.PM_STAND
+        p._pHitPoints = display_to_raw_hp(hp)
+        p._pMaxHP = display_to_raw_hp(70)
+        p.HoldItem = -1
+        p.InvBody.extend([-1] * 7)
+        p.InvList.extend([-1] * 40)
+        p.InvGrid.extend([-1] * 40)
+        p.SpdList.extend([-1] * 8)
+        return f
+
+    captured_fps: list[int] = []
+
+    async def _upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            for hp in (70, 0):
+                fm = message_pb2.Message()
+                fm.frameUpdate.CopyFrom(_mk(hp))
+                await write_message_batch(writer, [fm])
+                batch = await read_message_batch(reader)
+                if not batch:
+                    break
+                for m in batch:
+                    if m.WhichOneof("msg") == "command" and m.command.WhichOneof("command") == "setFPS":
+                        captured_fps.append(int(m.command.setFPS.FPS))
+        except (EOFError, OSError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_upstream, "127.0.0.1", 0)
+    up_port = server.sockets[0].getsockname()[1]
+    try:
+        proxy = IronmanEvaluatorProxy(
+            engine_host="127.0.0.1",
+            engine_port=up_port,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            ledger_path=tmp_path / "clamp_ledger.sqlite",
+            artifacts_root=tmp_path / "runs",
+            agent_id="clamp-agent",
+            mode=EnforcementMode.OFFICIAL,
+        )
+        proxy_task = asyncio.create_task(proxy.serve_one_run(timeout=15.0))
+        while proxy.bound_port == 0:
+            await asyncio.sleep(0.01)
+
+        client = DAPIClient()
+        await client.connect("127.0.0.1", proxy.bound_port)
+        try:
+            fr = await client.recv_frame()
+            assert fr is not None
+            await client.send_commands([cmd_set_fps(1000)])
+            await client.recv_frame()
+        finally:
+            await client.close()
+
+        res = await proxy_task
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert captured_fps == [255]
+    assert res.blocked_commands_count == 0
+    assert res.status == "DEATH"
+    import json
+
+    tel_path = res.artifacts_dir / "telemetry.jsonl"
+    events = [json.loads(ln) for ln in tel_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert not any(ev.get("event_type") == "RULE_VIOLATION" for ev in events)
 
 
 @pytest.mark.asyncio

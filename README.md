@@ -84,7 +84,7 @@ Both tracks connect through the exact same `IronmanEvaluatorProxy` over authenti
 | 7 | **Zero Exploit / No Duping Policy** | Blocks `SaveGame` & stash slots (`55..154`, `ACCESSSTORAGE=12`); replaces blanket duplicate-unique blocking with **item provenance tracking** (validating ground-to-inventory and paid vendor-to-inventory transitions so legal repeat drops in Nightmare/Hell pass while floor/inventory/unpaid-vendor dupes DQ); enforces level/XP/stat caps and `DUR_INDESTRUCTIBLE (255)` handling. |
 | 8 | **No Maphacks & Blind Identification** | `sanitize_frame()` enforces exact `Server::isOnScreen` diamond visibility, strips upstream DAPI leaks (`WM_DIABSETLVL=1029`, offscreen `emptyFillItemInfo`, stash state), and zeros hidden prefix/suffix IDs, `_iIName`, cursed flags, and unrevealed stat modifiers whenever `_iIdentified == 0` (while retaining raw truth for telemetry and Morgue Snapshots). |
 | 9 | **Cumulative Scoring & Watchdog** | Commits runs in SQLite **before** Frame 0 (`IN_PROGRESS`) and separates `Official (Real DevilutionX Only)` vs. `Simulator` standings; Anti-Stall Watchdog (`300s` / `6000` ticks without XP gain, new Fog-of-War tile reveal, or floor change) and track-specific think-time/wall caps (Track A chess clock: `2 hr` base + `1 hr/new floor`, `50h` outer wall; Track B: `20 min` flat think bank, `3h` wall) cleanly finalize & score runs as `STALLED` / `TIMEOUT`. |
-| 10 | **Multiplayer Mode Execution** | Enforces `gameMode == 1`, `pauseMode == 0`, restricts client `SetFPS` to safe range `20..255`, blocks `ToggleMenu` in Official mode while allowing server-controlled `--server-tps` (`1..255`) and `--tick-stride` with early interrupts on HP loss, newly visible monsters, or floor changes. |
+| 10 | **Multiplayer Mode Execution** | Enforces `gameMode == 1`, `pauseMode == 0`, allows client `SetFPS >= 20` (clamping `> 255` to `255`), blocks `SetFPS < 20` / `ToggleMenu` in Official mode while allowing server-controlled `--server-tps` (`1..255`) and `--tick-stride` with early interrupts on HP loss, newly visible monsters, or floor changes. |
 | 11 | **Standardized Engine Foundation** | Enforces canonical read-only [`docker/official_diablo.ini`](docker/official_diablo.ini) (`--diablo`, QoL toggles forced off) and SHA-256 attests the DevilutionX executable, `DIABDAT.MPQ`, and `official_diablo.ini` into the SQLite ledger chain alongside upstream DAPI schemas (`NiteKat/devilutionX` PR `#7983`). |
 
 See [docs/RULESET.md](docs/RULESET.md) for complete FSM transition rules and edge cases.
@@ -250,7 +250,7 @@ dait play-expert --backend sim --hero-class rogue --seed 101 --bot examples.iron
 
 ## Roadmap
 
-**Live Now (`Protocol v1` / `v0.5.2`):** Real DevilutionX + DAPI 11-rule enforcement, Nightmare Gate-Reopen, realistic fast training simulator, dual Track A/B starter baselines, and automated GitHub PR validation, scoring, auto-merge, and live leaderboard publishing.
+**Live Now (`Protocol v1` / `v0.5.3`):** Real DevilutionX + DAPI 11-rule enforcement, Nightmare Gate-Reopen, realistic fast training simulator, dual Track A/B starter baselines, and automated GitHub PR validation, scoring, auto-merge, and live leaderboard publishing.
 
 **Next Up (Protocol v1)**
 - **Reference Track A Direct API Runner & Multi-Model Suite:** Lightweight zero-heuristic API runner (sliding window + LLM scratchpad + `batch`) to benchmark frontier LLMs head-to-head on Track A.

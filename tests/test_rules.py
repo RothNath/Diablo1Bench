@@ -347,14 +347,14 @@ def test_rule10_and_rule11_multiplayer_pause_and_engine() -> None:
     res_p = enf_pause.validate_frame(_make_valid_frame(pause_mode=1), 0)
     assert res_p.phase == IronmanPhase.DISQUALIFIED and res_p.violations[0].rule_id == 10
 
-    # Safe SetFPS [20, 255] allowed in Official mode; out-of-range SetFPS & ToggleMenu blocked, allowed in LOCAL_DEV
+    # SetFPS >= 20 allowed in Official mode (>255 clamped to 255 by proxy); <20 & ToggleMenu blocked, allowed in LOCAL_DEV
     f0 = _make_valid_frame()
     enf_off = IronmanEnforcer(mode=EnforcementMode.OFFICIAL)
-    for ok_fps in (20, 200, 255):
+    for ok_fps in (20, 200, 255, 1000):
         fps_cmd = command_pb2.Command()
         fps_cmd.setFPS.FPS = ok_fps
         assert enf_off.gate_command(fps_cmd, f0, 0).allowed
-    for bad_fps in (0, 19, 256):
+    for bad_fps in (0, 19):
         fps_cmd = command_pb2.Command()
         fps_cmd.setFPS.FPS = bad_fps
         res_bad_fps = enf_off.gate_command(fps_cmd, f0, 0)
@@ -469,10 +469,11 @@ def test_rule11_rejects_simulator_in_official_mode_allows_in_simulator_mode() ->
     res_ok = enf_sim.validate_frame(f0, 0)
     assert res_ok.valid and not res_ok.terminal
 
-    fps_cmd = command_pb2.Command()
-    fps_cmd.setFPS.FPS = 100
-    assert enf_sim.gate_command(fps_cmd, f0, 0).allowed
-    for bad_fps in (0, 256):
+    for ok_fps in (100, 500):
+        fps_cmd = command_pb2.Command()
+        fps_cmd.setFPS.FPS = ok_fps
+        assert enf_sim.gate_command(fps_cmd, f0, 0).allowed
+    for bad_fps in (0, 19):
         bad_cmd = command_pb2.Command()
         bad_cmd.setFPS.FPS = bad_fps
         assert not enf_sim.gate_command(bad_cmd, f0, 0).allowed

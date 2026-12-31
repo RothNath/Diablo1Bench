@@ -840,7 +840,7 @@ async def drive_scenario_client(
                         cmd_set_spell(SpellID.TOWN_PORTAL),
                         cmd_move(20, 20),  # ascending stairs trigger
                         cmd_talk(25, 25),  # town service mid-descent
-                        cmd_set_fps(1024),  # out-of-range FPS (outside [20, 255])
+                        cmd_set_fps(10),  # below minimum 20 FPS
                     ]
                 )
             elif scenario == "echo_15h" and frame.currlevel == 3 and len(frame.monsterData) > 0:

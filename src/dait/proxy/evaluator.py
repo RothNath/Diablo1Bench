@@ -1043,6 +1043,8 @@ class IronmanEvaluatorProxy:
                     raw_cmds.append(cmd)
                     gate_res = enforcer.gate_command(cmd, raw_frame, frame_index)
                     if gate_res.allowed:
+                        if cmd.WhichOneof("command") == "setFPS" and int(cmd.setFPS.FPS) > 255:
+                            cmd.setFPS.FPS = 255
                         tracker.record_command(cmd, raw_frame, frame_index)
                         forwarded.append(msg)
                     else:

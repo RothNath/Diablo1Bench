@@ -109,7 +109,7 @@ dait proxy \
   --mode official
 ```
 
-> **Note on DevilutionX `--server-tps` cap (`<= 255`):** In upstream DevilutionX (`Source/multi.h`), `sgGameInitInfo.nTickRate` is stored as `uint8_t` (`gnTickDelay = 1000 / nTickRate`). Values above `255` wrap modulo `256`, and `1024` (`0 mod 256`) causes division-by-zero (`SIGFPE`). `dait proxy` validates `--server-tps` in `[1, 255]` (`255` yields `gnTickDelay = 3 ms`) while restricting client `SetFPS` commands to the safe range `[20, 255]` in Official mode.
+> **Note on DevilutionX `--server-tps` cap (`<= 255`):** In upstream DevilutionX (`Source/multi.h`), `sgGameInitInfo.nTickRate` is stored as `uint8_t` (`gnTickDelay = 1000 / nTickRate`). Values above `255` wrap modulo `256`, and `1024` (`0 mod 256`) causes division-by-zero (`SIGFPE`). `dait proxy` validates `--server-tps` in `[1, 255]` (`255` yields `gnTickDelay = 3 ms`) while allowing client `SetFPS >= 20` (clamping values `> 255` to `255`) and blocking `< 20` in Official mode.
 
 Point your C++ or Python `DAPIClient` at `127.0.0.1:1026`. Every frame is validated against Rules #1–#11 (including item provenance, single-session town locks/caps, and cross-difficulty state hashes), sanitized for strict Fog-of-War & unidentified item compliance, profiled (`timing_profile.json`), attested (`attestation.json`), and logged to `telemetry.jsonl`, `death_snapshot.json` (on death), `death_clip.webm` (when `--capture-display` is enabled), `autopsy.html`, and `replay.dait.gz`.
 
