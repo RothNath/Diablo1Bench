@@ -139,6 +139,10 @@ def test_rule2_and_rule5_town_services_and_town_portal() -> None:
     move_tp.move.targetX = pt.x
     move_tp.move.targetY = pt.y
     assert enf.gate_command(move_tp, f1, 1).violation.rule_id == 5
+    move_tp_adj = command_pb2.Command()
+    move_tp_adj.move.targetX = pt.x + 1
+    move_tp_adj.move.targetY = pt.y
+    assert enf.gate_command(move_tp_adj, f1, 1).allowed
 
     # Returning to town mid-descent -> hard Rule #5 DQ
     f_town = _make_valid_frame(currlevel=0)
@@ -168,6 +172,10 @@ def test_rule4_no_backtracking_town_shortcuts_and_setlevel() -> None:
     move_short.move.targetX = t_shortcut.x
     move_short.move.targetY = t_shortcut.y
     assert enf.gate_command(move_short, f0, 0).violation.rule_id == 4
+    move_short_adj = command_pb2.Command()
+    move_short_adj.move.targetX = t_shortcut.x + 1
+    move_short_adj.move.targetY = t_shortcut.y
+    assert enf.gate_command(move_short_adj, f0, 0).allowed
 
     # Jumping directly from Town to L5 -> DQ Rule #4
     enf_jump = IronmanEnforcer()
@@ -182,13 +190,17 @@ def test_rule4_no_backtracking_town_shortcuts_and_setlevel() -> None:
     assert enf.validate_frame(_make_valid_frame(currlevel=1, setlevel=True), 4).valid
     assert enf.validate_frame(_make_valid_frame(currlevel=3, setlevel=False), 5).valid
 
-    # Ascending stair trigger blocked on L3
+    # Ascending stair trigger blocked on L3 (exact tile only; adjacent tile allowed for BFS pathing)
     f3 = _make_valid_frame(currlevel=3)
     f3.triggerData.add(lvl=2, x=22, y=22, type=TriggerType.WM_DIABPREVLVL)
     move_up = command_pb2.Command()
     move_up.move.targetX = 22
     move_up.move.targetY = 22
     assert enf.gate_command(move_up, f3, 5).violation.rule_id == 4
+    move_up_adj = command_pb2.Command()
+    move_up_adj.move.targetX = 23
+    move_up_adj.move.targetY = 22
+    assert enf.gate_command(move_up_adj, f3, 5).allowed
 
     # Backtracking state transition L3 -> L2 -> Rule #4 DQ
     res_back = enf.validate_frame(_make_valid_frame(currlevel=2), 6)

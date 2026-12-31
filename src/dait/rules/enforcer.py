@@ -1340,28 +1340,28 @@ class IronmanEnforcer:
 
             if cmd_name == "move":
                 tx, ty = int(cmd.move.targetX), int(cmd.move.targetY)
-                # Block walking into open town portals
+                # Block walking onto open town portals
                 for pt in frame.portalData:
-                    if max(abs(tx - pt.x), abs(ty - pt.y)) <= 1:
+                    if tx == int(pt.x) and ty == int(pt.y):
                         return reject(
                             5,
                             "No Mid-Difficulty Town Visits",
                             f"Moving onto Town Portal at ({pt.x}, {pt.y}) is blocked mid-descent",
                         )
-                # Block walking into ascending stairs or upward warps
+                # Block walking onto ascending stairs or upward warps
                 for trig in frame.triggerData:
-                    if trig.type in FORBIDDEN_DESCENT_TRIGGERS and max(abs(tx - trig.x), abs(ty - trig.y)) <= 1:
+                    if trig.type in FORBIDDEN_DESCENT_TRIGGERS and tx == int(trig.x) and ty == int(trig.y):
                         return reject(
                             4,
                             "No Backtracking",
-                            f"Moving toward ascending trigger type={trig.type} at ({trig.x}, {trig.y}) is blocked",
+                            f"Moving onto ascending trigger type={trig.type} at ({trig.x}, {trig.y}) is blocked",
                         )
 
         # Rule #4 during town windows: block town shortcut warps (Catacombs/Caves/Hell)
         if self.phase.is_town_window and cmd_name == "move":
             tx, ty = int(cmd.move.targetX), int(cmd.move.targetY)
             for trig in frame.triggerData:
-                if trig.type == TriggerType.WM_DIABTOWNWARP and max(abs(tx - trig.x), abs(ty - trig.y)) <= 1:
+                if trig.type == TriggerType.WM_DIABTOWNWARP and tx == int(trig.x) and ty == int(trig.y):
                     return reject(
                         4,
                         "No Backtracking",

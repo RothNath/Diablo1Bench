@@ -250,7 +250,7 @@ dait play-expert --backend sim --hero-class rogue --seed 101 --bot examples.iron
 
 ## Roadmap
 
-**Live Now (`Protocol v1` / `v0.5.3`):** Real DevilutionX + DAPI 11-rule enforcement, Nightmare Gate-Reopen, realistic fast training simulator, dual Track A/B starter baselines, and automated GitHub PR validation, scoring, auto-merge, and live leaderboard publishing.
+**Live Now (`Protocol v1` / `v0.5.4`):** Real DevilutionX + DAPI 11-rule enforcement, Nightmare Gate-Reopen, realistic fast training simulator, dual Track A/B starter baselines, and automated GitHub PR validation, scoring, auto-merge, and live leaderboard publishing.
 
 **Next Up (Protocol v1)**
 - **Reference Track A Direct API Runner & Multi-Model Suite:** Lightweight zero-heuristic API runner (sliding window + LLM scratchpad + `batch`) to benchmark frontier LLMs head-to-head on Track A.
