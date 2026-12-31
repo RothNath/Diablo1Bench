@@ -60,6 +60,9 @@
     },
     "0.5.1": {
       "harness_sha256": "ec9eee5aff729e7193263c0439aa4a16e856842d7f0e4b09e74421bb930ab5e3"
+    },
+    "0.5.2": {
+      "harness_sha256": "8fc976d1a6ea64f1f5d47f5a080140a7a61ba2ff98c7daac555f5c7649f9330c"
     }
   },
   "allowed_diabdat_mpq_sha256": [

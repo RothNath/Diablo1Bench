@@ -347,15 +347,28 @@ def test_rule10_and_rule11_multiplayer_pause_and_engine() -> None:
     res_p = enf_pause.validate_frame(_make_valid_frame(pause_mode=1), 0)
     assert res_p.phase == IronmanPhase.DISQUALIFIED and res_p.violations[0].rule_id == 10
 
-    # SetFPS & ToggleMenu blocked in Official mode, allowed in LOCAL_DEV
+    # Safe SetFPS [20, 255] allowed in Official mode; out-of-range SetFPS & ToggleMenu blocked, allowed in LOCAL_DEV
     f0 = _make_valid_frame()
     enf_off = IronmanEnforcer(mode=EnforcementMode.OFFICIAL)
-    fps_cmd = command_pb2.Command()
-    fps_cmd.setFPS.FPS = 200
-    assert not enf_off.gate_command(fps_cmd, f0, 0).allowed
+    for ok_fps in (20, 200, 255):
+        fps_cmd = command_pb2.Command()
+        fps_cmd.setFPS.FPS = ok_fps
+        assert enf_off.gate_command(fps_cmd, f0, 0).allowed
+    for bad_fps in (0, 19, 256):
+        fps_cmd = command_pb2.Command()
+        fps_cmd.setFPS.FPS = bad_fps
+        res_bad_fps = enf_off.gate_command(fps_cmd, f0, 0)
+        assert not res_bad_fps.allowed and res_bad_fps.violation is not None and res_bad_fps.violation.rule_id == 10
+    menu_cmd = command_pb2.Command()
+    menu_cmd.toggleMenu.SetInParent()
+    res_menu = enf_off.gate_command(menu_cmd, f0, 0)
+    assert not res_menu.allowed and res_menu.violation is not None and res_menu.violation.rule_id == 10
 
     enf_dev = IronmanEnforcer(mode=EnforcementMode.LOCAL_DEV)
-    assert enf_dev.gate_command(fps_cmd, f0, 0).allowed
+    low_fps_cmd = command_pb2.Command()
+    low_fps_cmd.setFPS.FPS = 10
+    assert enf_dev.gate_command(low_fps_cmd, f0, 0).allowed
+    assert enf_dev.gate_command(menu_cmd, f0, 0).allowed
 
     # Non-DevilutionX engine rejected (Rule #11)
     enf_eng = IronmanEnforcer(engine_name="CustomHackEngine")
@@ -458,7 +471,11 @@ def test_rule11_rejects_simulator_in_official_mode_allows_in_simulator_mode() ->
 
     fps_cmd = command_pb2.Command()
     fps_cmd.setFPS.FPS = 100
-    assert not enf_sim.gate_command(fps_cmd, f0, 0).allowed
+    assert enf_sim.gate_command(fps_cmd, f0, 0).allowed
+    for bad_fps in (0, 256):
+        bad_cmd = command_pb2.Command()
+        bad_cmd.setFPS.FPS = bad_fps
+        assert not enf_sim.gate_command(bad_cmd, f0, 0).allowed
 
 
 def test_rule8_unidentified_item_metadata_leak_sanitization() -> None:

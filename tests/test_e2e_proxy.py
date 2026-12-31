@@ -284,9 +284,9 @@ async def test_e2e_tick_striding_early_interrupts_server_tps_and_timing_profile(
                     break
                 seen_levels.append(fr.currlevel)
                 cmds = [cmd_move(26, 26)]
-                # Client attempts SetFPS on turn 0 -> MUST be blocked by IronmanEnforcer while server_tps=100 is injected
+                # Client attempts out-of-range SetFPS(1024) -> MUST be blocked by IronmanEnforcer while server_tps=100 is injected
                 if len(seen_levels) == 1:
-                    cmds.append(cmd_set_fps(200))
+                    cmds.append(cmd_set_fps(1024))
                 try:
                     await client.send_commands(cmds)
                 except (OSError, ConnectionError):

@@ -1282,10 +1282,17 @@ class IronmanEnforcer:
                 f"Placing items into Stash slot {cmd.putCursorItem.target} is prohibited",
             )
 
-        # Rule #10: In official and simulator evaluation modes, disallow engine FPS tampering or pause-menu toggling
+        # Rule #10: In official and simulator evaluation modes, allow safe SetFPS [20, 255]
+        # (blocking <20 slow-mo and >255 uint8 wrap / SIGFPE crashes) and disallow pause-menu toggling
         if self.mode in {EnforcementMode.OFFICIAL, EnforcementMode.SIMULATOR}:
             if cmd_name == "setFPS":
-                return reject(10, "Multiplayer Mode Execution", "SetFPS is restricted in evaluation mode")
+                fps_val = int(cmd.setFPS.FPS)
+                if fps_val < 20 or fps_val > 255:
+                    return reject(
+                        10,
+                        "Multiplayer Mode Execution",
+                        f"SetFPS({fps_val}) out of safe range [20, 255] in evaluation mode",
+                    )
             if cmd_name == "toggleMenu":
                 return reject(10, "Multiplayer Mode Execution", "ToggleMenu is prohibited in evaluation mode")
 
