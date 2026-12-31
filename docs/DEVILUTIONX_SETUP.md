@@ -75,7 +75,7 @@ chmod 0444 /tmp/dx_config/diablo.ini
   -n
 ```
 
-*(Tip for **OBS / streaming**: `official_diablo.ini` sets `Upscale=0` (software surface), so OBS Game Capture cannot hook it — use **Window Capture** with **Windows 10 (1903 and up)**, or swap in **`docker/official_diablo_upscale.ini`** (identical except `Upscale=1`, allowlisted in Protocol `v1`), which enables hardware-accelerated SDL2 rendering for Game Capture and resizable windows.)*
+*(Tip for **OBS / streaming**: `official_diablo.ini` sets `Upscale=0` (software surface) and muted audio, so OBS Game Capture cannot hook it — use **Window Capture** with **Windows 10 (1903 and up)**, or swap in **`docker/official_diablo_upscale.ini`** (identical except `Upscale=1` and unmuted audio, allowlisted in Protocol `v1`), which enables hardware-accelerated SDL2 rendering for Game Capture, resizable windows, and sound.)*
 
 *(For headless Linux servers without a monitor, launch inside `Xvfb` as shown in Section 4 — see `scripts/dx_quiet.py` for an automated menu-navigation example. Avoid `SDL_VIDEODRIVER=dummy` unless automating input without a window.)*
 
